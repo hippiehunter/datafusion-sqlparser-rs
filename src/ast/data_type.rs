@@ -88,6 +88,8 @@ pub enum DataType {
     LongRaw,
     /// Oracle external binary file type.
     Bfile,
+    /// Oracle reference to an instance of a nominal object type.
+    Ref(ObjectName),
     /// Uuid type.
     Uuid,
     /// Large character object with optional length,
@@ -436,6 +438,7 @@ pub enum DataType {
 impl fmt::Display for DataType {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            DataType::Ref(name) => write!(f, "REF {name}"),
             DataType::Character(size) => format_character_string_type(f, "CHARACTER", size),
             DataType::Char(size) => format_character_string_type(f, "CHAR", size),
             DataType::CharacterVarying(size) => {

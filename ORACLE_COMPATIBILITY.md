@@ -61,6 +61,16 @@ parse with `OracleDialect` and be rejected by `PostgreSqlDialect`.
 - Row-limiting, `QUALIFY`, and `FOR UPDATE`
 - Oracle aggregate, analytic, object, collection, XML, JSON, graph, domain,
   and vector syntax
+- `CHR(expr USING NCHAR_CS)` retains the character-set selector as a function
+  argument clause. SQL/JSON predicates retain `FORMAT JSON`, `STRICT`/`LAX`,
+  and `ALLOW`/`DISALLOW SCALARS` independently of uniqueness requirements.
+- `JSON_SERIALIZE` retains `PRETTY`, `ASCII`, `ORDERED`, `EXTENDED`, and
+  `TRUNCATE` options. `JSON(text EXTENDED)` retains extended-scalar decoding. Vector
+  serialization retains a typed `RETURNING` clause with optional
+  `FORMAT DENSE`/`FORMAT SPARSE`. These scalar functions enforce their own
+  clause boundaries rather than accepting aggregate/query clauses.
+- `JSON_SCALAR` represents SQL NULL, JSON null, and empty-string null policies
+  separately, alongside its `NULL ON ERROR` or `ERROR ON ERROR` clause.
 
 ### 3. DML and transaction control
 
@@ -83,6 +93,15 @@ parse with `OracleDialect` and be rejected by `PostgreSqlDialect`.
 - Index, view, materialized-view, sequence, synonym, domain, graph, and vector
   objects
 - Privilege and metadata statements
+- Directory creation stores the literal path and optional sharing mode in
+  `OracleCreateDefinition::Directory`; `SHARING` precedes `AS`. Directory
+  drops use `OracleDropObjectType::Directory`, and grants/revokes use
+  `GrantObjects::Directories` with `READ`, `WRITE`, or `EXECUTE` actions.
+  Directory identifiers are not schema-qualified. `OR REPLACE` and
+  `IF NOT EXISTS` are mutually exclusive.
+- `REF schema.object_type` retains the nominal target as `DataType::Ref`.
+  Oracle interval types use `DataType::OracleInterval`, retaining leading
+  precision independently from fractional-second precision.
 
 ### 5. PL/SQL AST
 
@@ -93,6 +112,9 @@ parse with `OracleDialect` and be rejected by `PostgreSqlDialect`.
   operations, dynamic SQL, bulk SQL, pragmas, `GOTO`, `PIPE ROW`, and `NULL`
 - PL/SQL expression additions including attributes, qualified expressions,
   collection methods, inquiry directives, and dangling predicates
+- Qualified exception names in `RAISE` and `EXCEPTION WHEN` retain individual
+  identifier components and quoting. PostgreSQL condition names and SQLSTATE
+  forms keep their existing syntax.
 
 ### 6. Stored PL/SQL units
 
@@ -118,3 +140,22 @@ AST assertions.
 - A final coverage pass compares the corpus against the SQL statement
   inventory, PL/SQL language-element inventory, SQL subclauses, data types,
   conditions, pseudocolumns, and 26ai release additions.
+
+## Native edition and object syntax
+
+Edition lifecycle statements retain their native identities: edition parents are
+optional, edition `USE` privileges are distinct from routine usage, and system
+`CREATE ANY EDITION`/`DROP ANY EDITION` grants and revokes share typed privileges.
+Container `SET CONTAINER` grants and revokes use the same typed system-privilege
+commands, retaining their grantees and grant admin option.
+Schema `ENABLE EDITIONS` and stored-unit editionability changes have typed actions.
+View editionability and editioning-view status are independent options.
+Synonym definitions independently retain their explicit editionability flag.
+View and synonym `ALTER ... EDITIONABLE`/`NONEDITIONABLE` use typed declaration
+operations, distinct from recompilation.
+
+Object methods retain `MAP MEMBER`, `ORDER MEMBER`, constructor, and overriding
+modifiers. Constructor return clauses use `SqlPsmDataType::SelfAsResult`, not a
+custom textual datatype. Reference liveness tests use `OracleIsPredicate::Dangling`.
+Base object and `UNDER` subtype declarations share the same typed element parser.
+Subtypes retain their nominal parent independently of overriding method flags.

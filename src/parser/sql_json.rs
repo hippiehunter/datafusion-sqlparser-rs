@@ -28,18 +28,140 @@ use alloc::{vec, vec::Vec};
 use super::{Parser, ParserError};
 use crate::{
     ast::{
-        helpers::attached_token::AttachedToken, Expr, ExprWithAlias, FunctionArgExpr,
+        helpers::attached_token::AttachedToken, DataType, Expr, ExprWithAlias, FunctionArg,
+        FunctionArgExpr,
         FunctionArgumentClause, FunctionArgumentList, JsonEncoding, JsonFormatClause,
         JsonFormattedExpr, JsonOnBehavior, JsonQueryWrapper, JsonQuotesBehavior, JsonQuotesClause,
-        JsonReturningClause, ObjectName, SqlJsonTable, SqlJsonTableColumn,
+        JsonReturningClause, JsonScalarNullPolicy, ObjectName, SqlJsonTable, SqlJsonTableColumn,
         SqlJsonTableExistsColumn, SqlJsonTableNestedColumn, SqlJsonTableRegularColumn, TableFactor,
-        Value,
+        Value, VectorFormat,
     },
     keywords::Keyword,
     tokenizer::BorrowedToken,
 };
 
 impl Parser<'_> {
+    pub(super) fn is_oracle_special_function(&self, name: &ObjectName) -> bool {
+        name.0.len() == 1 && name.0[0].as_ident().is_some_and(|ident| {
+            ident.quote_style.is_none() && [
+                "CHR", "JSON", "JSON_SCALAR", "JSON_SERIALIZE", "VECTOR_SERIALIZE", "FROM_VECTOR",
+            ].iter().any(|name| ident.value.eq_ignore_ascii_case(name))
+        })
+    }
+
+    /// Oracle scalar calls whose clauses are not aggregate or SQL/JSON query clauses.
+    /// The opening parenthesis has already been consumed.
+    pub(super) fn parse_oracle_special_function_arguments(
+        &self,
+        name: &ObjectName,
+    ) -> Result<FunctionArgumentList, ParserError> {
+        let ident = name.0[0].as_ident().expect("recognized Oracle function name");
+        let expr = self.parse_expr()?;
+        let mut clauses = vec![];
+        if ident.value.eq_ignore_ascii_case("CHR") {
+            if self.parse_keyword(Keyword::USING) {
+                self.expect_oracle_words(&["NCHAR_CS"])?;
+                clauses.push(FunctionArgumentClause::UsingNcharCs);
+            }
+        } else if ident.value.eq_ignore_ascii_case("JSON") {
+            if self.parse_keyword(Keyword::EXTENDED) {
+                clauses.push(FunctionArgumentClause::JsonExtended);
+            }
+        } else if ident.value.eq_ignore_ascii_case("JSON_SCALAR") {
+            let prefix = if self.parse_keyword(Keyword::SQL) {
+                Some(JsonScalarNullPolicy::SqlNull)
+            } else if self.parse_keyword(Keyword::JSON) {
+                Some(JsonScalarNullPolicy::JsonNull)
+            } else {
+                None
+            };
+            let null_on_null = self.parse_keywords(&[Keyword::NULL, Keyword::ON, Keyword::NULL]);
+            let null_policy = prefix.or(null_on_null.then_some(JsonScalarNullPolicy::JsonNull));
+            if let Some(policy) = null_policy {
+                clauses.push(FunctionArgumentClause::JsonScalarNullPolicy(policy));
+            }
+            if let Some(keyword) = self.parse_one_of_keywords(&[Keyword::NULL, Keyword::ERROR]) {
+                self.expect_keywords(&[Keyword::ON, Keyword::ERROR])?;
+                clauses.push(FunctionArgumentClause::JsonOnError(if keyword == Keyword::NULL {
+                    JsonOnBehavior::Null
+                } else {
+                    JsonOnBehavior::Error
+                }));
+            }
+            if self.consume_oracle_words(&["EMPTY", "STRING", "ON", "NULL"]) {
+                if null_policy.is_some() {
+                    return self.expected("only one JSON_SCALAR null policy", self.peek_token());
+                }
+                clauses.push(FunctionArgumentClause::JsonScalarNullPolicy(JsonScalarNullPolicy::EmptyString));
+            }
+        } else if ident.value.eq_ignore_ascii_case("JSON_SERIALIZE") {
+            if self.parse_keyword(Keyword::RETURNING) {
+                let data_type = self.parse_data_type()?;
+                clauses.push(FunctionArgumentClause::JsonReturningClause(JsonReturningClause {
+                    data_type,
+                    format: None,
+                }));
+            }
+            let mut pretty = false;
+            let mut ascii = false;
+            let mut ordered = false;
+            let mut extended = false;
+            loop {
+                if !pretty && self.consume_oracle_words(&["PRETTY"]) {
+                    clauses.push(FunctionArgumentClause::JsonPretty);
+                    pretty = true;
+                } else if !ascii && self.consume_oracle_words(&["ASCII"]) {
+                    clauses.push(FunctionArgumentClause::JsonAscii);
+                    ascii = true;
+                } else if !ordered && self.consume_oracle_words(&["ORDERED"]) {
+                    clauses.push(FunctionArgumentClause::JsonOrdered);
+                    ordered = true;
+                } else if !extended && self.parse_keyword(Keyword::EXTENDED) {
+                    clauses.push(FunctionArgumentClause::JsonExtended);
+                    extended = true;
+                } else {
+                    break;
+                }
+            }
+            if self.parse_keyword(Keyword::TRUNCATE) {
+                clauses.push(FunctionArgumentClause::JsonTruncate);
+            }
+            if let Some(behavior) = self.maybe_parse_json_behavior()? {
+                if !matches!(behavior, JsonOnBehavior::Null | JsonOnBehavior::Error
+                    | JsonOnBehavior::EmptyArray | JsonOnBehavior::EmptyObject)
+                {
+                    return self.expected("NULL, ERROR, EMPTY ARRAY or EMPTY OBJECT ON ERROR", self.peek_token());
+                }
+                self.expect_keywords(&[Keyword::ON, Keyword::ERROR])?;
+                clauses.push(FunctionArgumentClause::JsonOnError(behavior));
+            }
+        } else if self.parse_keyword(Keyword::RETURNING) {
+            let data_type = self.parse_data_type()?;
+            if !matches!(data_type, DataType::Clob(None) | DataType::Varchar2(_)) {
+                return self.expected("CLOB or VARCHAR2 vector return type", self.peek_token());
+            }
+            let format = if self.parse_keyword(Keyword::FORMAT) {
+                if self.consume_oracle_words(&["DENSE"]) {
+                    Some(VectorFormat::Dense)
+                } else if self.consume_oracle_words(&["SPARSE"]) {
+                    Some(VectorFormat::Sparse)
+                } else {
+                    return self.expected("DENSE or SPARSE", self.peek_token());
+                }
+            } else {
+                None
+            };
+            clauses.push(FunctionArgumentClause::VectorReturning { data_type, format });
+        }
+        let close_paren = self.expect_token(&BorrowedToken::RParen)?;
+        Ok(FunctionArgumentList {
+            duplicate_treatment: None,
+            args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))],
+            clauses,
+            close_paren_token: AttachedToken::from(close_paren),
+        })
+    }
+
     /// Parses an optional `FORMAT JSON [ENCODING <name>]` clause.
     ///
     /// `FORMAT` is only taken as the start of this clause when it is directly

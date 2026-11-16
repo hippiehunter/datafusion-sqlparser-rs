@@ -1291,14 +1291,24 @@ impl<'a> Parser<'a> {
                     Keyword::USE => self.parse_use(),
                     Keyword::GRANT
                         if self.dialect.is::<OracleDialect>()
-                            && self.peek_keyword(Keyword::CREATE) =>
+                            && (self.peek_keyword(Keyword::CREATE)
+                                || self.peek_oracle_words(&["DROP", "ANY", "EDITION"])
+                                || self.peek_oracle_words(&["SET", "CONTAINER"])) =>
                     {
-                        self.parse_oracle_grant_system(AttachedToken::from(next_token.clone()))
+                        self.parse_oracle_system_privileges(AttachedToken::from(next_token.clone()), false)
                     }
                     Keyword::GRANT => self.parse_grant(),
                     Keyword::DENY => {
                         self.prev_token();
                         self.parse_deny()
+                    }
+                    Keyword::REVOKE
+                        if self.dialect.is::<OracleDialect>()
+                            && (self.peek_keyword(Keyword::CREATE)
+                                || self.peek_oracle_words(&["DROP", "ANY", "EDITION"])
+                                || self.peek_oracle_words(&["SET", "CONTAINER"])) =>
+                    {
+                        self.parse_oracle_system_privileges(AttachedToken::from(next_token.clone()), true)
                     }
                     Keyword::REVOKE => self.parse_revoke(),
                     Keyword::REASSIGN => self.parse_reassign_owned(),
@@ -1630,6 +1640,12 @@ impl<'a> Parser<'a> {
                 if word(index) == "AND" && word(index + 1) == "COMPILE" {
                     index += 2;
                 }
+                if matches!(word(index), "EDITIONABLE" | "NONEDITIONABLE")
+                    && (word(index + 1) == "SYNONYM"
+                        || (word(index + 1) == "PUBLIC" && word(index + 2) == "SYNONYM"))
+                {
+                    index += 1;
+                }
                 let first = word(index);
                 let second = word(index + 1);
                 let third = word(index + 2);
@@ -1839,7 +1855,7 @@ impl<'a> Parser<'a> {
             matches!(
                 self.peek_nth_token(index).token,
                 BorrowedToken::Word(word)
-                    if word.value.eq_ignore_ascii_case(expected)
+                    if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(expected)
             )
         })
     }
@@ -1956,6 +1972,17 @@ impl<'a> Parser<'a> {
             .map(|ident| ident.value.as_str())
             .collect::<Vec<_>>()
             .join(" ");
+        let editionable = if matches!(phrase.as_str(), "SYNONYM" | "PUBLIC SYNONYM") {
+            if self.parse_keyword(Keyword::EDITIONABLE) {
+                Some(true)
+            } else if self.parse_keyword(Keyword::NONEDITIONABLE) {
+                Some(false)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let header = classified_type
             .iter()
             .map(|ident| ident.value.as_str())
@@ -2174,16 +2201,31 @@ impl<'a> Parser<'a> {
                 }
             }
             "DIRECTORY" => {
-                let name = self.parse_object_name(false)?;
-                self.expect_keyword(Keyword::AS)?;
-                let path = self.parse_expr()?;
+                if and_compile {
+                    return self.expected("DIRECTORY without AND COMPILE", self.peek_token());
+                }
+                let if_not_exists = self.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
+                if or_replace && if_not_exists {
+                    return self.expected("DIRECTORY without both OR REPLACE and IF NOT EXISTS", self.peek_token());
+                }
+                let name = ObjectName::from(vec![self.parse_identifier()?]);
                 let sharing = if self.consume_oracle_words(&["SHARING"]) {
                     self.expect_token(&BorrowedToken::Eq)?;
+                    if !self.peek_oracle_words(&["METADATA"]) && !self.peek_oracle_words(&["NONE"]) {
+                        return self.expected("METADATA or NONE", self.peek_token());
+                    }
                     Some(self.parse_identifier()?)
                 } else {
                     None
                 };
+                self.expect_keyword(Keyword::AS)?;
+                let path = self.parse_value()?;
+                if !matches!(path.value, Value::SingleQuotedString(_) | Value::AlternativeQuotedString(_)) {
+                    return self.expected("directory path string literal", self.peek_token());
+                }
+                let path = Expr::Value(path);
                 OracleCreateDefinition::Directory {
+                    if_not_exists,
                     name,
                     path,
                     sharing,
@@ -2256,12 +2298,17 @@ impl<'a> Parser<'a> {
                 }
             }
             "EDITION" => {
-                let name = self.parse_object_name(false)?;
-                self.expect_oracle_words(&["AS", "CHILD", "OF"])?;
-                OracleCreateDefinition::Edition {
-                    name,
-                    child_of: self.parse_object_name(false)?,
+                if or_replace || and_compile {
+                    return self.expected("CREATE EDITION without replacement or compilation", self.peek_token());
                 }
+                let name = ObjectName::from(vec![self.parse_identifier()?]);
+                let child_of = if self.parse_keyword(Keyword::AS) {
+                    self.expect_oracle_words(&["CHILD", "OF"])?;
+                    Some(ObjectName::from(vec![self.parse_identifier()?]))
+                } else {
+                    None
+                };
+                OracleCreateDefinition::Edition { name, child_of }
             }
             "END USER" => {
                 let name = self.parse_object_name(false)?;
@@ -2738,10 +2785,14 @@ impl<'a> Parser<'a> {
                 }
             }
             "SYNONYM" | "PUBLIC SYNONYM" => {
+                if and_compile {
+                    return self.expected("CREATE SYNONYM without AND COMPILE", self.peek_token());
+                }
                 let public = phrase == "PUBLIC SYNONYM";
                 let name = self.parse_object_name(false)?;
                 self.expect_keyword(Keyword::FOR)?;
                 OracleCreateDefinition::Synonym {
+                    editionable,
                     public,
                     name,
                     target: self.parse_object_name(false)?,
@@ -2948,6 +2999,9 @@ impl<'a> Parser<'a> {
 
         let target = match object_type {
             OracleDropObjectType::Database => OracleDropTarget::None,
+            OracleDropObjectType::Directory | OracleDropObjectType::Edition => {
+                OracleDropTarget::Name(ObjectName::from(vec![self.parse_identifier()?]))
+            }
             OracleDropObjectType::MaterializedViewLog => {
                 self.expect_keyword(Keyword::ON)?;
                 OracleDropTarget::On(self.parse_object_name(false)?)
@@ -3144,13 +3198,13 @@ impl<'a> Parser<'a> {
             | OracleAlterObjectType::JavaSource
             | OracleAlterObjectType::MleEnv
             | OracleAlterObjectType::Operator
-            | OracleAlterObjectType::PropertyGraph
-            | OracleAlterObjectType::PublicSynonym
-            | OracleAlterObjectType::Synonym
-            | OracleAlterObjectType::View => {
+            | OracleAlterObjectType::PropertyGraph => {
                 self.expect_keyword(Keyword::COMPILE)?;
                 OracleAlterOperation::Compile
             }
+            OracleAlterObjectType::PublicSynonym
+            | OracleAlterObjectType::Synonym
+            | OracleAlterObjectType::View => self.parse_oracle_alter_declaration_operation()?,
             OracleAlterObjectType::Assertion => {
                 self.expect_oracle_words(&["ENABLE", "VALIDATE"])?;
                 OracleAlterOperation::EnableValidate
@@ -3336,6 +3390,20 @@ impl<'a> Parser<'a> {
                 self.expect_oracle_words(&["READ", "ONLY"])?;
                 OracleAlterOperation::ReadOnly
             }
+            OracleAlterObjectType::User if self.consume_oracle_words(&["ENABLE", "EDITIONS"]) => {
+                let object_types = if self.parse_keyword(Keyword::FOR) {
+                    self.parse_comma_separated(|parser| {
+                        if parser.peek_keyword(Keyword::FORCE) {
+                            return parser.expected("editioned object type", parser.peek_token());
+                        }
+                        parser.parse_identifier()
+                    })?
+                } else {
+                    vec![]
+                };
+                let force = self.parse_keyword(Keyword::FORCE);
+                OracleAlterOperation::EnableEditions { object_types, force }
+            }
             OracleAlterObjectType::User => {
                 self.expect_oracle_words(&["QUOTA"])?;
                 let amount = self.parse_expr()?;
@@ -3368,6 +3436,17 @@ impl<'a> Parser<'a> {
             target,
             operation,
         }))
+    }
+
+    fn parse_oracle_alter_declaration_operation(&self) -> Result<OracleAlterOperation, ParserError> {
+        if self.parse_keyword(Keyword::EDITIONABLE) {
+            Ok(OracleAlterOperation::Editionable(true))
+        } else if self.parse_keyword(Keyword::NONEDITIONABLE) {
+            Ok(OracleAlterOperation::Editionable(false))
+        } else {
+            self.expect_keyword(Keyword::COMPILE)?;
+            Ok(OracleAlterOperation::Compile)
+        }
     }
 
     fn parse_oracle_audit_outcome(&self) -> Result<OracleAuditOutcome, ParserError> {
@@ -3464,32 +3543,38 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    fn parse_oracle_grant_system(
+    fn parse_oracle_system_privilege(&self) -> Result<OracleSystemPrivilege, ParserError> {
+        if self.parse_keywords(&[Keyword::CREATE, Keyword::SESSION]) {
+            Ok(OracleSystemPrivilege::CreateSession)
+        } else if self.parse_keywords(&[Keyword::CREATE, Keyword::TABLE]) {
+            Ok(OracleSystemPrivilege::CreateTable)
+        } else if self.consume_oracle_words(&["CREATE", "ANY", "EDITION"]) {
+            Ok(OracleSystemPrivilege::CreateAnyEdition)
+        } else if self.consume_oracle_words(&["DROP", "ANY", "EDITION"]) {
+            Ok(OracleSystemPrivilege::DropAnyEdition)
+        } else if self.consume_oracle_words(&["SET", "CONTAINER"]) {
+            Ok(OracleSystemPrivilege::SetContainer)
+        } else {
+            self.expected("CREATE SESSION, CREATE TABLE, CREATE ANY EDITION, DROP ANY EDITION, or SET CONTAINER", self.peek_token())
+        }
+    }
+
+    fn parse_oracle_system_privileges(
         &self,
         command_token: AttachedToken,
+        revoke: bool,
     ) -> Result<Statement, ParserError> {
-        let privileges = self.parse_comma_separated(|parser| {
-            parser.expect_keyword(Keyword::CREATE)?;
-            if parser.parse_keyword(Keyword::SESSION) {
-                Ok(OracleSystemPrivilege::CreateSession)
-            } else if parser.parse_keyword(Keyword::TABLE) {
-                Ok(OracleSystemPrivilege::CreateTable)
-            } else {
-                parser.expected("SESSION or TABLE after CREATE", parser.peek_token())
-            }
-        })?;
-        self.expect_keyword(Keyword::TO)?;
+        let privileges = self.parse_comma_separated(Parser::parse_oracle_system_privilege)?;
+        self.expect_keyword(if revoke { Keyword::FROM } else { Keyword::TO })?;
         let grantees = self.parse_comma_separated(|parser| parser.parse_object_name(false))?;
-        let admin_option = self.parse_keywords(&[Keyword::WITH, Keyword::ADMIN, Keyword::OPTION]);
-        self.ensure_oracle_command_end("end of GRANT system privileges statement")?;
-        Ok(Statement::OracleCommand(OracleCommandStatement {
-            command_token,
-            command: OracleCommand::GrantSystemPrivileges {
-                privileges,
-                grantees,
-                admin_option,
-            },
-        }))
+        let command = if revoke {
+            OracleCommand::RevokeSystemPrivileges { privileges, grantees }
+        } else {
+            let admin_option = self.parse_keywords(&[Keyword::WITH, Keyword::ADMIN, Keyword::OPTION]);
+            OracleCommand::GrantSystemPrivileges { privileges, grantees, admin_option }
+        };
+        self.ensure_oracle_command_end("end of system privilege statement")?;
+        Ok(Statement::OracleCommand(OracleCommandStatement { command_token, command }))
     }
 
     fn parse_oracle_command_statement(
@@ -4598,14 +4683,22 @@ impl<'a> Parser<'a> {
     /// Handles:
     /// - `SQLSTATE 'code'` — encoded as Ident with value `SQLSTATE:code`
     /// - `condition_name` — regular identifier (e.g. OTHERS, DIVISION_BY_ZERO)
-    fn parse_exception_condition(&self) -> Result<Ident, ParserError> {
+    fn parse_exception_condition(&self) -> Result<ObjectName, ParserError> {
         if self.parse_keyword(Keyword::SQLSTATE) {
             let code = self.parse_literal_string()?;
             // Use a double-quoted identifier so this round-trips through Display/re-parse.
             // The lowering layer detects the "SQLSTATE:" prefix.
-            Ok(Ident::with_quote('"', format!("SQLSTATE:{code}")))
+            Ok(ObjectName::from(vec![Ident::with_quote('"', format!("SQLSTATE:{code}"))]))
         } else {
-            self.parse_identifier()
+            self.parse_exception_name()
+        }
+    }
+
+    fn parse_exception_name(&self) -> Result<ObjectName, ParserError> {
+        if self.dialect.is::<OracleDialect>() {
+            self.parse_object_name(false)
+        } else {
+            self.parse_identifier().map(|ident| ObjectName::from(vec![ident]))
         }
     }
 
@@ -4658,8 +4751,7 @@ impl<'a> Parser<'a> {
         } else if matches!(self.peek_token().token, BorrowedToken::Word(_))
             && !self.peek_keyword(Keyword::USING)
         {
-            let ident = self.parse_identifier()?;
-            Some(RaiseMessage::ConditionName(ident))
+            Some(RaiseMessage::ConditionName(self.parse_exception_name()?))
         } else {
             None
         };
@@ -6485,7 +6577,9 @@ impl<'a> Parser<'a> {
             state => state,
         };
         let args = self.with_state(state, |parser| {
-            if parser.peek_json_array_query(&name) {
+            if parser.dialect.is::<OracleDialect>() && parser.is_oracle_special_function(&name) {
+                parser.parse_oracle_special_function_arguments(&name)
+            } else if parser.peek_json_array_query(&name) {
                 parser.parse_json_array_query_argument_list()
             } else {
                 parser.parse_function_argument_list()
@@ -8310,9 +8404,11 @@ impl<'a> Parser<'a> {
                     let oracle_predicate = self.dialect.is::<OracleDialect>()
                         && (self.peek_oracle_words(&["NAN"])
                             || self.peek_oracle_words(&["INFINITE"])
+                            || self.peek_oracle_words(&["DANGLING"])
                             || self.peek_oracle_words(&["OF"])
                             || self.peek_oracle_words(&["NOT", "NAN"])
                             || self.peek_oracle_words(&["NOT", "INFINITE"])
+                            || self.peek_oracle_words(&["NOT", "DANGLING"])
                             || self.peek_oracle_words(&["NOT", "OF"]));
                     if oracle_predicate {
                         let negated = self.parse_keyword(Keyword::NOT);
@@ -8320,6 +8416,8 @@ impl<'a> Parser<'a> {
                             OracleIsPredicate::Nan
                         } else if self.consume_oracle_words(&["INFINITE"]) {
                             OracleIsPredicate::Infinite
+                        } else if self.consume_oracle_words(&["DANGLING"]) {
+                            OracleIsPredicate::Dangling
                         } else {
                             self.expect_keyword(Keyword::OF)?;
                             self.expect_token(&BorrowedToken::LParen)?;
@@ -9870,8 +9968,12 @@ impl<'a> Parser<'a> {
                 return self.parse_oracle_create_library(create_token, or_replace);
             }
             if editionable.is_some() {
+                if self.peek_one_of_keywords(&[Keyword::VIEW, Keyword::EDITIONING, Keyword::NONEDITIONING]).is_some() {
+                    self.prev_token();
+                    return self.parse_create_view(or_alter, or_replace, false, None);
+                }
                 return self.expected(
-                    "PROCEDURE, FUNCTION, PACKAGE, TRIGGER, or TYPE",
+                    "PROCEDURE, FUNCTION, PACKAGE, TRIGGER, TYPE, or VIEW",
                     self.peek_token(),
                 );
             }
@@ -10632,7 +10734,7 @@ impl<'a> Parser<'a> {
             };
             if let Some(kind) = routine_kind {
                 return Ok(PlSqlDeclaration::Routine(Box::new(
-                    self.parse_oracle_plsql_routine(kind, true)?,
+                    self.parse_oracle_plsql_routine(kind, true, false)?,
                 )));
             }
             if self.parse_keyword(Keyword::PRAGMA) {
@@ -10690,7 +10792,7 @@ impl<'a> Parser<'a> {
         kind: OraclePlSqlRoutineKind,
     ) -> Result<Statement, ParserError> {
         let if_not_exists = self.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
-        let routine = self.parse_oracle_plsql_routine(kind, false)?;
+        let routine = self.parse_oracle_plsql_routine(kind, false, false)?;
         Ok(Statement::OracleCreatePlSqlRoutine(
             OracleCreatePlSqlRoutine {
                 create_token,
@@ -10987,7 +11089,7 @@ impl<'a> Parser<'a> {
         let is_body = self.parse_keyword(Keyword::BODY);
         let name = self.parse_object_name(false)?;
         let definition = if is_body {
-            self.expect_keyword(Keyword::IS)?;
+            self.expect_one_of_keywords(&[Keyword::IS, Keyword::AS])?;
             let mut methods = vec![];
             while !self.peek_keyword(Keyword::END) {
                 methods.push(self.parse_oracle_object_type_method(false)?);
@@ -11000,8 +11102,11 @@ impl<'a> Parser<'a> {
                 let _ = self.parse_identifier()?;
             }
             OracleTypeDefinition::Body { methods }
+        } else if self.consume_oracle_words(&["UNDER"]) {
+            let parent = self.parse_object_name(false)?;
+            self.parse_oracle_object_type_definition(Some(parent))?
         } else {
-            self.expect_keyword(Keyword::AS)?;
+            self.expect_one_of_keywords(&[Keyword::AS, Keyword::IS])?;
             if self.parse_keyword(Keyword::TABLE) {
                 self.expect_keyword(Keyword::OF)?;
                 let element_type = self.parse_sql_psm_data_type()?;
@@ -11024,15 +11129,7 @@ impl<'a> Parser<'a> {
                     not_null,
                 }
             } else if self.parse_keyword(Keyword::OBJECT) {
-                self.expect_token(&BorrowedToken::LParen)?;
-                let elements =
-                    self.parse_comma_separated(Parser::parse_oracle_object_type_element)?;
-                self.expect_token(&BorrowedToken::RParen)?;
-                let not_final = self.parse_keywords(&[Keyword::NOT, Keyword::FINAL]);
-                OracleTypeDefinition::Object {
-                    elements,
-                    not_final,
-                }
+                self.parse_oracle_object_type_definition(None)?
             } else {
                 return self.expected("OBJECT, TABLE, or VARRAY", self.peek_token());
             }
@@ -11047,8 +11144,28 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    fn parse_oracle_object_type_definition(
+        &self,
+        under: Option<ObjectName>,
+    ) -> Result<OracleTypeDefinition, ParserError> {
+        self.expect_token(&BorrowedToken::LParen)?;
+        let elements = self.parse_comma_separated(Parser::parse_oracle_object_type_element)?;
+        self.expect_token(&BorrowedToken::RParen)?;
+        let not_final = if self.parse_keyword(Keyword::NOT) {
+            self.expect_keyword(Keyword::FINAL)?;
+            true
+        } else {
+            let _ = self.parse_keyword(Keyword::FINAL);
+            false
+        };
+        Ok(OracleTypeDefinition::Object { under, elements, not_final })
+    }
+
     fn parse_oracle_object_type_element(&self) -> Result<OracleObjectTypeElement, ParserError> {
-        if self.peek_keyword(Keyword::MEMBER) || self.peek_keyword(Keyword::STATIC) {
+        if self.peek_one_of_keywords(&[Keyword::MEMBER, Keyword::STATIC, Keyword::MAP,
+            Keyword::ORDER, Keyword::CONSTRUCTOR, Keyword::OVERRIDING]).is_some()
+            || self.peek_keywords(&[Keyword::NOT, Keyword::OVERRIDING])
+        {
             Ok(OracleObjectTypeElement::Method(
                 self.parse_oracle_object_type_method(true)?,
             ))
@@ -11063,12 +11180,30 @@ impl<'a> Parser<'a> {
         &self,
         allow_declaration: bool,
     ) -> Result<OracleObjectTypeMethod, ParserError> {
+        let overriding = if self.parse_keywords(&[Keyword::NOT, Keyword::OVERRIDING]) {
+            Some(false)
+        } else if self.parse_keyword(Keyword::OVERRIDING) {
+            Some(true)
+        } else {
+            None
+        };
         let modifier = if self.parse_keyword(Keyword::MEMBER) {
             OracleObjectTypeMethodModifier::Member
         } else if self.parse_keyword(Keyword::STATIC) {
             OracleObjectTypeMethodModifier::Static
+        } else if self.parse_keyword(Keyword::MAP) {
+            self.expect_keyword(Keyword::MEMBER)?;
+            OracleObjectTypeMethodModifier::Map
+        } else if self.parse_keyword(Keyword::ORDER) {
+            self.expect_keyword(Keyword::MEMBER)?;
+            OracleObjectTypeMethodModifier::Order
+        } else if self.parse_keyword(Keyword::CONSTRUCTOR) {
+            if overriding.is_some() {
+                return self.expected("constructor without OVERRIDING", self.peek_token());
+            }
+            OracleObjectTypeMethodModifier::Constructor
         } else {
-            return self.expected("MEMBER or STATIC", self.peek_token());
+            return self.expected("MEMBER, STATIC, MAP MEMBER, ORDER MEMBER, or CONSTRUCTOR", self.peek_token());
         };
         let kind = if self.parse_keyword(Keyword::FUNCTION) {
             OraclePlSqlRoutineKind::Function
@@ -11077,8 +11212,16 @@ impl<'a> Parser<'a> {
         } else {
             return self.expected("FUNCTION or PROCEDURE", self.peek_token());
         };
-        let routine = self.parse_oracle_plsql_routine(kind, allow_declaration)?;
-        Ok(OracleObjectTypeMethod { modifier, routine })
+        if kind == OraclePlSqlRoutineKind::Procedure
+            && matches!(modifier, OracleObjectTypeMethodModifier::Map
+                | OracleObjectTypeMethodModifier::Order | OracleObjectTypeMethodModifier::Constructor)
+        {
+            return self.expected("FUNCTION for MAP, ORDER, or CONSTRUCTOR", self.peek_token());
+        }
+        let routine = self.parse_oracle_plsql_routine(
+            kind, allow_declaration, modifier == OracleObjectTypeMethodModifier::Constructor,
+        )?;
+        Ok(OracleObjectTypeMethod { modifier, overriding, routine })
     }
 
     fn parse_oracle_create_library(
@@ -11259,6 +11402,7 @@ impl<'a> Parser<'a> {
         &self,
         kind: OraclePlSqlRoutineKind,
         allow_declaration: bool,
+        constructor: bool,
     ) -> Result<OraclePlSqlRoutine, ParserError> {
         let name = self.parse_object_name(false)?;
         let has_parameter_list = self.consume_token(&BorrowedToken::LParen);
@@ -11279,7 +11423,12 @@ impl<'a> Parser<'a> {
             OraclePlSqlRoutineKind::Procedure => None,
             OraclePlSqlRoutineKind::Function => {
                 self.expect_keyword(Keyword::RETURN)?;
-                Some(self.parse_sql_psm_data_type()?)
+                Some(if constructor {
+                    self.expect_oracle_words(&["SELF", "AS", "RESULT"])?;
+                    SqlPsmDataType::SelfAsResult
+                } else {
+                    self.parse_sql_psm_data_type()?
+                })
             }
         };
 
@@ -12541,13 +12690,19 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            let editioning = if self.parse_keyword(Keyword::EDITIONING)
-                || self.parse_keyword(Keyword::EDITIONABLE)
-            {
+            let editionable = if self.parse_keyword(Keyword::EDITIONABLE) {
                 Some(true)
-            } else if self.parse_keyword(Keyword::NONEDITIONING)
-                || self.parse_keyword(Keyword::NONEDITIONABLE)
-            {
+            } else if self.parse_keyword(Keyword::NONEDITIONABLE) {
+                Some(false)
+            } else {
+                None
+            };
+            let editioning = if self.parse_keyword(Keyword::EDITIONING) {
+                if editionable == Some(false) {
+                    return self.expected("EDITIONING without NONEDITIONABLE", self.peek_token());
+                }
+                Some(true)
+            } else if self.parse_keyword(Keyword::NONEDITIONING) {
                 Some(false)
             } else {
                 None
@@ -12555,6 +12710,7 @@ impl<'a> Parser<'a> {
             Some(OracleCreateViewOptions {
                 force,
                 editioning,
+                editionable,
                 object: None,
                 constraint: None,
                 materialized: None,
@@ -18170,13 +18326,14 @@ impl<'a> Parser<'a> {
                 return self.parse_oracle_alter_plsql_unit(kind);
             }
             if self.parse_keyword(Keyword::VIEW) {
+                let alter_token = self.get_alter_token();
                 let target = OracleAlterTarget::Name(self.parse_object_name(false)?);
-                self.expect_keyword(Keyword::COMPILE)?;
+                let operation = self.parse_oracle_alter_declaration_operation()?;
                 return Ok(Statement::OracleAlter(OracleAlterStatement {
-                    alter_token: AttachedToken::empty(),
+                    alter_token,
                     object_type: OracleAlterObjectType::View,
                     target,
-                    operation: OracleAlterOperation::Compile,
+                    operation,
                 }));
             }
         }
@@ -18301,6 +18458,13 @@ impl<'a> Parser<'a> {
 
     fn parse_oracle_alter_type(&self) -> Result<Statement, ParserError> {
         let name = self.parse_object_name(false)?;
+        if let Some(keyword) = self.parse_one_of_keywords(&[Keyword::EDITIONABLE, Keyword::NONEDITIONABLE]) {
+            return Ok(Statement::OracleAlterPlSqlUnit(OracleAlterPlSqlUnit {
+                kind: OraclePlSqlUnitKind::Type,
+                name,
+                action: OracleAlterPlSqlUnitAction::Editionable(keyword == Keyword::EDITIONABLE),
+            }));
+        }
         let action = if self.parse_keywords(&[Keyword::ADD, Keyword::ATTRIBUTE]) {
             self.expect_token(&BorrowedToken::LParen)?;
             let attributes = self.parse_comma_separated(|parser| {
@@ -18361,8 +18525,12 @@ impl<'a> Parser<'a> {
             OracleAlterPlSqlUnitAction::Enable
         } else if self.parse_keyword(Keyword::DISABLE) {
             OracleAlterPlSqlUnitAction::Disable
+        } else if self.parse_keyword(Keyword::EDITIONABLE) {
+            OracleAlterPlSqlUnitAction::Editionable(true)
+        } else if self.parse_keyword(Keyword::NONEDITIONABLE) {
+            OracleAlterPlSqlUnitAction::Editionable(false)
         } else {
-            return self.expected("COMPILE, ENABLE, or DISABLE", self.peek_token());
+            return self.expected("COMPILE, ENABLE, DISABLE, EDITIONABLE, or NONEDITIONABLE", self.peek_token());
         };
         Ok(Statement::OracleAlterPlSqlUnit(OracleAlterPlSqlUnit {
             kind,
@@ -19782,25 +19950,60 @@ impl<'a> Parser<'a> {
             Some(Keyword::SCALAR) => Some(JsonPredicateType::Scalar),
             _ => None,
         };
+        let oracle = self.dialect.is::<OracleDialect>();
+        let format_json = oracle && self.parse_keywords(&[Keyword::FORMAT, Keyword::JSON]);
+        let json_mode = if oracle && self.parse_keyword(Keyword::STRICT) {
+            Some(JsonPredicateMode::Strict)
+        } else if oracle && self.consume_oracle_words(&["LAX"]) {
+            Some(JsonPredicateMode::Lax)
+        } else {
+            None
+        };
+        let scalar_policy = if oracle && self.consume_oracle_words(&["ALLOW", "SCALARS"]) {
+            Some(JsonScalarPolicy::Allow)
+        } else if oracle && self.consume_oracle_words(&["DISALLOW", "SCALARS"]) {
+            Some(JsonScalarPolicy::Disallow)
+        } else {
+            None
+        };
 
         // Parse optional unique keys constraint
         let unique_keys = if self.parse_keywords(&[Keyword::WITH, Keyword::UNIQUE]) {
-            // Optional KEYS keyword
-            let _ = self.parse_keyword(Keyword::KEYS);
+            if oracle {
+                self.expect_keyword(Keyword::KEYS)?;
+            } else {
+                let _ = self.parse_keyword(Keyword::KEYS);
+            }
             Some(JsonPredicateUniqueKeyConstraint::WithUniqueKeys)
         } else if self.parse_keywords(&[Keyword::WITHOUT, Keyword::UNIQUE]) {
-            // Optional KEYS keyword
-            let _ = self.parse_keyword(Keyword::KEYS);
+            if oracle {
+                self.expect_keyword(Keyword::KEYS)?;
+            } else {
+                let _ = self.parse_keyword(Keyword::KEYS);
+            }
             Some(JsonPredicateUniqueKeyConstraint::WithoutUniqueKeys)
         } else {
             None
         };
+        if oracle && (self.peek_oracle_words(&["STRICT"])
+            || self.peek_oracle_words(&["LAX"])
+            || self.peek_oracle_words(&["ALLOW"])
+            || self.peek_oracle_words(&["DISALLOW"])
+            || self.peek_keywords(&[Keyword::FORMAT, Keyword::JSON])
+            || self.peek_keywords(&[Keyword::WITH, Keyword::UNIQUE])
+            || self.peek_keywords(&[Keyword::WITHOUT, Keyword::UNIQUE]))
+        {
+            return self.expected("end of IS JSON predicate", self.peek_token());
+        }
 
         Ok(Expr::IsJson {
             expr: Box::new(expr),
             negated,
             json_predicate_type,
             unique_keys,
+            format_json,
+            json_mode,
+            scalar_policy,
         })
     }
 
@@ -19967,6 +20170,9 @@ impl<'a> Parser<'a> {
                         }
                         Ok(DataType::BigInt(optional_precision?))
                     }
+                }
+                Keyword::REF if self.dialect.is::<OracleDialect>() => {
+                    Ok(DataType::Ref(self.parse_object_name(false)?))
                 }
                 Keyword::VARCHAR => Ok(DataType::Varchar(self.parse_optional_character_length()?)),
                 Keyword::VARCHAR2 if self.dialect.is::<OracleDialect>() => {
@@ -21533,7 +21739,7 @@ impl<'a> Parser<'a> {
                     let Some(kind) = kind else {
                         break;
                     };
-                    oracle_declarations.push(self.parse_oracle_plsql_routine(kind, false)?);
+                    oracle_declarations.push(self.parse_oracle_plsql_routine(kind, false, false)?);
                     self.expect_token(&BorrowedToken::SemiColon)?;
                 }
             }
@@ -25773,7 +25979,11 @@ impl<'a> Parser<'a> {
         };
 
         let objects = if self.parse_keyword(Keyword::ON) {
-            if self.parse_keywords(&[Keyword::ALL, Keyword::TABLES, Keyword::IN, Keyword::SCHEMA]) {
+            if self.dialect.is::<OracleDialect>() && self.parse_keyword(Keyword::DIRECTORY) {
+                Some(GrantObjects::Directories(vec![ObjectName::from(vec![self.parse_identifier()?])]))
+            } else if self.dialect.is::<OracleDialect>() && self.parse_keyword(Keyword::EDITION) {
+                Some(GrantObjects::Editions(vec![ObjectName::from(vec![self.parse_identifier()?])]))
+            } else if self.parse_keywords(&[Keyword::ALL, Keyword::TABLES, Keyword::IN, Keyword::SCHEMA]) {
                 Some(GrantObjects::AllTablesInSchema {
                     schemas: self.parse_comma_separated(|p| p.parse_object_name(false))?,
                 })
@@ -26116,6 +26326,8 @@ impl<'a> Parser<'a> {
             })
         } else if self.parse_keyword(Keyword::READ) {
             Ok(Action::Read)
+        } else if self.dialect.is::<OracleDialect>() && self.parse_keyword(Keyword::WRITE) {
+            Ok(Action::Write)
         } else if self.parse_keyword(Keyword::REFRESH) {
             Ok(Action::Refresh)
         } else if self.parse_keyword(Keyword::REPLICATE) {
@@ -26142,8 +26354,12 @@ impl<'a> Parser<'a> {
                 columns: self.parse_privilege_columns()?,
             })
         } else if self.parse_keyword(Keyword::USE) {
-            self.expect_keywords(&[Keyword::FOR, Keyword::REWRITE])?;
-            Ok(Action::UseForRewrite)
+            if self.dialect.is::<OracleDialect>() && !self.peek_keyword(Keyword::FOR) {
+                Ok(Action::Use)
+            } else {
+                self.expect_keywords(&[Keyword::FOR, Keyword::REWRITE])?;
+                Ok(Action::UseForRewrite)
+            }
         } else if self.parse_keyword(Keyword::USAGE) {
             Ok(Action::Usage)
         } else if self.parse_keyword(Keyword::OWNERSHIP) {

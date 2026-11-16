@@ -1820,6 +1820,9 @@ impl Spanned for Expr {
                 negated: _,
                 json_predicate_type: _,
                 unique_keys: _,
+                format_json: _,
+                json_mode: _,
+                scalar_policy: _,
             } => expr.span(),
             Expr::OracleIs {
                 expr, predicate, ..
@@ -1827,7 +1830,8 @@ impl Spanned for Expr {
                 OracleIsPredicate::Of { types, .. } => expr
                     .span()
                     .union(&union_spans(types.iter().map(Spanned::span))),
-                OracleIsPredicate::Nan | OracleIsPredicate::Infinite => expr.span(),
+                OracleIsPredicate::Nan | OracleIsPredicate::Infinite
+                | OracleIsPredicate::Dangling => expr.span(),
             },
             Expr::IsDocument { expr, negated: _ } => expr.span(),
             Expr::IsContent { expr, negated: _ } => expr.span(),
@@ -2246,6 +2250,14 @@ impl Spanned for FunctionArgumentClause {
             FunctionArgumentClause::JsonQuotes(_) => Span::empty(),
             FunctionArgumentClause::JsonFormat(_) => Span::empty(),
             FunctionArgumentClause::JsonReturningClause(_) => Span::empty(),
+            FunctionArgumentClause::UsingNcharCs
+            | FunctionArgumentClause::JsonPretty
+            | FunctionArgumentClause::JsonAscii
+            | FunctionArgumentClause::JsonOrdered
+            | FunctionArgumentClause::JsonExtended
+            | FunctionArgumentClause::JsonTruncate
+            | FunctionArgumentClause::JsonScalarNullPolicy(_)
+            | FunctionArgumentClause::VectorReturning { .. } => Span::empty(),
             FunctionArgumentClause::JsonOnEmpty(behavior) => match behavior {
                 JsonOnBehavior::Default(expr) => expr.span(),
                 _ => Span::empty(),
@@ -2935,6 +2947,7 @@ impl Spanned for SqlPsmDataType {
             SqlPsmDataType::Cursor(decl) => decl.span(),
             SqlPsmDataType::Array(element) => element.span(),
             SqlPsmDataType::Alias(target) => target.span(),
+            SqlPsmDataType::SelfAsResult => Span::empty(),
         }
     }
 }

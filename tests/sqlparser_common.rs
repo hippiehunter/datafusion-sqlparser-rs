@@ -1871,6 +1871,9 @@ fn parse_is_json() {
             negated: false,
             json_predicate_type: None,
             unique_keys: None,
+            format_json: false,
+            json_mode: None,
+            scalar_policy: None,
         },
         verified_expr(sql)
     );
@@ -1883,6 +1886,9 @@ fn parse_is_json() {
             negated: true,
             json_predicate_type: None,
             unique_keys: None,
+            format_json: false,
+            json_mode: None,
+            scalar_policy: None,
         },
         verified_expr(sql)
     );
@@ -1895,6 +1901,9 @@ fn parse_is_json() {
             negated: false,
             json_predicate_type: Some(JsonPredicateType::Value),
             unique_keys: None,
+            format_json: false,
+            json_mode: None,
+            scalar_policy: None,
         },
         verified_expr(sql)
     );
@@ -1907,6 +1916,9 @@ fn parse_is_json() {
             negated: false,
             json_predicate_type: Some(JsonPredicateType::Array),
             unique_keys: None,
+            format_json: false,
+            json_mode: None,
+            scalar_policy: None,
         },
         verified_expr(sql)
     );
@@ -1919,6 +1931,9 @@ fn parse_is_json() {
             negated: false,
             json_predicate_type: Some(JsonPredicateType::Object),
             unique_keys: None,
+            format_json: false,
+            json_mode: None,
+            scalar_policy: None,
         },
         verified_expr(sql)
     );
@@ -1931,6 +1946,9 @@ fn parse_is_json() {
             negated: false,
             json_predicate_type: Some(JsonPredicateType::Scalar),
             unique_keys: None,
+            format_json: false,
+            json_mode: None,
+            scalar_policy: None,
         },
         verified_expr(sql)
     );
@@ -1943,6 +1961,9 @@ fn parse_is_json() {
             negated: false,
             json_predicate_type: None,
             unique_keys: Some(JsonPredicateUniqueKeyConstraint::WithUniqueKeys),
+            format_json: false,
+            json_mode: None,
+            scalar_policy: None,
         },
         verified_expr(sql)
     );
@@ -1955,6 +1976,9 @@ fn parse_is_json() {
             negated: false,
             json_predicate_type: None,
             unique_keys: Some(JsonPredicateUniqueKeyConstraint::WithoutUniqueKeys),
+            format_json: false,
+            json_mode: None,
+            scalar_policy: None,
         },
         verified_expr(sql)
     );
@@ -1967,6 +1991,9 @@ fn parse_is_json() {
             negated: true,
             json_predicate_type: Some(JsonPredicateType::Object),
             unique_keys: Some(JsonPredicateUniqueKeyConstraint::WithUniqueKeys),
+            format_json: false,
+            json_mode: None,
+            scalar_policy: None,
         },
         verified_expr(sql)
     );

@@ -781,7 +781,7 @@ pub const RELATIONAL_CASES: &[OracleCase] = &[
     OracleCase {
         id: "create.directory",
         feature: "CREATE DIRECTORY",
-        sql: "CREATE OR REPLACE DIRECTORY data_dir AS '/srv/oracle/data' SHARING = NONE",
+        sql: "CREATE OR REPLACE DIRECTORY data_dir SHARING = NONE AS '/srv/oracle/data'",
     },
     OracleCase {
         id: "drop.directory",

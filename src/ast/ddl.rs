@@ -3961,6 +3961,7 @@ pub struct CreateView {
 pub struct OracleCreateViewOptions {
     pub force: Option<bool>,
     pub editioning: Option<bool>,
+    pub editionable: Option<bool>,
     pub object: Option<OracleObjectView>,
     pub constraint: Option<OracleViewConstraint>,
     pub materialized: Option<OracleCreateMaterializedViewOptions>,
@@ -3978,6 +3979,7 @@ impl OracleCreateViewOptions {
     pub const fn is_empty(&self) -> bool {
         self.force.is_none()
             && self.editioning.is_none()
+            && self.editionable.is_none()
             && self.object.is_none()
             && self.constraint.is_none()
             && self.default_collation.is_none()
@@ -4046,6 +4048,11 @@ impl fmt::Display for CreateView {
             match oracle.force {
                 Some(true) => f.write_str("FORCE ")?,
                 Some(false) => f.write_str("NOFORCE ")?,
+                None => {}
+            }
+            match oracle.editionable {
+                Some(true) => f.write_str("EDITIONABLE ")?,
+                Some(false) => f.write_str("NONEDITIONABLE ")?,
                 None => {}
             }
             match oracle.editioning {

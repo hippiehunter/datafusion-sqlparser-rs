@@ -15,12 +15,22 @@
 // limitations under the License.
 
 use sqlparser::ast::{
-    AlterColumnOperation, AlterTableOperation, AlternativeQuotedString, DataType, Expr,
-    GeneratedAs, GraphPropertiesClause, Ident, IdentityColumnOption, SelectItem, SetExpr,
-    Statement, Value,
+    Action, AlterColumnOperation, AlterTableOperation, AlternativeQuotedString, DataType, Expr,
+    FunctionArgumentClause, FunctionArguments, GeneratedAs, GrantObjects, GraphPropertiesClause,
+    Ident, IdentityColumnOption, IntervalFields, JsonOnBehavior, JsonPredicateMode,
+    JsonScalarNullPolicy, JsonScalarPolicy,
+    ObjectName, OracleCreateDefinition, OracleDropObjectType, OracleDropTarget,
+    OracleObjectTypeElement, OracleTypeDefinition, PlSqlDeclaration, Privileges, RaiseMessage,
+    SelectItem, SetExpr, SqlPsmDataType, Statement, Value, VectorFormat,
+    OracleAlterOperation, OracleAlterPlSqlUnitAction, OracleCommand, OracleIsPredicate,
+    OracleObjectTypeMethodModifier, OracleSystemPrivilege,
 };
 use sqlparser::dialect::{OracleDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
+#[cfg(feature = "visitor")]
+use core::ops::ControlFlow;
+#[cfg(feature = "visitor")]
+use sqlparser::ast::{visit_expressions, visit_expressions_mut};
 
 fn parse_one(sql: &str) -> Statement {
     let mut statements = Parser::parse_sql(&OracleDialect {}, sql).expect(sql);
@@ -1052,6 +1062,7 @@ fn oracle_triggers_types_and_libraries_are_typed() {
             if matches!(
                 &create.definition,
                 sqlparser::ast::OracleTypeDefinition::Object {
+                    under: None,
                     elements,
                     not_final: true
                 } if elements.len() == 2
@@ -1498,6 +1509,7 @@ fn oracle_synonym_directory_link_and_sequence_lifecycle_is_typed() {
         Statement::OracleCreate(sqlparser::ast::OracleCreateStatement {
             or_replace: true,
             definition: sqlparser::ast::OracleCreateDefinition::Synonym {
+                editionable: None,
                 public: true,
                 name,
                 target,
@@ -1506,7 +1518,7 @@ fn oracle_synonym_directory_link_and_sequence_lifecycle_is_typed() {
         }) if name.to_string() == "EMP" && target.to_string() == "HR.EMPLOYEES"
     ));
 
-    let directory = parse_one("CREATE OR REPLACE DIRECTORY data_dir AS '/srv/data' SHARING = NONE");
+    let directory = parse_one("CREATE OR REPLACE DIRECTORY data_dir SHARING = NONE AS '/srv/data'");
     assert!(matches!(
         &directory,
         Statement::OracleCreate(sqlparser::ast::OracleCreateStatement {
@@ -3154,4 +3166,712 @@ fn oracle_trigger_event_families_and_targets_are_typed() {
     for statement in [ddl, database, named_schema] {
         assert_eq!(parse_one(&statement.to_string()), statement);
     }
+}
+
+fn oracle_projection(sql: &str) -> Expr {
+    let statement = parse_one(sql);
+    assert_eq!(parse_one(&statement.to_string()), statement);
+    let Statement::Query(query) = statement else {
+        panic!("expected query");
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        panic!("expected SELECT");
+    };
+    let SelectItem::UnnamedExpr(expr) = &select.projection[0] else {
+        panic!("expected expression");
+    };
+    expr.clone()
+}
+
+#[test]
+fn oracle_chr_national_character_set_clause_is_typed() {
+    let Expr::Function(function) = oracle_projection("SELECT CHR(n + 1 USING NCHAR_CS) FROM dual") else {
+        panic!("expected CHR function");
+    };
+    let FunctionArguments::List(args) = function.args else {
+        panic!("expected function argument list");
+    };
+    assert_eq!(args.args.len(), 1);
+    assert_eq!(args.clauses, vec![FunctionArgumentClause::UsingNcharCs]);
+    assert!(Parser::parse_sql(&PostgreSqlDialect {}, "SELECT CHR(65 USING NCHAR_CS)").is_err());
+}
+
+#[test]
+fn oracle_json_predicate_modes_and_scalar_policy_are_typed() {
+    for (sql, expected_mode, expected_policy, formatted) in [
+        ("SELECT doc IS JSON STRICT ALLOW SCALARS WITH UNIQUE KEYS FROM dual",
+         Some(JsonPredicateMode::Strict), Some(JsonScalarPolicy::Allow), false),
+        ("SELECT doc IS NOT JSON FORMAT JSON LAX DISALLOW SCALARS WITHOUT UNIQUE KEYS FROM dual",
+         Some(JsonPredicateMode::Lax), Some(JsonScalarPolicy::Disallow), true),
+        ("SELECT doc IS JSON ALLOW SCALARS FROM dual",
+         None, Some(JsonScalarPolicy::Allow), false),
+    ] {
+        let Expr::IsJson { json_mode, scalar_policy, format_json, .. } = oracle_projection(sql) else {
+            panic!("expected JSON predicate");
+        };
+        assert_eq!(json_mode, expected_mode);
+        assert_eq!(scalar_policy, expected_policy);
+        assert_eq!(format_json, formatted);
+    }
+    assert!(Parser::parse_sql(&PostgreSqlDialect {}, "SELECT * FROM t WHERE doc IS JSON STRICT").is_err());
+}
+
+#[test]
+fn oracle_serialization_clauses_are_typed() {
+    let Expr::Function(function) = oracle_projection(
+        "SELECT JSON_SERIALIZE(doc RETURNING VARCHAR2(40) PRETTY ASCII TRUNCATE ERROR ON ERROR) FROM dual"
+    ) else {
+        panic!("expected JSON_SERIALIZE");
+    };
+    let FunctionArguments::List(args) = function.args else {
+        panic!("expected arguments");
+    };
+    assert!(matches!(args.clauses.as_slice(), [
+        FunctionArgumentClause::JsonReturningClause(_),
+        FunctionArgumentClause::JsonPretty,
+        FunctionArgumentClause::JsonAscii,
+        FunctionArgumentClause::JsonTruncate,
+        FunctionArgumentClause::JsonOnError(JsonOnBehavior::Error),
+    ]));
+    oracle_projection("SELECT JSON_SERIALIZE(doc ASCII PRETTY NULL ON ERROR) FROM dual");
+    for function_name in ["VECTOR_SERIALIZE", "FROM_VECTOR"] {
+        for (format, expected) in [("DENSE", VectorFormat::Dense), ("SPARSE", VectorFormat::Sparse)] {
+            let Expr::Function(function) = oracle_projection(&format!(
+                "SELECT {function_name}(v RETURNING CLOB FORMAT {format}) FROM dual"
+            )) else {
+                panic!("expected vector serialization");
+            };
+            let FunctionArguments::List(args) = function.args else {
+                panic!("expected arguments");
+            };
+            assert_eq!(args.clauses, vec![FunctionArgumentClause::VectorReturning {
+                data_type: DataType::Clob(None), format: Some(expected),
+            }]);
+        }
+        oracle_projection(&format!("SELECT {function_name}(v RETURNING VARCHAR2(120 CHAR)) FROM dual"));
+        oracle_projection(&format!("SELECT {function_name}(v) FROM dual"));
+    }
+}
+
+#[test]
+fn oracle_scalar_clauses_reject_duplicates_and_wrong_boundaries() {
+    for sql in [
+        "SELECT CHR(65 USING CHAR_CS) FROM dual",
+        "SELECT CHR(65, 66 USING NCHAR_CS) FROM dual",
+        "SELECT CHR(65 USING NCHAR_CS USING NCHAR_CS) FROM dual",
+        "SELECT CHR(65 USING \"NCHAR_CS\") FROM dual",
+        "SELECT doc IS JSON STRICT LAX FROM dual",
+        "SELECT doc IS JSON STRICT STRICT FROM dual",
+        "SELECT doc IS JSON ALLOW SCALARS DISALLOW SCALARS FROM dual",
+        "SELECT doc IS JSON ALLOW SCALARS STRICT FROM dual",
+        "SELECT doc IS JSON WITH UNIQUE KEYS ALLOW SCALARS FROM dual",
+        "SELECT doc IS JSON WITH UNIQUE FROM dual",
+        "SELECT doc IS JSON WITHOUT UNIQUE FROM dual",
+        "SELECT doc IS JSON FORMAT JSON FORMAT JSON FROM dual",
+        "SELECT JSON_SERIALIZE(doc PRETTY PRETTY) FROM dual",
+        "SELECT JSON_SERIALIZE(doc ASCII ASCII) FROM dual",
+        "SELECT JSON_SERIALIZE(doc TRUNCATE PRETTY) FROM dual",
+        "SELECT JSON_SERIALIZE(doc PRETTY RETURNING CLOB) FROM dual",
+        "SELECT JSON_SERIALIZE(doc NULL ON ERROR TRUNCATE) FROM dual",
+        "SELECT JSON_SERIALIZE(doc DEFAULT 1 ON ERROR) FROM dual",
+        "SELECT JSON_SERIALIZE(doc NULL ON EMPTY) FROM dual",
+        "SELECT JSON_SERIALIZE(doc RETURNING CLOB RETURNING CLOB) FROM dual",
+        "SELECT VECTOR_SERIALIZE(v FORMAT DENSE) FROM dual",
+        "SELECT VECTOR_SERIALIZE(v RETURNING NUMBER) FROM dual",
+        "SELECT FROM_VECTOR(v RETURNING CLOB FORMAT DENSE FORMAT SPARSE) FROM dual",
+        "SELECT FROM_VECTOR(v RETURNING CLOB PRETTY) FROM dual",
+        "SELECT unrelated(doc PRETTY) FROM dual",
+    ] {
+        assert!(Parser::parse_sql(&OracleDialect {}, sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn oracle_directory_ddl_and_acl_preserve_identity() {
+    for sql in [
+        "CREATE DIRECTORY IF NOT EXISTS \"Data Dir\" SHARING = METADATA AS '/srv/a''b'",
+        "CREATE OR REPLACE DIRECTORY files SHARING = NONE AS q'[/srv/data]'",
+    ] {
+        let statement = parse_one(sql);
+        assert_eq!(parse_one(&statement.to_string()), statement);
+        let Statement::OracleCreate(create) = statement else {
+            panic!("expected Oracle CREATE");
+        };
+        let OracleCreateDefinition::Directory { name, path, sharing, if_not_exists } = create.definition else {
+            panic!("expected directory definition");
+        };
+        assert_eq!(name.0.len(), 1);
+        assert!(matches!(path, Expr::Value(_)));
+        assert!(sharing.is_some());
+        assert_ne!(create.or_replace, if_not_exists);
+    }
+    let statement = parse_one("DROP DIRECTORY IF EXISTS \"Data Dir\"");
+    assert_eq!(parse_one(&statement.to_string()), statement);
+    assert!(matches!(statement, Statement::OracleDrop(drop)
+        if drop.object_type == OracleDropObjectType::Directory && drop.if_exists
+        && matches!(&drop.target, OracleDropTarget::Name(name) if name.to_string() == "\"Data Dir\"")));
+    for sql in [
+        "GRANT READ, WRITE ON DIRECTORY files TO alice WITH GRANT OPTION",
+        "REVOKE READ, WRITE ON DIRECTORY files FROM alice",
+    ] {
+        let statement = parse_one(sql);
+        assert_eq!(parse_one(&statement.to_string()), statement);
+        let (privileges, objects) = match statement {
+            Statement::Grant { privileges, objects, .. } |
+            Statement::Revoke { privileges, objects, .. } => (privileges, objects),
+            other => panic!("expected directory ACL statement: {other:?}"),
+        };
+        assert_eq!(privileges, Privileges::Actions(vec![Action::Read, Action::Write]));
+        assert_eq!(objects, Some(GrantObjects::Directories(vec![vec![Ident::new("FILES")].into()])));
+    }
+    for sql in [
+        "CREATE DIRECTORY files AS path_expression",
+        "CREATE DIRECTORY files AS '/srv/a' || '/b'",
+        "CREATE DIRECTORY files AS '/srv/a' SHARING = NONE",
+        "CREATE DIRECTORY schema.files AS '/srv/a'",
+        "CREATE DIRECTORY files SHARING = DATA AS '/srv/a'",
+        "CREATE OR REPLACE DIRECTORY IF NOT EXISTS files AS '/srv/a'",
+        "DROP DIRECTORY schema.files",
+        "DROP DIRECTORY files FORCE",
+        "GRANT READ ON DIRECTORY files, other_files TO alice",
+        "GRANT WRITE ON DIRECTORY schema.files TO alice",
+    ] {
+        assert!(Parser::parse_sql(&OracleDialect {}, sql).is_err(), "{sql}");
+    }
+    for sql in [
+        "CREATE DIRECTORY files AS '/srv/a'",
+        "DROP DIRECTORY files",
+        "GRANT WRITE ON DIRECTORY files TO alice",
+    ] {
+        assert!(Parser::parse_sql(&PostgreSqlDialect {}, sql).is_err(), "{sql}");
+    }
+}
+
+#[cfg(feature = "visitor")]
+#[test]
+fn oracle_scalar_clauses_preserve_expression_visitors() {
+    let mut statement = parse_one(
+        "SELECT CHR(n USING NCHAR_CS), JSON_SERIALIZE(doc PRETTY ASCII TRUNCATE), \
+         FROM_VECTOR(v RETURNING CLOB FORMAT DENSE) FROM dual WHERE doc IS JSON STRICT ALLOW SCALARS"
+    );
+    let mut names = Vec::new();
+    let result: ControlFlow<()> = visit_expressions(&statement, |expr| {
+        if let Expr::Identifier(ident) = expr {
+            names.push(ident.value.clone());
+        }
+        ControlFlow::Continue(())
+    });
+    assert_eq!(result, ControlFlow::Continue(()));
+    assert_eq!(names, ["N", "DOC", "V", "DOC"]);
+    let result: ControlFlow<()> = visit_expressions_mut(&mut statement, |expr| {
+        if let Expr::Identifier(ident) = expr {
+            ident.value.push_str("_RENAMED");
+        }
+        ControlFlow::Continue(())
+    });
+    assert_eq!(result, ControlFlow::Continue(()));
+    let rendered = statement.to_string();
+    assert!(rendered.contains("CHR(N_RENAMED USING NCHAR_CS)"));
+    assert!(rendered.contains("DOC_RENAMED IS JSON STRICT ALLOW SCALARS"));
+    assert_eq!(parse_one(&rendered), statement);
+}
+
+#[test]
+fn oracle_qualified_exceptions_preserve_each_identifier() {
+    let statement = parse_one(
+        "BEGIN RAISE \"Package.With.Dot\".\"MixedError\"; \
+         EXCEPTION WHEN \"Package.With.Dot\".\"MixedError\" OR DBMS_SQL.INCONSISTENT_TYPE \
+         THEN RAISE; END;"
+    );
+    assert_eq!(parse_one(&statement.to_string()), statement);
+    let Statement::PlSqlBlock(block) = statement else {
+        panic!("expected PL/SQL block");
+    };
+    let Statement::Raise(raise) = &block.statements[0] else {
+        panic!("expected RAISE");
+    };
+    let Some(RaiseMessage::ConditionName(name)) = &raise.message else {
+        panic!("expected qualified exception");
+    };
+    let expected = ObjectName::from(vec![
+        Ident::with_quote('"', "Package.With.Dot"),
+        Ident::with_quote('"', "MixedError"),
+    ]);
+    assert_eq!(name, &expected);
+    let handlers = block.exception_handlers.as_ref().unwrap();
+    assert_eq!(handlers[0].idents[0], expected);
+    assert_eq!(handlers[0].idents[1], ObjectName::from(vec![
+        Ident::new("DBMS_SQL"), Ident::new("INCONSISTENT_TYPE"),
+    ]));
+    for sql in [
+        "RAISE division_by_zero",
+        "RAISE EXCEPTION division_by_zero",
+        "RAISE EXCEPTION SQLSTATE '22012'",
+        "CREATE FUNCTION test_handler() RETURNS void LANGUAGE plpgsql AS \
+         $$BEGIN RAISE division_by_zero; EXCEPTION WHEN SQLSTATE '22012' OR division_by_zero \
+         THEN NULL; END$$",
+    ] {
+        let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap();
+        for statement in statements {
+            assert_eq!(Parser::parse_sql(&PostgreSqlDialect {}, &statement.to_string()).unwrap(), vec![statement]);
+        }
+    }
+    assert!(Parser::parse_sql(&PostgreSqlDialect {}, "RAISE pkg.failure").is_err());
+    for sql in [
+        "BEGIN RAISE pkg.; END;",
+        "BEGIN NULL; EXCEPTION WHEN pkg. THEN NULL; END;",
+    ] {
+        assert!(Parser::parse_sql(&OracleDialect {}, sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn oracle_object_ref_datatype_is_nominal_in_all_declarations() {
+    let target = ObjectName::from(vec![Ident::new("HR"), Ident::with_quote('"', "Person")]);
+    let table = parse_one("CREATE TABLE refs (person REF hr.\"Person\")");
+    assert_eq!(parse_one(&table.to_string()), table);
+    let Statement::CreateTable(table) = table else {
+        panic!("expected CREATE TABLE");
+    };
+    assert_eq!(table.columns[0].data_type, DataType::Ref(target.clone()));
+    let statement = parse_one("DECLARE person REF hr.\"Person\"; BEGIN NULL; END;");
+    assert_eq!(parse_one(&statement.to_string()), statement);
+    let Statement::PlSqlBlock(block) = statement else {
+        panic!("expected declarations");
+    };
+    assert!(matches!(&block.declarations[0], PlSqlDeclaration::Variable(declaration)
+        if declaration.data_type == SqlPsmDataType::DataType(DataType::Ref(target.clone()))));
+    let statement = parse_one("CREATE TYPE team AS OBJECT (leader REF hr.\"Person\")");
+    assert_eq!(parse_one(&statement.to_string()), statement);
+    let Statement::OracleCreateType(create) = statement else {
+        panic!("expected object type");
+    };
+    assert!(matches!(&create.definition, OracleTypeDefinition::Object { elements, .. }
+        if matches!(&elements[0], OracleObjectTypeElement::Attribute { data_type, .. }
+            if data_type == &SqlPsmDataType::DataType(DataType::Ref(target)))));
+    for sql in [
+        "CREATE TABLE refs (person REF)",
+        "CREATE TABLE refs (person REF (hr.person))",
+        "DECLARE person REF hr.; BEGIN NULL; END;",
+    ] {
+        assert!(Parser::parse_sql(&OracleDialect {}, sql).is_err(), "{sql}");
+    }
+    assert!(Parser::parse_sql(&PostgreSqlDialect {}, "CREATE TABLE refs (person REF hr.person)").is_err());
+}
+
+#[test]
+fn oracle_json_scalar_null_and_error_policies_are_distinct() {
+    for (suffix, expected) in [
+        ("NULL ON NULL", JsonScalarNullPolicy::JsonNull),
+        ("JSON NULL ON NULL", JsonScalarNullPolicy::JsonNull),
+        ("SQL NULL ON NULL", JsonScalarNullPolicy::SqlNull),
+        ("EMPTY STRING ON NULL", JsonScalarNullPolicy::EmptyString),
+    ] {
+        let Expr::Function(function) = oracle_projection(&format!(
+            "SELECT JSON_SCALAR(value {suffix}) FROM dual"
+        )) else {
+            panic!("expected JSON_SCALAR");
+        };
+        let FunctionArguments::List(args) = function.args else {
+            panic!("expected arguments");
+        };
+        assert_eq!(args.clauses, vec![FunctionArgumentClause::JsonScalarNullPolicy(expected)]);
+    }
+    for (sql, policy, error) in [
+        ("SELECT JSON_SCALAR(value SQL NULL ON NULL ERROR ON ERROR) FROM dual",
+         JsonScalarNullPolicy::SqlNull, JsonOnBehavior::Error),
+        ("SELECT JSON_SCALAR(value NULL ON ERROR EMPTY STRING ON NULL) FROM dual",
+         JsonScalarNullPolicy::EmptyString, JsonOnBehavior::Null),
+    ] {
+        let Expr::Function(function) = oracle_projection(sql) else {
+            panic!("expected JSON_SCALAR");
+        };
+        let FunctionArguments::List(args) = function.args else {
+            panic!("expected arguments");
+        };
+        assert!(args.clauses.contains(&FunctionArgumentClause::JsonScalarNullPolicy(policy)));
+        assert!(args.clauses.contains(&FunctionArgumentClause::JsonOnError(error)));
+    }
+    for sql in [
+        "SELECT JSON_SCALAR(value SQL NULL ON NULL JSON NULL ON NULL) FROM dual",
+        "SELECT JSON_SCALAR(value NULL ON NULL EMPTY STRING ON NULL) FROM dual",
+        "SELECT JSON_SCALAR(value NULL ON ERROR ERROR ON ERROR) FROM dual",
+        "SELECT JSON_SCALAR(value ABSENT ON NULL) FROM dual",
+        "SELECT JSON_SCALAR(value EMPTY ARRAY ON ERROR) FROM dual",
+    ] {
+        assert!(Parser::parse_sql(&OracleDialect {}, sql).is_err(), "{sql}");
+    }
+    assert!(Parser::parse_sql(&PostgreSqlDialect {}, "SELECT JSON_SCALAR(value SQL NULL ON NULL)").is_err());
+}
+
+#[test]
+fn oracle_interval_type_precisions_remain_independent() {
+    let statement = parse_one(
+        "CREATE TABLE durations (ym INTERVAL YEAR(9) TO MONTH, ds INTERVAL DAY(9) TO SECOND(7))"
+    );
+    assert_eq!(parse_one(&statement.to_string()), statement);
+    let Statement::CreateTable(table) = statement else {
+        panic!("expected CREATE TABLE");
+    };
+    assert_eq!(table.columns[0].data_type, DataType::OracleInterval {
+        fields: IntervalFields::YearToMonth,
+        leading_precision: Some(9),
+        fractional_seconds_precision: None,
+    });
+    assert_eq!(table.columns[1].data_type, DataType::OracleInterval {
+        fields: IntervalFields::DayToSecond,
+        leading_precision: Some(9),
+        fractional_seconds_precision: Some(7),
+    });
+    let statements = Parser::parse_sql(&PostgreSqlDialect {},
+        "CREATE TABLE durations (ds INTERVAL DAY TO SECOND(4))").unwrap();
+    let Statement::CreateTable(table) = &statements[0] else {
+        panic!("expected PostgreSQL CREATE TABLE");
+    };
+    assert_eq!(table.columns[0].data_type, DataType::Interval {
+        fields: Some(IntervalFields::DayToSecond), precision: Some(4),
+    });
+}
+
+#[cfg(feature = "visitor")]
+mod oracle_reference_visitors {
+    use super::*;
+    use sqlparser::ast::{Visit, VisitMut, Visitor, VisitorMut};
+
+    struct References(Vec<ObjectName>);
+    impl Visitor for References {
+        type Break = ();
+        fn pre_visit_data_type(&mut self, data_type: &DataType) -> ControlFlow<()> {
+            if let DataType::Ref(name) = data_type {
+                self.0.push(name.clone());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    struct RenameReferences;
+    impl VisitorMut for RenameReferences {
+        type Break = ();
+        fn pre_visit_data_type(&mut self, data_type: &mut DataType) -> ControlFlow<()> {
+            if let DataType::Ref(name) = data_type {
+                *name = ObjectName::from(vec![Ident::new("NEW_PERSON")]);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    #[test]
+    fn references_support_read_and_mutating_visitors() {
+        let mut statement = parse_one("CREATE TABLE refs (person REF hr.person)");
+        let mut visitor = References(Vec::new());
+        assert_eq!(Visit::visit(&statement, &mut visitor), ControlFlow::Continue(()));
+        assert_eq!(visitor.0, vec![ObjectName::from(vec![Ident::new("HR"), Ident::new("PERSON")])]);
+        assert_eq!(VisitMut::visit(&mut statement, &mut RenameReferences), ControlFlow::Continue(()));
+        assert_eq!(statement.to_string(), "CREATE TABLE REFS (PERSON REF NEW_PERSON)");
+        assert_eq!(parse_one(&statement.to_string()), statement);
+    }
+}
+
+#[test]
+fn oracle_extended_json_clauses_preserve_native_scalar_intent() {
+    let Expr::Function(function) = oracle_projection(
+        "SELECT JSON('{\"$numberDecimal\":\"1.25\"}' EXTENDED) FROM dual"
+    ) else {
+        panic!("expected JSON constructor");
+    };
+    let FunctionArguments::List(args) = function.args else {
+        panic!("expected arguments");
+    };
+    assert_eq!(args.clauses, vec![FunctionArgumentClause::JsonExtended]);
+    let Expr::Function(function) = oracle_projection(
+        "SELECT JSON_SERIALIZE(doc RETURNING CLOB PRETTY ASCII ORDERED EXTENDED ERROR ON ERROR) FROM dual"
+    ) else {
+        panic!("expected JSON_SERIALIZE");
+    };
+    let FunctionArguments::List(args) = function.args else {
+        panic!("expected arguments");
+    };
+    assert!(matches!(args.clauses.as_slice(), [
+        FunctionArgumentClause::JsonReturningClause(_),
+        FunctionArgumentClause::JsonPretty,
+        FunctionArgumentClause::JsonAscii,
+        FunctionArgumentClause::JsonOrdered,
+        FunctionArgumentClause::JsonExtended,
+        FunctionArgumentClause::JsonOnError(JsonOnBehavior::Error),
+    ]));
+    for sql in [
+        "SELECT JSON(doc EXTENDED EXTENDED) FROM dual",
+        "SELECT JSON(doc ORDERED) FROM dual",
+        "SELECT JSON_SERIALIZE(doc ORDERED ORDERED) FROM dual",
+        "SELECT JSON_SERIALIZE(doc EXTENDED EXTENDED) FROM dual",
+        "SELECT JSON_SERIALIZE(doc TRUNCATE ORDERED) FROM dual",
+        "SELECT JSON_SERIALIZE(doc ERROR ON ERROR EXTENDED) FROM dual",
+        "SELECT unrelated(doc EXTENDED) FROM dual",
+    ] {
+        assert!(Parser::parse_sql(&OracleDialect {}, sql).is_err(), "{sql}");
+    }
+    assert!(Parser::parse_sql(&PostgreSqlDialect {}, "SELECT JSON(doc EXTENDED)").is_err());
+    assert!(Parser::parse_sql(&PostgreSqlDialect {}, "SELECT JSON_SERIALIZE(doc ORDERED)").is_err());
+}
+
+#[test]
+fn oracle_editions_and_use_privileges_have_native_ast() {
+    for (sql, parent) in [
+        ("CREATE EDITION next_release", None),
+        ("CREATE EDITION next_release AS CHILD OF current_release", Some("CURRENT_RELEASE")),
+    ] {
+        let statement = parse_one(sql);
+        assert_eq!(parse_one(&statement.to_string()), statement);
+        let Statement::OracleCreate(create) = statement else { panic!("expected CREATE"); };
+        assert!(matches!(create.definition, OracleCreateDefinition::Edition { child_of, .. }
+            if child_of.as_ref().map(ToString::to_string).as_deref() == parent));
+    }
+    for sql in [
+        "GRANT USE ON EDITION next_release TO deployment WITH GRANT OPTION",
+        "REVOKE USE ON EDITION next_release FROM deployment",
+    ] {
+        let statement = parse_one(sql);
+        assert_eq!(parse_one(&statement.to_string()), statement);
+        let (privileges, objects) = match statement {
+            Statement::Grant { privileges, objects, .. } |
+            Statement::Revoke { privileges, objects, .. } => (privileges, objects),
+            _ => panic!("expected privilege statement"),
+        };
+        assert_eq!(privileges, Privileges::Actions(vec![Action::Use]));
+        assert_eq!(objects, Some(GrantObjects::Editions(vec![ObjectName::from(vec![Ident::new("NEXT_RELEASE")])])));
+    }
+    for sql in [
+        "GRANT CREATE ANY EDITION, DROP ANY EDITION TO deployment WITH ADMIN OPTION",
+        "REVOKE CREATE ANY EDITION, DROP ANY EDITION FROM deployment",
+        "GRANT DROP ANY EDITION TO deployment",
+        "REVOKE DROP ANY EDITION FROM deployment",
+    ] {
+        let statement = parse_one(sql);
+        assert_eq!(parse_one(&statement.to_string()), statement);
+        let Statement::OracleCommand(command) = statement else { panic!("expected system privilege command"); };
+        let privileges = match command.command {
+            OracleCommand::GrantSystemPrivileges { privileges, .. } |
+            OracleCommand::RevokeSystemPrivileges { privileges, .. } => privileges,
+            _ => panic!("expected system privilege grant/revoke"),
+        };
+        assert!(privileges.contains(&OracleSystemPrivilege::DropAnyEdition));
+    }
+    for sql in [
+        "CREATE OR REPLACE EDITION next_release",
+        "CREATE EDITION schema.next_release",
+        "CREATE EDITION next_release AS CHILD OF",
+        "GRANT USE ON EDITION first_release, second_release TO deployment",
+        "GRANT CREATE ANY EDITION TO deployment WITH GRANT OPTION",
+        "REVOKE DROP ANY EDITION FROM deployment WITH ADMIN OPTION",
+    ] {
+        assert!(Parser::parse_sql(&OracleDialect {}, sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn oracle_schema_and_unit_editionability_are_typed() {
+    let statement = parse_one("ALTER USER app ENABLE EDITIONS FOR FUNCTION, PACKAGE, TYPE FORCE");
+    assert_eq!(parse_one(&statement.to_string()), statement);
+    let Statement::OracleAlter(alter) = statement else { panic!("expected ALTER USER"); };
+    assert!(matches!(alter.operation, OracleAlterOperation::EnableEditions { object_types, force: true }
+        if object_types == vec![Ident::new("FUNCTION"), Ident::new("PACKAGE"), Ident::new("TYPE")]));
+    for kind in ["PROCEDURE", "FUNCTION", "PACKAGE", "TRIGGER", "TYPE"] {
+        for (word, expected) in [("EDITIONABLE", true), ("NONEDITIONABLE", false)] {
+            let statement = parse_one(&format!("ALTER {kind} app.unit {word}"));
+            assert_eq!(parse_one(&statement.to_string()), statement);
+            assert!(matches!(statement, Statement::OracleAlterPlSqlUnit(unit)
+                if unit.action == OracleAlterPlSqlUnitAction::Editionable(expected)));
+        }
+    }
+    assert!(Parser::parse_sql(&OracleDialect {}, "ALTER USER app ENABLE EDITIONS FOR FORCE").is_err());
+}
+
+#[test]
+fn oracle_object_comparison_and_constructor_methods_are_typed() {
+    for (sql, modifier) in [
+        ("CREATE TYPE point_t AS OBJECT (n NUMBER, MAP MEMBER FUNCTION sort_key RETURN NUMBER)",
+         OracleObjectTypeMethodModifier::Map),
+        ("CREATE TYPE point_t IS OBJECT (n NUMBER, ORDER MEMBER FUNCTION compare(other point_t) RETURN NUMBER)",
+         OracleObjectTypeMethodModifier::Order),
+        ("CREATE TYPE point_t AS OBJECT (n NUMBER, CONSTRUCTOR FUNCTION point_t(n NUMBER) RETURN SELF AS RESULT)",
+         OracleObjectTypeMethodModifier::Constructor),
+    ] {
+        let statement = parse_one(sql);
+        assert_eq!(parse_one(&statement.to_string()), statement);
+        let Statement::OracleCreateType(create) = statement else { panic!("expected CREATE TYPE"); };
+        let OracleTypeDefinition::Object { elements, .. } = create.definition else { panic!("expected OBJECT"); };
+        let OracleObjectTypeElement::Method(method) = &elements[1] else { panic!("expected method"); };
+        assert_eq!(method.modifier, modifier);
+        if modifier == OracleObjectTypeMethodModifier::Constructor {
+            assert_eq!(method.routine.return_type, Some(SqlPsmDataType::SelfAsResult));
+        }
+    }
+    for sql in [
+        "CREATE TYPE BODY point_t AS CONSTRUCTOR FUNCTION point_t(n NUMBER) RETURN SELF AS RESULT IS \
+         BEGIN SELF.n := n; RETURN; END; END;",
+        "CREATE TYPE BODY point_t IS MAP MEMBER FUNCTION sort_key RETURN NUMBER IS BEGIN RETURN SELF.n; END; END;",
+        "CREATE TYPE point_t AS OBJECT (n NUMBER, NOT OVERRIDING MEMBER FUNCTION magnitude RETURN NUMBER)",
+    ] {
+        let statement = parse_one(sql);
+        assert_eq!(parse_one(&statement.to_string()), statement);
+    }
+    for sql in [
+        "CREATE TYPE t AS OBJECT (n NUMBER, MAP MEMBER PROCEDURE p)",
+        "CREATE TYPE t AS OBJECT (n NUMBER, ORDER STATIC FUNCTION p RETURN NUMBER)",
+        "CREATE TYPE t AS OBJECT (n NUMBER, CONSTRUCTOR PROCEDURE t)",
+        "CREATE TYPE t AS OBJECT (n NUMBER, CONSTRUCTOR FUNCTION t RETURN NUMBER)",
+        "CREATE TYPE t AS OBJECT (n NUMBER, CONSTRUCTOR FUNCTION t RETURN SELF RESULT)",
+        "CREATE TYPE t AS OBJECT (n NUMBER, OVERRIDING CONSTRUCTOR FUNCTION t RETURN SELF AS RESULT)",
+    ] {
+        assert!(Parser::parse_sql(&OracleDialect {}, sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn oracle_dangling_predicates_are_typed_and_roundtrip() {
+    for (sql, expected) in [
+        ("SELECT r IS DANGLING FROM refs", false),
+        ("SELECT r IS NOT DANGLING FROM refs", true),
+    ] {
+        assert!(matches!(oracle_projection(sql), Expr::OracleIs {
+            negated, predicate: OracleIsPredicate::Dangling, ..
+        } if negated == expected));
+        assert!(Parser::parse_sql(&PostgreSqlDialect {}, sql).is_err());
+    }
+}
+
+#[test]
+fn oracle_view_editionability_is_not_editioning() {
+    for (sql, editionable, editioning) in [
+        ("CREATE EDITIONING VIEW v AS SELECT id FROM t", None, Some(true)),
+        ("CREATE EDITIONABLE VIEW v AS SELECT id FROM t", Some(true), None),
+        ("CREATE NONEDITIONABLE VIEW v AS SELECT id FROM t", Some(false), None),
+        ("CREATE FORCE EDITIONABLE EDITIONING VIEW v AS SELECT id FROM t", Some(true), Some(true)),
+    ] {
+        let statement = parse_one(sql);
+        assert_eq!(parse_one(&statement.to_string()), statement);
+        let Statement::CreateView(view) = statement else { panic!("expected view"); };
+        let options = view.oracle.unwrap();
+        assert_eq!(options.editionable, editionable);
+        assert_eq!(options.editioning, editioning);
+    }
+    assert!(Parser::parse_sql(&OracleDialect {},
+        "CREATE NONEDITIONABLE EDITIONING VIEW v AS SELECT id FROM t").is_err());
+}
+
+#[test]
+fn oracle_under_preserves_supertype_and_overriding_declarations() {
+    let statement = parse_one(
+        "CREATE TYPE child_t UNDER hr.\"BaseType\" (extra NUMBER, \
+         OVERRIDING MEMBER FUNCTION score RETURN NUMBER) NOT FINAL"
+    );
+    assert_eq!(parse_one(&statement.to_string()), statement);
+    let Statement::OracleCreateType(create) = statement else { panic!("expected CREATE TYPE"); };
+    let OracleTypeDefinition::Object { under, elements, not_final } = create.definition else {
+        panic!("expected object subtype");
+    };
+    assert_eq!(under, Some(ObjectName::from(vec![Ident::new("HR"), Ident::with_quote('"', "BaseType")])));
+    assert!(not_final);
+    assert!(matches!(&elements[1], OracleObjectTypeElement::Method(method)
+        if method.overriding == Some(true) && method.modifier == OracleObjectTypeMethodModifier::Member));
+    let statement = parse_one("CREATE TYPE child_t UNDER parent_t (extra NUMBER) FINAL");
+    assert_eq!(parse_one(&statement.to_string()), statement);
+    let statement = parse_one(
+        "CREATE TYPE child_t UNDER parent_t (OVERRIDING MEMBER FUNCTION score RETURN NUMBER)"
+    );
+    assert_eq!(parse_one(&statement.to_string()), statement);
+    for sql in [
+        "CREATE TYPE child_t AS UNDER parent_t (extra NUMBER)",
+        "CREATE TYPE child_t UNDER (extra NUMBER)",
+        "CREATE TYPE child_t UNDER parent_t AS OBJECT (extra NUMBER)",
+        "CREATE TYPE child_t UNDER parent_t (extra NUMBER) FINAL NOT FINAL",
+        "CREATE TYPE child_t UNDER parent_t (extra NUMBER, OVERRIDING OVERRIDING MEMBER FUNCTION p RETURN NUMBER)",
+    ] {
+        assert!(Parser::parse_sql(&OracleDialect {}, sql).is_err(), "{sql}");
+    }
+    assert!(Parser::parse_sql(&PostgreSqlDialect {},
+        "CREATE TYPE child_t UNDER parent_t (extra integer)").is_err());
+}
+
+#[test]
+fn oracle_synonym_editionability_is_explicit() {
+    for (sql, expected, expected_public) in [
+        ("CREATE SYNONYM s FOR t", None, false),
+        ("CREATE OR REPLACE EDITIONABLE SYNONYM app.s FOR app.t", Some(true), false),
+        ("CREATE NONEDITIONABLE SYNONYM s FOR t", Some(false), false),
+        ("CREATE NONEDITIONABLE PUBLIC SYNONYM s FOR app.t", Some(false), true),
+    ] {
+        let statement = parse_one(sql);
+        assert_eq!(parse_one(&statement.to_string()), statement);
+        let Statement::OracleCreate(create) = statement else { panic!("expected Oracle CREATE"); };
+        assert!(matches!(create.definition,
+            OracleCreateDefinition::Synonym { editionable, public, .. }
+            if editionable == expected && public == expected_public));
+    }
+    for sql in [
+        "CREATE EDITIONABLE NONEDITIONABLE SYNONYM s FOR t",
+        "CREATE PUBLIC NONEDITIONABLE SYNONYM s FOR t",
+        "CREATE AND COMPILE SYNONYM s FOR t",
+    ] {
+        assert!(Parser::parse_sql(&OracleDialect {}, sql).is_err(), "{sql}");
+    }
+    assert!(Parser::parse_sql(&PostgreSqlDialect {},
+        "CREATE EDITIONABLE SYNONYM s FOR t").is_err());
+}
+
+#[test]
+fn oracle_set_container_is_a_system_privilege() {
+    for sql in [
+        "GRANT SET CONTAINER TO app",
+        "GRANT SET CONTAINER, CREATE SESSION TO app, app_role WITH ADMIN OPTION",
+        "GRANT CREATE SESSION, SET CONTAINER TO app",
+        "REVOKE SET CONTAINER FROM app",
+        "REVOKE CREATE SESSION, SET CONTAINER FROM app, app_role",
+    ] {
+        let statement = parse_one(sql);
+        assert_eq!(parse_one(&statement.to_string()), statement);
+        let Statement::OracleCommand(command) = statement else { panic!("expected system privilege"); };
+        let privileges = match command.command {
+            OracleCommand::GrantSystemPrivileges { privileges, .. }
+            | OracleCommand::RevokeSystemPrivileges { privileges, .. } => privileges,
+            _ => panic!("expected system grant or revoke"),
+        };
+        assert!(privileges.contains(&OracleSystemPrivilege::SetContainer));
+    }
+    for sql in [
+        "GRANT SET CONTAINER ON app TO other_user",
+        "GRANT SET CONTAINER FROM app",
+        "REVOKE SET CONTAINER TO app",
+        "REVOKE SET CONTAINER FROM app WITH ADMIN OPTION",
+    ] {
+        assert!(Parser::parse_sql(&OracleDialect {}, sql).is_err(), "{sql}");
+    }
+    assert!(Parser::parse_sql(&PostgreSqlDialect {},
+        "GRANT SET CONTAINER TO app").is_err());
+}
+
+#[test]
+fn oracle_view_and_synonym_alter_editionability_is_typed() {
+    for (object, expected_type) in [
+        ("VIEW", sqlparser::ast::OracleAlterObjectType::View),
+        ("SYNONYM", sqlparser::ast::OracleAlterObjectType::Synonym),
+        ("PUBLIC SYNONYM", sqlparser::ast::OracleAlterObjectType::PublicSynonym),
+    ] {
+        for (clause, expected) in [("EDITIONABLE", true), ("NONEDITIONABLE", false)] {
+            let sql = format!("ALTER {object} app.item {clause}");
+            let statement = parse_one(&sql);
+            assert_eq!(parse_one(&statement.to_string()), statement);
+            let Statement::OracleAlter(alter) = statement else { panic!("expected native ALTER"); };
+            assert_eq!(alter.object_type, expected_type);
+            assert_eq!(alter.operation, OracleAlterOperation::Editionable(expected));
+            assert!(matches!(alter.target, sqlparser::ast::OracleAlterTarget::Name(name)
+                if name.to_string() == "APP.ITEM"));
+        }
+        for suffix in ["EDITIONABLE NONEDITIONABLE", "COMPILE EDITIONABLE"] {
+            let sql = format!("ALTER {object} app.item {suffix}");
+            assert!(Parser::parse_sql(&OracleDialect {}, &sql).is_err(), "{sql}");
+        }
+    }
+    assert!(Parser::parse_sql(&PostgreSqlDialect {},
+        "ALTER VIEW app.item EDITIONABLE").is_err());
 }

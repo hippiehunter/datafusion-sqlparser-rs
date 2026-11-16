@@ -976,6 +976,12 @@ pub enum Expr {
         json_predicate_type: Option<JsonPredicateType>,
         /// The unique keys constraint
         unique_keys: Option<JsonPredicateUniqueKeyConstraint>,
+        /// Oracle `FORMAT JSON` input annotation.
+        format_json: bool,
+        /// Oracle JSON syntax acceptance mode.
+        json_mode: Option<JsonPredicateMode>,
+        /// Oracle top-level scalar acceptance policy.
+        scalar_policy: Option<JsonScalarPolicy>,
     },
     /// Oracle floating-point and object type predicates.
     OracleIs {
@@ -2083,11 +2089,23 @@ impl fmt::Display for Expr {
                 negated,
                 json_predicate_type,
                 unique_keys,
+                format_json,
+                json_mode,
+                scalar_policy,
             } => {
                 let not_ = if *negated { "NOT " } else { "" };
                 write!(f, "{expr} IS {not_}JSON")?;
                 if let Some(json_type) = json_predicate_type {
                     write!(f, " {json_type}")?;
+                }
+                if *format_json {
+                    write!(f, " FORMAT JSON")?;
+                }
+                if let Some(mode) = json_mode {
+                    write!(f, " {mode}")?;
+                }
+                if let Some(policy) = scalar_policy {
+                    write!(f, " {policy} SCALARS")?;
                 }
                 if let Some(uk) = unique_keys {
                     write!(f, " {uk}")?;
@@ -4073,6 +4091,8 @@ pub enum SqlPsmDataType {
     /// Array-of-array declarations nest this variant. PostgreSQL ignores the
     /// declared dimensions and sizes, so they are not recorded.
     Array(Box<SqlPsmDataType>),
+    /// Intrinsic return clause of an Oracle object constructor.
+    SelfAsResult,
 }
 
 /// The assignment operator used for default values in declarations.
@@ -4287,6 +4307,7 @@ pub enum OracleAlterPlSqlUnitAction {
     },
     Enable,
     Disable,
+    Editionable(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
@@ -4489,6 +4510,8 @@ pub enum OracleTypeDefinition {
         not_null: bool,
     },
     Object {
+        /// Nominal supertype for an Oracle `UNDER` declaration.
+        under: Option<ObjectName>,
         elements: Vec<OracleObjectTypeElement>,
         not_final: bool,
     },
@@ -4513,6 +4536,7 @@ pub enum OracleObjectTypeElement {
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub struct OracleObjectTypeMethod {
     pub modifier: OracleObjectTypeMethodModifier,
+    pub overriding: Option<bool>,
     pub routine: OraclePlSqlRoutine,
 }
 
@@ -4522,6 +4546,9 @@ pub struct OracleObjectTypeMethod {
 pub enum OracleObjectTypeMethodModifier {
     Member,
     Static,
+    Map,
+    Order,
+    Constructor,
 }
 
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
@@ -4989,6 +5016,9 @@ impl fmt::Display for OracleAlterPlSqlUnit {
             }
             OracleAlterPlSqlUnitAction::Enable => write!(f, "ENABLE"),
             OracleAlterPlSqlUnitAction::Disable => write!(f, "DISABLE"),
+            OracleAlterPlSqlUnitAction::Editionable(value) => {
+                f.write_str(if *value { "EDITIONABLE" } else { "NONEDITIONABLE" })
+            }
         }
     }
 }
@@ -5237,12 +5267,18 @@ impl fmt::Display for OracleObjectTypeMethodModifier {
         match self {
             Self::Member => write!(f, "MEMBER"),
             Self::Static => write!(f, "STATIC"),
+            Self::Map => write!(f, "MAP MEMBER"),
+            Self::Order => write!(f, "ORDER MEMBER"),
+            Self::Constructor => write!(f, "CONSTRUCTOR"),
         }
     }
 }
 
 impl fmt::Display for OracleObjectTypeMethod {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if let Some(overriding) = self.overriding {
+            write!(f, "{}OVERRIDING ", if overriding { "" } else { "NOT " })?;
+        }
         write!(f, "{} {}", self.modifier, self.routine)
     }
 }
@@ -5271,10 +5307,15 @@ impl fmt::Display for OracleTypeDefinition {
                 Ok(())
             }
             Self::Object {
+                under,
                 elements,
                 not_final,
             } => {
-                write!(f, "AS OBJECT ({})", display_comma_separated(elements))?;
+                if let Some(parent) = under {
+                    write!(f, "UNDER {parent} ({})", display_comma_separated(elements))?;
+                } else {
+                    write!(f, "AS OBJECT ({})", display_comma_separated(elements))?;
+                }
                 if *not_final {
                     write!(f, " NOT FINAL")?;
                 }
@@ -5563,6 +5604,7 @@ impl fmt::Display for SqlPsmDataType {
             SqlPsmDataType::Cursor(decl) => write!(f, "{}", decl),
             SqlPsmDataType::Array(element) => write!(f, "{}[]", element),
             SqlPsmDataType::Alias(target) => write!(f, "ALIAS FOR {}", target),
+            SqlPsmDataType::SelfAsResult => write!(f, "SELF AS RESULT"),
         }
     }
 }
@@ -5739,7 +5781,7 @@ impl fmt::Display for RaiseUsingItem {
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub enum RaiseMessage {
     FormatString(String),
-    ConditionName(Ident),
+    ConditionName(ObjectName),
     Sqlstate(String),
 }
 
@@ -6979,14 +7021,13 @@ impl Display for Set {
     }
 }
 
-/// A representation of a `WHEN` arm with all the identifiers catched and the statements to execute
-/// for the arm.
+/// A `WHEN` arm with its exception names and statements.
 ///
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub struct ExceptionWhen {
-    pub idents: Vec<Ident>,
+    pub idents: Vec<ObjectName>,
     pub statements: Vec<Statement>,
 }
 
@@ -9308,6 +9349,7 @@ pub enum OracleCreateDefinition {
         using: Expr,
     },
     Directory {
+        if_not_exists: bool,
         name: ObjectName,
         path: Expr,
         sharing: Option<Ident>,
@@ -9331,7 +9373,7 @@ pub enum OracleCreateDefinition {
     },
     Edition {
         name: ObjectName,
-        child_of: ObjectName,
+        child_of: Option<ObjectName>,
     },
     EndUser {
         name: ObjectName,
@@ -9472,6 +9514,7 @@ pub enum OracleCreateDefinition {
         statements: Vec<Statement>,
     },
     Synonym {
+        editionable: Option<bool>,
         public: bool,
         name: ObjectName,
         target: ObjectName,
@@ -9662,15 +9705,16 @@ impl fmt::Display for OracleCreateStatement {
                 if *public { "PUBLIC " } else { "" }
             ),
             OracleCreateDefinition::Directory {
+                if_not_exists,
                 name,
                 path,
                 sharing,
             } => {
-                write!(f, " DIRECTORY {name} AS {path}")?;
+                write!(f, " DIRECTORY {}{name}", if *if_not_exists { "IF NOT EXISTS " } else { "" })?;
                 if let Some(sharing) = sharing {
                     write!(f, " SHARING = {sharing}")?;
                 }
-                Ok(())
+                write!(f, " AS {path}")
             }
             OracleCreateDefinition::Directive {
                 name,
@@ -9715,7 +9759,11 @@ impl fmt::Display for OracleCreateStatement {
                 )
             }
             OracleCreateDefinition::Edition { name, child_of } => {
-                write!(f, " EDITION {name} AS CHILD OF {child_of}")
+                write!(f, " EDITION {name}")?;
+                if let Some(parent) = child_of {
+                    write!(f, " AS CHILD OF {parent}")?;
+                }
+                Ok(())
             }
             OracleCreateDefinition::EndUser {
                 name,
@@ -10053,14 +10101,20 @@ impl fmt::Display for OracleCreateStatement {
                 Ok(())
             }
             OracleCreateDefinition::Synonym {
+                editionable,
                 public,
                 name,
                 target,
-            } => write!(
-                f,
-                " {}SYNONYM {name} FOR {target}",
-                if *public { "PUBLIC " } else { "" }
-            ),
+            } => {
+                if let Some(editionable) = editionable {
+                    write!(f, " {}", if *editionable { "EDITIONABLE" } else { "NONEDITIONABLE" })?;
+                }
+                write!(
+                    f,
+                    " {}SYNONYM {name} FOR {target}",
+                    if *public { "PUBLIC " } else { "" }
+                )
+            }
             OracleCreateDefinition::MultiColumnDomain { name, columns } => {
                 write!(f, " DOMAIN {name} AS (")?;
                 for (index, column) in columns.iter().enumerate() {
@@ -10204,6 +10258,10 @@ pub enum OracleCommand {
         grantees: Vec<ObjectName>,
         admin_option: bool,
     },
+    RevokeSystemPrivileges {
+        privileges: Vec<OracleSystemPrivilege>,
+        grantees: Vec<ObjectName>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
@@ -10212,6 +10270,21 @@ pub enum OracleCommand {
 pub enum OracleSystemPrivilege {
     CreateSession,
     CreateTable,
+    CreateAnyEdition,
+    DropAnyEdition,
+    SetContainer,
+}
+
+impl fmt::Display for OracleSystemPrivilege {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Self::CreateSession => "CREATE SESSION",
+            Self::CreateTable => "CREATE TABLE",
+            Self::CreateAnyEdition => "CREATE ANY EDITION",
+            Self::DropAnyEdition => "DROP ANY EDITION",
+            Self::SetContainer => "SET CONTAINER",
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
@@ -10358,24 +10431,16 @@ impl fmt::Display for OracleCommandStatement {
                 admin_option,
             } => {
                 write!(f, "GRANT ")?;
-                for (index, privilege) in privileges.iter().enumerate() {
-                    if index > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(
-                        f,
-                        "{}",
-                        match privilege {
-                            OracleSystemPrivilege::CreateSession => "CREATE SESSION",
-                            OracleSystemPrivilege::CreateTable => "CREATE TABLE",
-                        }
-                    )?;
-                }
+                write!(f, "{}", display_comma_separated(privileges))?;
                 write!(f, " TO {}", display_comma_separated(grantees))?;
                 if *admin_option {
                     write!(f, " WITH ADMIN OPTION")?;
                 }
                 Ok(())
+            }
+            OracleCommand::RevokeSystemPrivileges { privileges, grantees } => {
+                write!(f, "REVOKE {} FROM {}", display_comma_separated(privileges),
+                    display_comma_separated(grantees))
             }
         }
     }
@@ -10455,6 +10520,7 @@ pub enum OracleAlterTarget {
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub enum OracleAlterOperation {
     Compile,
+    Editionable(bool),
     ConnectTo {
         user: ObjectName,
         password: Ident,
@@ -10511,6 +10577,10 @@ pub enum OracleAlterOperation {
         amount: Expr,
         tablespace: ObjectName,
         account_unlock: bool,
+    },
+    EnableEditions {
+        object_types: Vec<Ident>,
+        force: bool,
     },
 }
 
@@ -10746,6 +10816,9 @@ impl fmt::Display for OracleAlterStatement {
         }
         match &self.operation {
             OracleAlterOperation::Compile => write!(f, " COMPILE"),
+            OracleAlterOperation::Editionable(editionable) => write!(
+                f, " {}", if *editionable { "EDITIONABLE" } else { "NONEDITIONABLE" }
+            ),
             OracleAlterOperation::ConnectTo { user, password } => {
                 write!(f, " CONNECT TO {user} IDENTIFIED BY {password}")
             }
@@ -10818,6 +10891,16 @@ impl fmt::Display for OracleAlterStatement {
             OracleAlterOperation::ResourceValues(values) => {
                 for value in values {
                     write!(f, " {} {}", value.resource, value.value)?;
+                }
+                Ok(())
+            }
+            OracleAlterOperation::EnableEditions { object_types, force } => {
+                write!(f, " ENABLE EDITIONS")?;
+                if !object_types.is_empty() {
+                    write!(f, " FOR {}", display_comma_separated(object_types))?;
+                }
+                if *force {
+                    write!(f, " FORCE")?;
                 }
                 Ok(())
             }
@@ -13868,6 +13951,8 @@ pub enum Action {
     },
     UseForRewrite,
     Usage,
+    Write,
+    Use,
 }
 
 impl fmt::Display for Action {
@@ -13918,6 +14003,8 @@ impl fmt::Display for Action {
             Action::Update { .. } => f.write_str("UPDATE")?,
             Action::UseForRewrite => f.write_str("USE FOR REWRITE")?,
             Action::Usage => f.write_str("USAGE")?,
+            Action::Write => f.write_str("WRITE")?,
+            Action::Use => f.write_str("USE")?,
         };
         match self {
             Action::Insert { columns }
@@ -14065,6 +14152,10 @@ pub enum GrantObjects {
     ForeignDataWrappers(Vec<ObjectName>),
     /// Grant privileges on foreign servers.
     ForeignServers(Vec<ObjectName>),
+    /// Oracle directory object privileges.
+    Directories(Vec<ObjectName>),
+    /// Oracle edition object privileges.
+    Editions(Vec<ObjectName>),
     /// Grant privileges on specific views
     Views(Vec<ObjectName>),
     /// Grant privileges on specific warehouses
@@ -14138,6 +14229,12 @@ pub enum GrantObjects {
 impl fmt::Display for GrantObjects {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            GrantObjects::Directories(directories) => {
+                write!(f, "DIRECTORY {}", display_comma_separated(directories))
+            }
+            GrantObjects::Editions(editions) => {
+                write!(f, "EDITION {}", display_comma_separated(editions))
+            }
             GrantObjects::Sequences(sequences) => {
                 write!(f, "SEQUENCE {}", display_comma_separated(sequences))
             }
@@ -15096,6 +15193,25 @@ pub enum FunctionArgumentClause {
     JsonQuotes(JsonQuotesClause),
     /// `FORMAT JSON [ENCODING ...]` applied to a `JSON_ARRAY` query argument.
     JsonFormat(JsonFormatClause),
+    /// Oracle `CHR` national character set selector.
+    UsingNcharCs,
+    /// Oracle JSON serialization layout option.
+    JsonPretty,
+    /// Oracle JSON serialization escaping option.
+    JsonAscii,
+    /// Oracle JSON serialization member ordering option.
+    JsonOrdered,
+    /// Oracle extended scalar encoding for JSON construction and serialization.
+    JsonExtended,
+    /// Oracle JSON serialization overflow option.
+    JsonTruncate,
+    /// Oracle `JSON_SCALAR` SQL-null conversion policy.
+    JsonScalarNullPolicy(JsonScalarNullPolicy),
+    /// Oracle vector textual serialization return type and storage format.
+    VectorReturning {
+        data_type: DataType,
+        format: Option<VectorFormat>,
+    },
 }
 
 impl fmt::Display for FunctionArgumentClause {
@@ -15131,6 +15247,20 @@ impl fmt::Display for FunctionArgumentClause {
             }
             FunctionArgumentClause::JsonQuotes(quotes) => write!(f, "{quotes}"),
             FunctionArgumentClause::JsonFormat(format) => write!(f, "{format}"),
+            FunctionArgumentClause::UsingNcharCs => write!(f, "USING NCHAR_CS"),
+            FunctionArgumentClause::JsonPretty => write!(f, "PRETTY"),
+            FunctionArgumentClause::JsonAscii => write!(f, "ASCII"),
+            FunctionArgumentClause::JsonOrdered => write!(f, "ORDERED"),
+            FunctionArgumentClause::JsonExtended => write!(f, "EXTENDED"),
+            FunctionArgumentClause::JsonTruncate => write!(f, "TRUNCATE"),
+            FunctionArgumentClause::JsonScalarNullPolicy(policy) => write!(f, "{policy}"),
+            FunctionArgumentClause::VectorReturning { data_type, format } => {
+                write!(f, "RETURNING {data_type}")?;
+                if let Some(format) = format {
+                    write!(f, " FORMAT {format}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -18271,6 +18401,71 @@ impl Display for JsonNullClause {
     }
 }
 
+/// Oracle `JSON_SCALAR` SQL-null conversion policy.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum JsonScalarNullPolicy {
+    SqlNull,
+    JsonNull,
+    EmptyString,
+}
+
+impl Display for JsonScalarNullPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::SqlNull => "SQL NULL ON NULL",
+            Self::JsonNull => "JSON NULL ON NULL",
+            Self::EmptyString => "EMPTY STRING ON NULL",
+        })
+    }
+}
+
+/// Oracle JSON syntax acceptance mode.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum JsonPredicateMode {
+    Strict,
+    Lax,
+}
+
+impl Display for JsonPredicateMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self { Self::Strict => "STRICT", Self::Lax => "LAX" })
+    }
+}
+
+/// Oracle top-level JSON scalar acceptance policy.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum JsonScalarPolicy {
+    Allow,
+    Disallow,
+}
+
+impl Display for JsonScalarPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self { Self::Allow => "ALLOW", Self::Disallow => "DISALLOW" })
+    }
+}
+
+/// Oracle vector serialization storage format.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum VectorFormat {
+    Dense,
+    Sparse,
+}
+
+impl Display for VectorFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self { Self::Dense => "DENSE", Self::Sparse => "SPARSE" })
+    }
+}
+
 /// PostgreSQL JSON function RETURNING clause
 ///
 /// Example:
@@ -18859,6 +19054,7 @@ impl fmt::Display for OracleLikeKind {
 pub enum OracleIsPredicate {
     Nan,
     Infinite,
+    Dangling,
     Of { only: bool, types: Vec<ObjectName> },
 }
 
@@ -18867,6 +19063,7 @@ impl fmt::Display for OracleIsPredicate {
         match self {
             Self::Nan => f.write_str("NAN"),
             Self::Infinite => f.write_str("INFINITE"),
+            Self::Dangling => f.write_str("DANGLING"),
             Self::Of { only, types } => write!(
                 f,
                 "OF ({}{})",
