@@ -1832,7 +1832,23 @@ impl<'a> Tokenizer<'a> {
                             }
                         }
                         Some('<') => self.consume_for_binop(chars, "<<", Token::ShiftLeft),
-                        Some('-') if self.features.supports_geometric_types => {
+                        Some('#') if self.features.supports_vector_distance_operators => {
+                            // `<#>` is the negative dot product; `<#` alone is not an operator.
+                            if chars.peek_nth(1) == Some('>') {
+                                chars.next(); // consume '#'
+                                self.consume_for_binop(
+                                    chars,
+                                    "<#>",
+                                    Token::CustomBinaryOperator("<#>".to_string()),
+                                )
+                            } else {
+                                self.start_binop(chars, "<", Token::Lt)
+                            }
+                        }
+                        Some('-')
+                            if self.features.supports_geometric_types
+                                || self.features.supports_vector_distance_operators =>
+                        {
                             // Peek ahead: <-> is a distance operator, but <- alone is not
                             // a valid operator (it's used as a left-arrow in SQL/PGQ graph
                             // patterns where < and - are separate tokens).

@@ -1153,6 +1153,15 @@ pub trait Dialect: Debug + Any {
         false
     }
 
+    /// Returns true if the dialect lexes the vector distance operators
+    /// `<->` (Euclidean), `<=>` (cosine) and `<#>` (negative dot product)
+    /// without the full geometric operator set.
+    ///
+    /// Oracle: <https://docs.oracle.com/en/database/oracle/oracle-database/23/vecse/vector-distance-operators.html>
+    fn supports_vector_distance_operators(&self) -> bool {
+        false
+    }
+
     /// Returns true if the dialect supports `ORDER BY ALL`.
     /// `ALL` which means all columns of the SELECT clause.
     ///
@@ -1368,6 +1377,7 @@ pub trait Dialect: Debug + Any {
             requires_single_line_comment_whitespace: self.requires_single_line_comment_whitespace(),
             supports_array_typedef_with_brackets: self.supports_array_typedef_with_brackets(),
             supports_geometric_types: self.supports_geometric_types(),
+            supports_vector_distance_operators: self.supports_vector_distance_operators(),
             supports_order_by_all: self.supports_order_by_all(),
             supports_set_names: self.supports_set_names(),
             supports_space_separated_column_options: self.supports_space_separated_column_options(),
@@ -1486,6 +1496,7 @@ pub struct DialectFeatures {
     pub requires_single_line_comment_whitespace: bool,
     pub supports_array_typedef_with_brackets: bool,
     pub supports_geometric_types: bool,
+    pub supports_vector_distance_operators: bool,
     pub supports_order_by_all: bool,
     pub supports_set_names: bool,
     pub supports_space_separated_column_options: bool,
@@ -1700,6 +1711,7 @@ impl<D: Dialect> Dialect for DelegatingDialect<D> {
         requires_single_line_comment_whitespace,
         supports_array_typedef_with_brackets,
         supports_geometric_types,
+        supports_vector_distance_operators,
         supports_order_by_all,
         supports_set_names,
         supports_space_separated_column_options,

@@ -1585,6 +1585,20 @@ impl<'a> Parser<'a> {
             {
                 self.parse_plsql_conditional_compilation()
             }
+            // PL/pgSQL names every parameter positionally as `$n`, and `$n := value`
+            // assigns the parameter (OUT parameters included).
+            BorrowedToken::Placeholder(_)
+                if self.features.supports_plpgsql && self.in_procedural_body() =>
+            {
+                self.prev_token();
+                match self.parse_plpgsql_assignment()? {
+                    Some(assignment) => Ok(assignment),
+                    None => {
+                        self.advance_token();
+                        self.expected("an SQL statement", next_token)
+                    }
+                }
+            }
             BorrowedToken::Colon if self.dialect.is::<OracleDialect>() => {
                 self.prev_token();
                 let expr = self.parse_expr()?;
@@ -7609,27 +7623,26 @@ impl<'a> Parser<'a> {
                 Ok(Some(ListAggOnOverflow::Error))
             } else {
                 self.expect_keyword_is(Keyword::TRUNCATE)?;
+                // The filler and the count clause are both optional: a bare
+                // `ON OVERFLOW TRUNCATE` truncates with the default filler and
+                // `WITH COUNT`, as Oracle defines it.
                 let filler = match self.peek_token().token {
-                    BorrowedToken::Word(w)
-                        if w.keyword == Keyword::WITH || w.keyword == Keyword::WITHOUT =>
-                    {
-                        None
-                    }
                     BorrowedToken::SingleQuotedString(_)
                     | BorrowedToken::EscapedStringLiteral(_)
                     | BorrowedToken::UnicodeStringLiteral(_)
                     | BorrowedToken::NationalStringLiteral(_)
                     | BorrowedToken::HexStringLiteral(_) => Some(Box::new(self.parse_expr()?)),
-                    _ => self.expected(
-                        "either filler, WITH, or WITHOUT in LISTAGG",
-                        self.peek_token(),
-                    )?,
+                    _ => None,
                 };
-                let with_count = self.parse_keyword(Keyword::WITH);
-                if !with_count && !self.parse_keyword(Keyword::WITHOUT) {
-                    self.expected("either WITH or WITHOUT in LISTAGG", self.peek_token())?;
-                }
-                self.expect_keyword_is(Keyword::COUNT)?;
+                let with_count = if self.parse_keyword(Keyword::WITH) {
+                    self.expect_keyword_is(Keyword::COUNT)?;
+                    true
+                } else if self.parse_keyword(Keyword::WITHOUT) {
+                    self.expect_keyword_is(Keyword::COUNT)?;
+                    false
+                } else {
+                    true
+                };
                 Ok(Some(ListAggOnOverflow::Truncate { filler, with_count }))
             }
         } else {
@@ -8229,7 +8242,10 @@ impl<'a> Parser<'a> {
             {
                 Some(BinaryOperator::PipeAndGt)
             }
-            BorrowedToken::TwoWayArrow if self.features.supports_geometric_types => {
+            BorrowedToken::TwoWayArrow
+                if self.features.supports_geometric_types
+                    || self.features.supports_vector_distance_operators =>
+            {
                 Some(BinaryOperator::LtDashGt)
             }
             BorrowedToken::LeftAngleBracketCaret if self.features.supports_geometric_types => {
@@ -17569,6 +17585,8 @@ impl<'a> Parser<'a> {
         } else if self.parse_keyword(Keyword::COMMENT) {
             let s = self.parse_literal_string()?;
             Ok(Some(IndexOption::Comment(s)))
+        } else if self.dialect.is::<OracleDialect>() && self.parse_keyword(Keyword::INVISIBLE) {
+            Ok(Some(IndexOption::Invisible))
         } else {
             Ok(None)
         }
@@ -29865,19 +29883,56 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let partitions = if interval.is_some() {
+        let hash_partitions = if self.dialect.is::<OracleDialect>()
+            && strategy == PartitionStrategy::Hash
+            && self.parse_keyword(Keyword::PARTITIONS)
+        {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        // An interval table lists its initial range partitions; any other
+        // Oracle range, list or hash table may list its partitions.
+        let lists_partitions = interval.is_some()
+            || self.dialect.is::<OracleDialect>()
+                && hash_partitions.is_none()
+                && strategy != PartitionStrategy::Reference
+                && self.peek_token().token == BorrowedToken::LParen
+                && matches!(
+                    self.peek_nth_token(1).token,
+                    BorrowedToken::Word(ref word) if word.keyword == Keyword::PARTITION
+                );
+        let partitions = if lists_partitions {
             self.expect_token(&BorrowedToken::LParen)?;
             let partitions = self.parse_comma_separated(|parser| {
                 parser.expect_keyword(Keyword::PARTITION)?;
                 let name = parser.parse_object_name(false)?;
-                parser.expect_keywords(&[Keyword::VALUES, Keyword::LESS, Keyword::THAN])?;
-                parser.expect_token(&BorrowedToken::LParen)?;
-                let values_less_than = parser.parse_comma_separated(Parser::parse_expr)?;
-                parser.expect_token(&BorrowedToken::RParen)?;
-                Ok(OraclePartitionDefinition {
-                    name,
-                    values_less_than,
-                })
+                let bound = match strategy {
+                    PartitionStrategy::Range => {
+                        parser.expect_keywords(&[Keyword::VALUES, Keyword::LESS, Keyword::THAN])?;
+                        parser.expect_token(&BorrowedToken::LParen)?;
+                        let values = parser.parse_comma_separated(Parser::parse_expr)?;
+                        parser.expect_token(&BorrowedToken::RParen)?;
+                        OraclePartitionBound::LessThan(values)
+                    }
+                    PartitionStrategy::List => {
+                        parser.expect_keyword(Keyword::VALUES)?;
+                        parser.expect_token(&BorrowedToken::LParen)?;
+                        let bound = if parser.parse_keyword(Keyword::DEFAULT) {
+                            OraclePartitionBound::Default
+                        } else {
+                            OraclePartitionBound::In(
+                                parser.parse_comma_separated(Parser::parse_expr)?,
+                            )
+                        };
+                        parser.expect_token(&BorrowedToken::RParen)?;
+                        bound
+                    }
+                    PartitionStrategy::Hash | PartitionStrategy::Reference => {
+                        OraclePartitionBound::Hash
+                    }
+                };
+                Ok(OraclePartitionDefinition { name, bound })
             })?;
             self.expect_token(&BorrowedToken::RParen)?;
             partitions
@@ -29890,6 +29945,7 @@ impl<'a> Parser<'a> {
             columns,
             interval,
             partitions,
+            hash_partitions,
         })
     }
 

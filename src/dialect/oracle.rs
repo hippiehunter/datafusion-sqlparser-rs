@@ -71,6 +71,10 @@ impl Dialect for OracleDialect {
         }
     }
 
+    fn supports_vector_distance_operators(&self) -> bool {
+        true
+    }
+
     fn supports_group_by_expr(&self) -> bool {
         true
     }

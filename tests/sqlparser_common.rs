@@ -3358,6 +3358,15 @@ fn parse_listagg() {
     verified_stmt("SELECT LISTAGG(dateid ON OVERFLOW ERROR)");
     verified_stmt("SELECT LISTAGG(dateid ON OVERFLOW TRUNCATE N'...' WITH COUNT)");
     verified_stmt("SELECT LISTAGG(dateid ON OVERFLOW TRUNCATE X'deadbeef' WITH COUNT)");
+    // The filler and the count clause are optional; the count defaults to WITH.
+    one_statement_parses_to(
+        "SELECT LISTAGG(dateid ON OVERFLOW TRUNCATE)",
+        "SELECT LISTAGG(dateid ON OVERFLOW TRUNCATE WITH COUNT)",
+    );
+    one_statement_parses_to(
+        "SELECT LISTAGG(dateid ON OVERFLOW TRUNCATE '~')",
+        "SELECT LISTAGG(dateid ON OVERFLOW TRUNCATE '~' WITH COUNT)",
+    );
 }
 
 #[test]

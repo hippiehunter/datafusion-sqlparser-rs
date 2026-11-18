@@ -1440,6 +1440,9 @@ pub enum IndexOption {
     Using(IndexType),
     /// `COMMENT 'string'`: Specifies a comment for the index.
     Comment(String),
+    /// Oracle `INVISIBLE`: the index is maintained but the optimizer does
+    /// not use it.
+    Invisible,
 }
 
 impl fmt::Display for IndexOption {
@@ -1447,6 +1450,7 @@ impl fmt::Display for IndexOption {
         match self {
             Self::Using(index_type) => write!(f, "USING {index_type}"),
             Self::Comment(s) => write!(f, "COMMENT '{s}'"),
+            Self::Invisible => write!(f, "INVISIBLE"),
         }
     }
 }
@@ -2741,8 +2745,11 @@ pub struct PartitionByClause {
     pub columns: Vec<PartitionKeyDef>,
     /// Oracle interval expression for range partitioning.
     pub interval: Option<Expr>,
-    /// Oracle initial range partitions.
+    /// Oracle partition definitions: the initial range partitions of an
+    /// interval table, or the partitions a range, list or hash table lists.
     pub partitions: Vec<OraclePartitionDefinition>,
+    /// Oracle hash partitioning's `PARTITIONS n`.
+    pub hash_partitions: Option<Expr>,
 }
 
 impl fmt::Display for PartitionByClause {
@@ -2755,6 +2762,9 @@ impl fmt::Display for PartitionByClause {
         )?;
         if let Some(interval) = &self.interval {
             write!(f, " INTERVAL ({interval})")?;
+        }
+        if let Some(count) = &self.hash_partitions {
+            write!(f, " PARTITIONS {count}")?;
         }
         if !self.partitions.is_empty() {
             write!(f, " ({})", display_comma_separated(&self.partitions))?;
@@ -2789,18 +2799,38 @@ impl fmt::Display for PartitionStrategy {
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub struct OraclePartitionDefinition {
     pub name: ObjectName,
-    pub values_less_than: Vec<Expr>,
+    pub bound: OraclePartitionBound,
 }
 
 impl fmt::Display for OraclePartitionDefinition {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "PARTITION {} VALUES LESS THAN ({})",
-            self.name,
-            display_comma_separated(&self.values_less_than)
-        )
+        write!(f, "PARTITION {}", self.name)?;
+        match &self.bound {
+            OraclePartitionBound::LessThan(values) => {
+                write!(f, " VALUES LESS THAN ({})", display_comma_separated(values))
+            }
+            OraclePartitionBound::In(values) => {
+                write!(f, " VALUES ({})", display_comma_separated(values))
+            }
+            OraclePartitionBound::Default => write!(f, " VALUES (DEFAULT)"),
+            OraclePartitionBound::Hash => Ok(()),
+        }
     }
+}
+
+/// The rows an Oracle partition definition holds.
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum OraclePartitionBound {
+    /// Range partitioning: `VALUES LESS THAN (bound, ...)`.
+    LessThan(Vec<Expr>),
+    /// List partitioning: `VALUES (value, ...)`.
+    In(Vec<Expr>),
+    /// List partitioning: `VALUES (DEFAULT)`.
+    Default,
+    /// Hash partitioning names a partition and gives no bound.
+    Hash,
 }
 
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]

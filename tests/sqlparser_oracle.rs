@@ -15,7 +15,7 @@
 // limitations under the License.
 
 use sqlparser::ast::{
-    Action, AlterColumnOperation, AlterTableOperation, AlternativeQuotedString, DataType, Expr,
+    Action, AlterColumnOperation, BinaryOperator, AlterTableOperation, AlternativeQuotedString, DataType, Expr,
     FunctionArgumentClause, FunctionArguments, GeneratedAs, GrantObjects, GraphPropertiesClause,
     Ident, IdentityColumnOption, IntervalFields, JsonOnBehavior, JsonPredicateMode,
     JsonScalarNullPolicy, JsonScalarPolicy,
@@ -2590,7 +2590,10 @@ fn oracle_interval_and_reference_partitioning_are_typed() {
                     ..
                 }),
             ..
-        }) if partitions.len() == 1 && partitions[0].values_less_than.len() == 1
+        }) if partitions.len() == 1 && matches!(
+            &partitions[0].bound,
+            sqlparser::ast::OraclePartitionBound::LessThan(values) if values.len() == 1
+        )
     ));
 
     let reference = parse_one(
@@ -3874,4 +3877,84 @@ fn oracle_view_and_synonym_alter_editionability_is_typed() {
     }
     assert!(Parser::parse_sql(&PostgreSqlDialect {},
         "ALTER VIEW app.item EDITIONABLE").is_err());
+}
+
+#[test]
+fn oracle_vector_distance_operators_lex_without_geometric_types() {
+    let Statement::Query(query) = parse_one("SELECT a <-> b, a <=> b, a <#> b FROM t") else {
+        panic!("expected a query");
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        panic!("expected a SELECT");
+    };
+    let operators = select
+        .projection
+        .iter()
+        .map(|item| match item {
+            SelectItem::UnnamedExpr(Expr::BinaryOp { op, .. }) => op.clone(),
+            other => panic!("expected a binary operator, got {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        operators,
+        [
+            BinaryOperator::LtDashGt,
+            BinaryOperator::Spaceship,
+            BinaryOperator::Custom("<#>".to_string()),
+        ]
+    );
+    // `<-` alone is not an operator: it stays less-than of a negation.
+    let Statement::Query(query) = parse_one("SELECT a <- b FROM t") else {
+        panic!("expected a query");
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        panic!("expected a SELECT");
+    };
+    assert!(matches!(
+        &select.projection[0],
+        SelectItem::UnnamedExpr(Expr::BinaryOp { op: BinaryOperator::Lt, .. })
+    ));
+}
+
+#[test]
+fn oracle_create_index_records_invisible() {
+    let Statement::CreateIndex(create) = parse_one("CREATE INDEX ca_idx ON ca_t(grp) INVISIBLE") else {
+        panic!("expected CREATE INDEX");
+    };
+    assert_eq!(create.index_options, vec![sqlparser::ast::IndexOption::Invisible]);
+    assert_eq!(create.to_string(), "CREATE INDEX CA_IDX ON CA_T(GRP) INVISIBLE");
+    assert!(Parser::parse_sql(&PostgreSqlDialect {}, "CREATE INDEX i ON t(c) INVISIBLE").is_err());
+}
+
+#[test]
+fn oracle_range_list_and_hash_partition_definitions_are_typed() {
+    type OraclePartitionBound = sqlparser::ast::OraclePartitionBound;
+    type PartitionByClause = sqlparser::ast::PartitionByClause;
+    let partition_by = |sql: &str| match parse_one(sql) {
+        Statement::CreateTable(sqlparser::ast::CreateTable { partition_by: Some(partition_by), .. }) => partition_by,
+        other => panic!("expected a partitioned CREATE TABLE: {other}"),
+    };
+    let range: PartitionByClause = partition_by(
+        "CREATE TABLE t (id NUMBER, v NUMBER) PARTITION BY RANGE(id) \
+         (PARTITION p1 VALUES LESS THAN(10), PARTITION p2 VALUES LESS THAN(MAXVALUE))",
+    );
+    assert_eq!(range.partitions.len(), 2);
+    assert!(matches!(&range.partitions[1].bound, OraclePartitionBound::LessThan(values) if values.len() == 1));
+    let list = partition_by(
+        "CREATE TABLE t (id NUMBER, g VARCHAR2(5)) PARTITION BY LIST(g) \
+         (PARTITION p1 VALUES('a'), PARTITION p2 VALUES(DEFAULT))",
+    );
+    assert!(matches!(&list.partitions[0].bound, OraclePartitionBound::In(values) if values.len() == 1));
+    assert_eq!(list.partitions[1].bound, OraclePartitionBound::Default);
+    let hash = partition_by("CREATE TABLE t (id NUMBER) PARTITION BY HASH(id) PARTITIONS 2");
+    assert!(hash.hash_partitions.is_some());
+    assert!(hash.partitions.is_empty());
+    for sql in [
+        "CREATE TABLE t (id NUMBER) PARTITION BY RANGE(id) (PARTITION p1 VALUES LESS THAN(10))",
+        "CREATE TABLE t (g VARCHAR2(5)) PARTITION BY LIST(g) (PARTITION p1 VALUES('a'), PARTITION p2 VALUES(DEFAULT))",
+        "CREATE TABLE t (id NUMBER) PARTITION BY HASH(id) PARTITIONS 2",
+    ] {
+        let statement = parse_one(sql);
+        assert_eq!(parse_one(&statement.to_string()), statement, "{sql}");
+    }
 }

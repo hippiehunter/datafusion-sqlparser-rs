@@ -81,7 +81,8 @@ pub use self::ddl::{
     IdentityPropertyOrder, IndexColumn, IndexOption, IndexType, KeyOrIndexDisplay,
     NullsDistinctOption, OperatorArgTypes, OperatorClassItem, OperatorPurpose,
     OracleCreateMaterializedViewOptions, OracleCreateViewOptions, OracleMaterializedViewBuild,
-    OracleModifyColumn, OracleObjectView, OraclePartitionDefinition, OracleViewConstraint, Owner,
+    OracleModifyColumn, OracleObjectView, OraclePartitionBound, OraclePartitionDefinition,
+    OracleViewConstraint, Owner,
     Partition, PartitionByClause, PartitionKeyDef, PartitionKeyExpr, PartitionStrategy,
     ProcedureParam, ReferentialAction, RenameTableNameKind, ReplicaIdentity, SplitPartitionTarget,
     TableDistribution, TriggerGroup, TriggerObjectKind, Truncate,
@@ -15355,7 +15356,8 @@ pub enum ListAggOnOverflow {
     /// `ON OVERFLOW ERROR`
     Error,
 
-    /// `ON OVERFLOW TRUNCATE [ <filler> ] WITH[OUT] COUNT`
+    /// `ON OVERFLOW TRUNCATE [ <filler> ] [ WITH[OUT] COUNT ]`; an absent
+    /// count clause is `WITH COUNT`.
     Truncate {
         filler: Option<Box<Expr>>,
         with_count: bool,
