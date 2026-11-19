@@ -9252,6 +9252,8 @@ pub struct OracleIndexOptions {
     pub vector_parameters: Vec<OracleIndexParameter>,
     /// `PARALLEL [<degree>]`. `Some(None)` is the bare keyword.
     pub parallel: Option<Option<Expr>>,
+    /// `INVISIBLE`: the index is maintained but the optimizer ignores it.
+    pub invisible: bool,
 }
 
 /// The two vector index access structures Oracle exposes: an in-memory
@@ -9918,6 +9920,9 @@ impl fmt::Display for OracleCreateStatement {
                     if let Some(degree) = degree {
                         write!(f, " {degree}")?;
                     }
+                }
+                if options.invisible {
+                    write!(f, " INVISIBLE")?;
                 }
                 Ok(())
             }
@@ -10627,6 +10632,8 @@ pub enum OracleCreateTableKind {
     PrivateTemporary,
     Blockchain,
     Immutable,
+    /// `CREATE TABLE ... ORGANIZATION INDEX`
+    IndexOrganized,
 }
 
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
@@ -10644,6 +10651,8 @@ pub enum OracleCreateTableOptions {
         no_delete_after_insert: bool,
         hashing: Option<OracleBlockchainHashing>,
     },
+    /// `ORGANIZATION INDEX`
+    IndexOrganized,
 }
 
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
@@ -10702,11 +10711,12 @@ impl fmt::Display for OracleCreateTable {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(
             f,
-            "CREATE {} TABLE {} (",
+            "CREATE {}TABLE {} (",
             match self.kind {
-                OracleCreateTableKind::PrivateTemporary => "PRIVATE TEMPORARY",
-                OracleCreateTableKind::Blockchain => "BLOCKCHAIN",
-                OracleCreateTableKind::Immutable => "IMMUTABLE",
+                OracleCreateTableKind::PrivateTemporary => "PRIVATE TEMPORARY ",
+                OracleCreateTableKind::Blockchain => "BLOCKCHAIN ",
+                OracleCreateTableKind::Immutable => "IMMUTABLE ",
+                OracleCreateTableKind::IndexOrganized => "",
             },
             self.name,
         )?;
@@ -10753,6 +10763,7 @@ impl fmt::Display for OracleCreateTable {
                 }
                 Ok(())
             }
+            OracleCreateTableOptions::IndexOrganized => f.write_str(" ORGANIZATION INDEX"),
         }
     }
 }

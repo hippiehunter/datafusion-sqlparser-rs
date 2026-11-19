@@ -2467,6 +2467,7 @@ impl<'a> Parser<'a> {
                     target_accuracy: None,
                     vector_parameters: vec![],
                     parallel: None,
+                    invisible: false,
                 };
                 if matches!(kind, OracleIndexKind::Vector) {
                     options.vector_organization = Some(self.parse_vector_index_organization()?);
@@ -2509,11 +2510,21 @@ impl<'a> Parser<'a> {
                     options.local = self.consume_oracle_words(&["LOCAL"]);
                     options.online = self.consume_oracle_words(&["ONLINE"]);
                 }
-                if self.consume_oracle_words(&["PARALLEL"]) {
-                    options.parallel = Some(match self.peek_token().token {
-                        BorrowedToken::Number(_, _) => Some(self.parse_expr()?),
-                        _ => None,
-                    });
+                // The trailing index attributes come in any order, each at
+                // most once.
+                loop {
+                    if options.parallel.is_none() && self.consume_oracle_words(&["PARALLEL"]) {
+                        options.parallel = Some(match self.peek_token().token {
+                            BorrowedToken::Number(_, _) => Some(self.parse_expr()?),
+                            _ => None,
+                        });
+                        continue;
+                    }
+                    if !options.invisible && self.consume_oracle_words(&["INVISIBLE"]) {
+                        options.invisible = true;
+                        continue;
+                    }
+                    break;
                 }
                 OracleCreateDefinition::Index {
                     kind,
@@ -2926,7 +2937,11 @@ impl<'a> Parser<'a> {
                     nulls_distinct: None,
                     with: vec![],
                     predicate: None,
-                    index_options: vec![],
+                    index_options: if options.invisible {
+                        vec![IndexOption::Invisible]
+                    } else {
+                        vec![]
+                    },
                     alter_options: vec![],
                 }));
             }
@@ -6203,8 +6218,10 @@ impl<'a> Parser<'a> {
                     }
                     // A qualified name calls these functions plainly: the
                     // special argument syntax of `SUBSTRING (x FROM y)` and
-                    // its kin belongs to the unqualified keyword, as in
-                    // PostgreSQL's grammar (`pg_catalog.substr('abc', 2)`).
+                    // its kin, and the subquery operand of `EXISTS (...)`,
+                    // belong to the unqualified keyword, as in PostgreSQL's
+                    // grammar (`pg_catalog.substr('abc', 2)`) and Oracle's
+                    // collection methods (`keys.EXISTS('k')`).
                     BorrowedToken::Word(word)
                         if Self::is_all_ident(&root, &chain)
                             && self.peek_nth_token_ref(1).token == BorrowedToken::LParen
@@ -6215,6 +6232,7 @@ impl<'a> Parser<'a> {
                                     | Keyword::TRIM
                                     | Keyword::POSITION
                                     | Keyword::OVERLAY
+                                    | Keyword::EXISTS
                             ) =>
                     {
                         let name =
@@ -6593,6 +6611,12 @@ impl<'a> Parser<'a> {
         let args = self.with_state(state, |parser| {
             if parser.dialect.is::<OracleDialect>() && parser.is_oracle_special_function(&name) {
                 parser.parse_oracle_special_function_arguments(&name)
+            } else if parser.is_oracle_json_transform(&name) {
+                parser.parse_oracle_json_transform_arguments()
+            } else if parser.is_oracle_xmlquery(&name) {
+                parser.parse_oracle_xmlquery_arguments()
+            } else if let Some(arguments) = parser.maybe_parse_oracle_conversion_arguments(&name)? {
+                Ok(arguments)
             } else if parser.peek_json_array_query(&name) {
                 parser.parse_json_array_query_argument_list()
             } else {
@@ -10178,6 +10202,10 @@ impl<'a> Parser<'a> {
                 self.expect_keyword(Keyword::DEFINITION)?;
                 OracleCreateTableOptions::PrivateTemporary { drop_definition }
             }
+            OracleCreateTableKind::IndexOrganized => {
+                self.expect_keywords(&[Keyword::ORGANIZATION, Keyword::INDEX])?;
+                OracleCreateTableOptions::IndexOrganized
+            }
             OracleCreateTableKind::Blockchain | OracleCreateTableKind::Immutable => {
                 self.expect_keywords(&[Keyword::NO, Keyword::DROP, Keyword::UNTIL])?;
                 let no_drop_until = self.parse_expr()?;
@@ -13249,7 +13277,8 @@ impl<'a> Parser<'a> {
                     if connection_limit.is_some() {
                         parser_err!("Found multiple CONNECTION LIMIT", loc)
                     } else {
-                        connection_limit = Some(Expr::Value(self.parse_number_value()?));
+                        // PostgreSQL's `CONNECTION LIMIT SignedIconst`: -1 is no limit.
+                        connection_limit = Some(self.parse_number()?);
                         Ok(())
                     }
                 }
@@ -15884,6 +15913,22 @@ impl<'a> Parser<'a> {
         };
         let comment_after_column_def = None;
 
+        // `ORGANIZATION HEAP` names the ordinary table organization. `ORGANIZATION
+        // INDEX` is an index-organized table, its own statement family.
+        if self.dialect.is::<OracleDialect>()
+            && self.parse_keywords(&[Keyword::ORGANIZATION, Keyword::INDEX])
+        {
+            return Ok(Statement::OracleCreateTable(OracleCreateTable {
+                kind: OracleCreateTableKind::IndexOrganized,
+                name: table_name,
+                columns,
+                constraints,
+                options: OracleCreateTableOptions::IndexOrganized,
+            }));
+        }
+        if self.dialect.is::<OracleDialect>() {
+            let _ = self.parse_keywords(&[Keyword::ORGANIZATION, Keyword::HEAP]);
+        }
         if self.dialect.is::<OracleDialect>() && self.parse_keyword(Keyword::ORGANIZATION) {
             self.expect_keyword(Keyword::EXTERNAL)?;
             self.expect_token(&BorrowedToken::LParen)?;
@@ -16615,7 +16660,11 @@ impl<'a> Parser<'a> {
 
     pub fn parse_column_def(&self) -> Result<ColumnDef, ParserError> {
         let col_name = self.parse_identifier()?;
-        let data_type = self.parse_data_type()?;
+        let data_type = if self.column_type_omitted_for_generation_expression() {
+            DataType::derived_from_generation_expression()
+        } else {
+            self.parse_data_type()?
+        };
         let mut options = Vec::with_capacity(4);
         loop {
             if self.parse_keyword(Keyword::CONSTRAINT) {
@@ -16639,6 +16688,24 @@ impl<'a> Parser<'a> {
             data_type,
             options,
         })
+    }
+
+    /// Oracle lets a virtual column omit its data type, which its
+    /// generation expression then determines: `c [GENERATED ALWAYS] AS (expr)`.
+    fn column_type_omitted_for_generation_expression(&self) -> bool {
+        if !self.dialect.is::<OracleDialect>() {
+            return false;
+        }
+        let is_keyword = |token: &TokenWithSpan, keyword: Keyword| {
+            matches!(&token.token, BorrowedToken::Word(word) if word.keyword == keyword)
+        };
+        let is_lparen = |token: &TokenWithSpan| matches!(token.token, BorrowedToken::LParen);
+        let [first, second, third, fourth] = self.peek_tokens_ref::<4>();
+        (is_keyword(first, Keyword::AS) && is_lparen(second))
+            || (is_keyword(first, Keyword::GENERATED)
+                && is_keyword(second, Keyword::ALWAYS)
+                && is_keyword(third, Keyword::AS)
+                && is_lparen(fourth))
     }
 
     pub fn parse_optional_column_option(&self) -> Result<Option<ColumnOption>, ParserError> {
@@ -16673,6 +16740,27 @@ impl<'a> Parser<'a> {
             Ok(Some(ColumnOption::Comment(self.parse_comment_value()?)))
         } else if self.parse_keyword(Keyword::NULL) {
             Ok(Some(ColumnOption::Null))
+        } else if self.dialect.is::<OracleDialect>()
+            && self.parse_keywords(&[Keyword::DEFAULT, Keyword::ON, Keyword::NULL])
+        {
+            // Oracle `DEFAULT ON NULL [FOR INSERT ONLY | FOR INSERT AND
+            // UPDATE] <expr>`: the default also replaces an explicit NULL.
+            // It is kept as its words, the expression rendered as one of them.
+            let mut words = vec!["DEFAULT", "ON", "NULL"];
+            if self.parse_keywords(&[Keyword::FOR, Keyword::INSERT, Keyword::ONLY]) {
+                words.extend(["FOR", "INSERT", "ONLY"]);
+            } else if self.parse_keywords(&[
+                Keyword::FOR,
+                Keyword::INSERT,
+                Keyword::AND,
+                Keyword::UPDATE,
+            ]) {
+                words.extend(["FOR", "INSERT", "AND", "UPDATE"]);
+            }
+            let default = self.parse_column_option_expr()?;
+            let mut tokens: Vec<_> = words.into_iter().map(BorrowedToken::make_keyword).collect();
+            tokens.push(BorrowedToken::make_word(&default.to_string(), None));
+            Ok(Some(ColumnOption::DialectSpecific(tokens)))
         } else if self.parse_keyword(Keyword::DEFAULT) {
             Ok(Some(ColumnOption::Default(
                 self.parse_column_option_expr()?,
@@ -16804,7 +16892,7 @@ impl<'a> Parser<'a> {
         } else if self.parse_keyword(Keyword::GENERATED) {
             self.parse_optional_column_option_generated()
         } else if self.parse_keyword(Keyword::AS)
-            && dialect_of!(self is MySqlDialect | PostgreSqlDialect)
+            && dialect_of!(self is MySqlDialect | PostgreSqlDialect | OracleDialect)
         {
             self.parse_optional_column_option_as()
         } else if self.parse_keyword(Keyword::SRID)
@@ -20072,6 +20160,18 @@ impl<'a> Parser<'a> {
                     } else {
                         Ok(DataType::Float(precision))
                     }
+                }
+                // Oracle's ANSI REAL and DOUBLE PRECISION are the NUMBER
+                // subtypes FLOAT(63) and FLOAT(126), not IEEE binary floats.
+                Keyword::REAL if self.dialect.is::<OracleDialect>() => {
+                    Ok(DataType::Float(ExactNumberInfo::Precision(63)))
+                }
+                Keyword::DOUBLE
+                    if self.dialect.is::<OracleDialect>()
+                        && self.peek_keyword(Keyword::PRECISION) =>
+                {
+                    self.expect_keyword_is(Keyword::PRECISION)?;
+                    Ok(DataType::Float(ExactNumberInfo::Precision(126)))
                 }
                 Keyword::REAL => {
                     if self.parse_keyword(Keyword::UNSIGNED) {

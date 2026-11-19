@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "visitor")]
 use sqlparser_derive::{Visit, VisitMut};
 
-use crate::ast::{display_comma_separated, Ident, ObjectName, StructField};
+use crate::ast::{display_comma_separated, Ident, ObjectName, ObjectNamePart, StructField};
 
 use super::{value::escape_single_quote_string, ColumnDef};
 
@@ -433,6 +433,37 @@ pub enum DataType {
     ///
     /// [PostgreSQL]: https://www.postgresql.org/docs/current/sql-createfunction.html
     TypeOf(ObjectName),
+}
+
+/// The name of the [`DataType::Custom`] that stands for a type to be derived
+/// from a column's generation expression. An unquoted identifier cannot
+/// contain `<`, so no SQL text names this type.
+const DERIVED_FROM_GENERATION_EXPRESSION: &str = "<derived from generation expression>";
+
+impl DataType {
+    /// The type of a column whose definition omits it because the column's
+    /// generation expression determines it: Oracle's virtual column
+    /// `c [GENERATED ALWAYS] AS (expr) [VIRTUAL]`. The consumer derives the
+    /// type from the expression and replaces this marker; one that does not
+    /// meets a custom type no catalog can resolve.
+    pub fn derived_from_generation_expression() -> Self {
+        DataType::Custom(
+            ObjectName::from(vec![Ident::new(DERIVED_FROM_GENERATION_EXPRESSION)]),
+            Vec::new(),
+        )
+    }
+
+    /// Whether this is [`Self::derived_from_generation_expression`].
+    pub fn is_derived_from_generation_expression(&self) -> bool {
+        match self {
+            DataType::Custom(ObjectName(parts), modifiers) if modifiers.is_empty() => matches!(
+                parts.as_slice(),
+                [ObjectNamePart::Identifier(Ident { value, quote_style: None, .. })]
+                    if value == DERIVED_FROM_GENERATION_EXPRESSION
+            ),
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Display for DataType {

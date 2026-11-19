@@ -38,6 +38,183 @@ fn parse_one(sql: &str) -> Statement {
     statements.pop().unwrap()
 }
 
+/// A virtual column may omit its data type; the generation expression
+/// determines it. The column carries the derived-type marker, which no
+/// written type name produces.
+#[test]
+fn oracle_virtual_column_without_data_type() {
+    for sql in [
+        "CREATE TABLE t (v NUMBER, w GENERATED ALWAYS AS (v * 2) VIRTUAL)",
+        "CREATE TABLE t (v NUMBER, w GENERATED ALWAYS AS (v * 2))",
+        "CREATE TABLE t (v NUMBER, w AS (v * 2) VIRTUAL)",
+    ] {
+        let Statement::CreateTable(table) = parse_one(sql) else {
+            panic!("expected CREATE TABLE: {sql}");
+        };
+        assert!(!table.columns[0].data_type.is_derived_from_generation_expression());
+        let column = &table.columns[1];
+        assert!(column.data_type.is_derived_from_generation_expression(), "{sql}");
+        assert!(
+            matches!(
+                column.options.as_slice(),
+                [sqlparser::ast::ColumnOptionDef {
+                    option: sqlparser::ast::ColumnOption::Generated {
+                        generation_expr: Some(_),
+                        ..
+                    },
+                    ..
+                }]
+            ),
+            "{sql}"
+        );
+    }
+    let Statement::CreateTable(table) = parse_one("CREATE TABLE t (v NUMBER, w NUMBER AS (v * 2))")
+    else {
+        panic!("expected CREATE TABLE");
+    };
+    assert_eq!(table.columns[1].data_type.to_string(), "NUMBER");
+    let Statement::AlterTable(alter) =
+        parse_one("ALTER TABLE t ADD (z GENERATED ALWAYS AS (v + 1) VIRTUAL)")
+    else {
+        panic!("expected ALTER TABLE");
+    };
+    assert!(format!("{:?}", alter.operations).contains("<derived from generation expression>"));
+    // A quoted identifier spells the marker's text, but not the marker.
+    let Statement::CreateTable(table) =
+        parse_one("CREATE TABLE t (w \"<derived from generation expression>\")")
+    else {
+        panic!("expected CREATE TABLE");
+    };
+    assert!(!table.columns[0].data_type.is_derived_from_generation_expression());
+}
+
+#[test]
+fn oracle_real_and_double_precision_are_float_number_subtypes() {
+    let Statement::Query(query) =
+        parse_one("SELECT CAST(1 AS REAL), CAST(1 AS DOUBLE PRECISION) FROM dual")
+    else {
+        panic!("expected query");
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        panic!("expected SELECT");
+    };
+    let cast_types: Vec<&DataType> = select
+        .projection
+        .iter()
+        .map(|item| match item {
+            SelectItem::UnnamedExpr(Expr::Cast { data_type, .. }) => data_type,
+            other => panic!("expected CAST, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        cast_types,
+        [
+            &DataType::Float(sqlparser::ast::ExactNumberInfo::Precision(63)),
+            &DataType::Float(sqlparser::ast::ExactNumberInfo::Precision(126)),
+        ]
+    );
+    let postgres = Parser::parse_sql(&PostgreSqlDialect {}, "SELECT CAST(1 AS REAL)").unwrap();
+    assert!(postgres[0].to_string().contains("AS REAL"));
+}
+
+#[test]
+fn oracle_table_organization_clause_parses() {
+    let Statement::OracleCreateTable(table) =
+        parse_one("CREATE TABLE t (id NUMBER PRIMARY KEY, v NUMBER) ORGANIZATION INDEX")
+    else {
+        panic!("expected an index-organized table");
+    };
+    assert_eq!(table.kind, sqlparser::ast::OracleCreateTableKind::IndexOrganized);
+    assert_eq!(table.columns.len(), 2);
+    assert!(table.to_string().ends_with(" ORGANIZATION INDEX"));
+    assert!(matches!(
+        parse_one("CREATE TABLE t (id NUMBER) ORGANIZATION HEAP"),
+        Statement::CreateTable(_)
+    ));
+}
+
+/// Oracle-only argument syntax that the engine refuses by name must reach it
+/// as a call of the named function rather than fail to parse.
+#[test]
+fn oracle_conversion_transform_and_xml_query_calls_parse_as_their_functions() {
+    for (sql, function) in [
+        ("SELECT VALIDATE_CONVERSION('x' AS NUMBER) FROM dual", "VALIDATE_CONVERSION"),
+        (
+            "SELECT VALIDATE_CONVERSION('1' AS NUMBER, '9') FROM dual",
+            "VALIDATE_CONVERSION",
+        ),
+        ("SELECT TO_NUMBER('bad' DEFAULT 42 ON CONVERSION ERROR) FROM dual", "TO_NUMBER"),
+        (
+            "SELECT TO_DATE('x' DEFAULT '2024-01-01' ON CONVERSION ERROR, 'YYYY-MM-DD') FROM dual",
+            "TO_DATE",
+        ),
+        ("SELECT TO_NUMBER('12', '99') FROM dual", "TO_NUMBER"),
+        (
+            "SELECT JSON_TRANSFORM('{\"a\":1}', SET '$.a' = 2, REMOVE '$.b') FROM dual",
+            "JSON_TRANSFORM",
+        ),
+        (
+            "SELECT XMLCAST(XMLQUERY('/r/text()' PASSING XMLTYPE('<r>value</r>') RETURNING CONTENT) AS VARCHAR2(100)) FROM dual",
+            "XMLCAST",
+        ),
+    ] {
+        let Statement::Query(query) = parse_one(sql) else {
+            panic!("expected query for {sql}");
+        };
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            panic!("expected SELECT for {sql}");
+        };
+        let SelectItem::UnnamedExpr(Expr::Function(call)) = &select.projection[0] else {
+            panic!("expected a function call for {sql}");
+        };
+        assert_eq!(call.name.to_string(), function, "{sql}");
+    }
+    assert_eq!(
+        parse_one("SELECT TO_NUMBER('12', '99') FROM dual").to_string(),
+        "SELECT TO_NUMBER('12', '99') FROM dual"
+    );
+}
+
+#[test]
+fn oracle_default_on_null_column_default_parses_as_its_words() {
+    let Statement::CreateTable(create) =
+        parse_one("CREATE TABLE t (id NUMBER, v NUMBER DEFAULT ON NULL 7)")
+    else {
+        panic!("expected CREATE TABLE");
+    };
+    let option = &create.columns[1].options[0].option;
+    assert!(matches!(option, sqlparser::ast::ColumnOption::DialectSpecific(_)));
+    assert_eq!(option.to_string(), "DEFAULT ON NULL 7");
+    let Statement::CreateTable(create) =
+        parse_one("CREATE TABLE t (v NUMBER DEFAULT ON NULL FOR INSERT ONLY 7)")
+    else {
+        panic!("expected CREATE TABLE");
+    };
+    assert_eq!(
+        create.columns[0].options[0].option.to_string(),
+        "DEFAULT ON NULL FOR INSERT ONLY 7"
+    );
+}
+
+#[test]
+fn oracle_collection_exists_method_is_a_qualified_call() {
+    let statement =
+        parse_one("SELECT CASE WHEN keys.EXISTS('c') THEN 'Y' ELSE 'N' END FROM dual");
+    let Statement::Query(query) = statement else {
+        panic!("expected query");
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        panic!("expected SELECT");
+    };
+    let SelectItem::UnnamedExpr(Expr::Case { conditions, .. }) = &select.projection[0] else {
+        panic!("expected CASE expression");
+    };
+    assert!(matches!(
+        &conditions[0].condition,
+        Expr::Function(function) if function.name.to_string() == "KEYS.EXISTS"
+    ));
+}
+
 #[test]
 fn oracle_decode_exposes_a_typed_argument_shape() {
     let statement =

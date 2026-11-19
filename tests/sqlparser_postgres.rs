@@ -5426,6 +5426,16 @@ fn parse_custom_operator() {
 }
 
 #[test]
+fn parse_create_role_with_unlimited_connection_limit() {
+    for sql in [
+        "CREATE ROLE abc CONNECTION LIMIT -1",
+        "ALTER ROLE abc WITH CONNECTION LIMIT -1",
+    ] {
+        pg().verified_stmt(sql);
+    }
+}
+
+#[test]
 fn parse_create_role() {
     let sql = "CREATE ROLE IF NOT EXISTS mysql_a, mysql_b";
     match pg().verified_stmt(sql) {

@@ -28,19 +28,204 @@ use alloc::{vec, vec::Vec};
 use super::{Parser, ParserError};
 use crate::{
     ast::{
-        helpers::attached_token::AttachedToken, DataType, Expr, ExprWithAlias, FunctionArg,
-        FunctionArgExpr,
+        helpers::attached_token::AttachedToken, CastKind, DataType, Expr, ExprWithAlias,
+        FunctionArg, FunctionArgExpr, Ident,
         FunctionArgumentClause, FunctionArgumentList, JsonEncoding, JsonFormatClause,
         JsonFormattedExpr, JsonOnBehavior, JsonQueryWrapper, JsonQuotesBehavior, JsonQuotesClause,
         JsonReturningClause, JsonScalarNullPolicy, ObjectName, SqlJsonTable, SqlJsonTableColumn,
         SqlJsonTableExistsColumn, SqlJsonTableNestedColumn, SqlJsonTableRegularColumn, TableFactor,
         Value, VectorFormat,
     },
+    dialect::OracleDialect,
     keywords::Keyword,
     tokenizer::BorrowedToken,
 };
 
+/// Oracle conversion functions that take `DEFAULT <value> ON CONVERSION ERROR`
+/// after their first argument.
+const ORACLE_CONVERSION_ERROR_FUNCTIONS: &[&str] = &[
+    "TO_NUMBER",
+    "TO_BINARY_FLOAT",
+    "TO_BINARY_DOUBLE",
+    "TO_DATE",
+    "TO_TIMESTAMP",
+    "TO_TIMESTAMP_TZ",
+    "TO_DSINTERVAL",
+    "TO_YMINTERVAL",
+];
+
+/// Oracle functions whose first argument is `<expr> AS <data type>`.
+const ORACLE_TYPED_ARGUMENT_FUNCTIONS: &[&str] = &["VALIDATE_CONVERSION", "XMLCAST"];
+
+/// The `JSON_TRANSFORM` operations that are written `<operation> <path expression>`.
+const ORACLE_JSON_TRANSFORM_OPERATIONS: &[&str] = &[
+    "SET", "INSERT", "APPEND", "PREPEND", "REMOVE", "RENAME", "REPLACE", "KEEP", "SORT",
+    "MERGE", "UNION", "INTERSECT", "MINUS", "COPY",
+];
+
+fn unquoted_single_name_is_one_of(name: &ObjectName, candidates: &[&str]) -> bool {
+    name.0.len() == 1
+        && name.0[0].as_ident().is_some_and(|ident| {
+            ident.quote_style.is_none()
+                && candidates
+                    .iter()
+                    .any(|candidate| ident.value.eq_ignore_ascii_case(candidate))
+        })
+}
+
 impl Parser<'_> {
+    /// Oracle's typed-argument and conversion-error forms of the conversion
+    /// functions: `VALIDATE_CONVERSION(<expr> AS <type> [, fmt [, nls]])`,
+    /// `XMLCAST(<expr> AS <type>)`, and `TO_NUMBER(<expr> DEFAULT <value> ON
+    /// CONVERSION ERROR [, fmt [, nls]])` and its siblings. The typed argument
+    /// is a `CAST` of the first argument to the named type; the error default
+    /// is an `ON ERROR` clause with a `DEFAULT` behavior. Returns `None`, with
+    /// the parser where it started, for every other call, which then parses as
+    /// an ordinary argument list. The opening parenthesis has already been
+    /// consumed.
+    pub(super) fn maybe_parse_oracle_conversion_arguments(
+        &self,
+        name: &ObjectName,
+    ) -> Result<Option<FunctionArgumentList>, ParserError> {
+        if !self.dialect.is::<OracleDialect>() {
+            return Ok(None);
+        }
+        let typed = unquoted_single_name_is_one_of(name, ORACLE_TYPED_ARGUMENT_FUNCTIONS);
+        if !typed && !unquoted_single_name_is_one_of(name, ORACLE_CONVERSION_ERROR_FUNCTIONS) {
+            return Ok(None);
+        }
+        let start = self.index.get();
+        let Ok(first) = self.parse_expr() else {
+            self.index.set(start);
+            return Ok(None);
+        };
+        let mut clauses = vec![];
+        let first = if typed && self.parse_keyword(Keyword::AS) {
+            Expr::Cast {
+                kind: CastKind::Cast,
+                expr: crate::ast::Box::new(first),
+                data_type: self.parse_data_type()?,
+                format: None,
+            }
+        } else if !typed && self.parse_keyword(Keyword::DEFAULT) {
+            let default = self.parse_expr()?;
+            self.expect_keywords(&[Keyword::ON, Keyword::CONVERSION, Keyword::ERROR])?;
+            clauses.push(FunctionArgumentClause::JsonOnError(JsonOnBehavior::Default(
+                crate::ast::Box::new(default),
+            )));
+            first
+        } else {
+            self.index.set(start);
+            return Ok(None);
+        };
+        let mut args = vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(first))];
+        while self.consume_token(&BorrowedToken::Comma) {
+            args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(self.parse_expr()?)));
+        }
+        let close_paren = self.expect_token(&BorrowedToken::RParen)?;
+        Ok(Some(FunctionArgumentList {
+            duplicate_treatment: None,
+            args,
+            clauses,
+            close_paren_token: AttachedToken::from(close_paren),
+        }))
+    }
+
+    pub(super) fn is_oracle_xmlquery(&self, name: &ObjectName) -> bool {
+        self.dialect.is::<OracleDialect>() && unquoted_single_name_is_one_of(name, &["XMLQUERY"])
+    }
+
+    /// `XMLQUERY(<xquery> [PASSING [BY VALUE] <expr> [AS <name>] [, ...]]
+    /// RETURNING CONTENT [NULL ON EMPTY])`. The context item of `PASSING` has
+    /// no name; `BY VALUE` is the only passing mode and is not kept. The
+    /// opening parenthesis has already been consumed.
+    pub(super) fn parse_oracle_xmlquery_arguments(
+        &self,
+    ) -> Result<FunctionArgumentList, ParserError> {
+        let xquery = self.parse_expr()?;
+        let mut clauses = vec![];
+        if self.parse_keyword(Keyword::PASSING) {
+            let _ = self.parse_keywords(&[Keyword::BY, Keyword::VALUE]);
+            let bindings = self.parse_comma_separated(|parser| {
+                let expr = parser.parse_expr()?;
+                let alias = if parser.parse_keyword(Keyword::AS) {
+                    Some(parser.parse_identifier()?)
+                } else {
+                    None
+                };
+                Ok(ExprWithAlias { expr, alias })
+            })?;
+            clauses.push(FunctionArgumentClause::OracleJsonPassing(bindings));
+        }
+        self.expect_keyword_is(Keyword::RETURNING)?;
+        self.expect_keyword_is(Keyword::CONTENT)?;
+        clauses.push(FunctionArgumentClause::JsonReturningClause(JsonReturningClause {
+            data_type: DataType::Custom(ObjectName::from(vec![Ident::new("CONTENT")]), vec![]),
+            format: None,
+        }));
+        if self.parse_keywords(&[Keyword::NULL, Keyword::ON, Keyword::EMPTY]) {
+            clauses.push(FunctionArgumentClause::JsonOnEmpty(JsonOnBehavior::Null));
+        }
+        let close_paren = self.expect_token(&BorrowedToken::RParen)?;
+        Ok(FunctionArgumentList {
+            duplicate_treatment: None,
+            args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(xquery))],
+            clauses,
+            close_paren_token: AttachedToken::from(close_paren),
+        })
+    }
+
+    pub(super) fn is_oracle_json_transform(&self, name: &ObjectName) -> bool {
+        self.dialect.is::<OracleDialect>()
+            && unquoted_single_name_is_one_of(name, &["JSON_TRANSFORM"])
+    }
+
+    /// `JSON_TRANSFORM(<target> [FORMAT JSON], <operation> [, ...] [RETURNING
+    /// <type>])`. An operation written `<operation> <path expression>` is that
+    /// expression prefixed by the operation's name (`SET '$.a' = 2`). The
+    /// opening parenthesis has already been consumed.
+    pub(super) fn parse_oracle_json_transform_arguments(
+        &self,
+    ) -> Result<FunctionArgumentList, ParserError> {
+        let mut args = vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(
+            self.parse_json_value_expr()?,
+        ))];
+        while self.consume_token(&BorrowedToken::Comma) {
+            let operation = ORACLE_JSON_TRANSFORM_OPERATIONS
+                .iter()
+                .any(|operation| self.peek_oracle_words(&[*operation]))
+                && !matches!(
+                    self.peek_nth_token_ref(1).token,
+                    BorrowedToken::Comma | BorrowedToken::RParen | BorrowedToken::LParen
+                );
+            let argument = if operation {
+                let prefix = self.parse_identifier()?;
+                Expr::Prefixed {
+                    prefix,
+                    value: crate::ast::Box::new(self.parse_expr()?),
+                }
+            } else {
+                self.parse_expr()?
+            };
+            args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)));
+        }
+        let mut clauses = vec![];
+        if self.parse_keyword(Keyword::RETURNING) {
+            let data_type = self.parse_data_type()?;
+            clauses.push(FunctionArgumentClause::JsonReturningClause(JsonReturningClause {
+                data_type,
+                format: None,
+            }));
+        }
+        let close_paren = self.expect_token(&BorrowedToken::RParen)?;
+        Ok(FunctionArgumentList {
+            duplicate_treatment: None,
+            args,
+            clauses,
+            close_paren_token: AttachedToken::from(close_paren),
+        })
+    }
+
     pub(super) fn is_oracle_special_function(&self, name: &ObjectName) -> bool {
         name.0.len() == 1 && name.0[0].as_ident().is_some_and(|ident| {
             ident.quote_style.is_none() && [
