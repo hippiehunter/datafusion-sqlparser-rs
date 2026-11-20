@@ -1292,6 +1292,17 @@ fn parse_collate_after_parens() {
 }
 
 #[test]
+fn parse_collate_after_compound_identifier() {
+    let sql = "SELECT customer.name COLLATE \"de_DE\" FROM customer";
+    assert_matches!(
+        only(&all_dialects().verified_only_select(sql).projection),
+        SelectItem::UnnamedExpr(Expr::Collate { .. })
+    );
+    all_dialects()
+        .verified_only_select("SELECT 1 FROM a JOIN b ON a.x COLLATE \"C\" = b.y COLLATE \"C\"");
+}
+
+#[test]
 fn parse_select_string_predicate() {
     let sql = "SELECT id, fname, lname FROM customer \
                WHERE salary <> 'Not Provided' AND salary <> ''";

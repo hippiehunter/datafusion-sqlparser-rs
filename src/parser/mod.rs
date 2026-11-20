@@ -5258,6 +5258,21 @@ impl<'a> Parser<'a> {
         // for an unused allocation on every expression.
         let mut expr = self.parse_compound_expr(prefix, Vec::new())?;
 
+        // Outside PostgreSQL, COLLATE binds to the operand it follows, and a
+        // compound access (`t.c COLLATE BINARY_CI`) is part of that operand.
+        // [`Self::parse_prefix`] collates a bare prefix; this collates the
+        // operand once its compound access has been read.
+        if !matches!(expr, Expr::Collate { .. })
+            && !self.in_column_definition_state()
+            && !dialect_of!(self is PostgreSqlDialect)
+            && self.parse_keyword(Keyword::COLLATE)
+        {
+            expr = Expr::Collate {
+                expr: Box::new(expr),
+                collation: self.parse_object_name(false)?,
+            };
+        }
+
         debug!("prefix: {expr:?}");
         loop {
             let next_precedence = self.get_next_precedence()?;
