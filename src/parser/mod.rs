@@ -1291,9 +1291,7 @@ impl<'a> Parser<'a> {
                     Keyword::USE => self.parse_use(),
                     Keyword::GRANT
                         if self.dialect.is::<OracleDialect>()
-                            && (self.peek_keyword(Keyword::CREATE)
-                                || self.peek_oracle_words(&["DROP", "ANY", "EDITION"])
-                                || self.peek_oracle_words(&["SET", "CONTAINER"])) =>
+                            && self.peek_oracle_system_privileges() =>
                     {
                         self.parse_oracle_system_privileges(AttachedToken::from(next_token.clone()), false)
                     }
@@ -1304,9 +1302,7 @@ impl<'a> Parser<'a> {
                     }
                     Keyword::REVOKE
                         if self.dialect.is::<OracleDialect>()
-                            && (self.peek_keyword(Keyword::CREATE)
-                                || self.peek_oracle_words(&["DROP", "ANY", "EDITION"])
-                                || self.peek_oracle_words(&["SET", "CONTAINER"])) =>
+                            && self.peek_oracle_system_privileges() =>
                     {
                         self.parse_oracle_system_privileges(AttachedToken::from(next_token.clone()), true)
                     }
@@ -1872,6 +1868,19 @@ impl<'a> Parser<'a> {
                     if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(expected)
             )
         })
+    }
+
+    /// Whether an Oracle GRANT or REVOKE names system privileges rather than
+    /// object privileges: `CREATE ON schema` and `CREATE, USAGE ON schema`
+    /// grant the object privilege CREATE.
+    fn peek_oracle_system_privileges(&self) -> bool {
+        (self.peek_keyword(Keyword::CREATE)
+            && !matches!(
+                self.peek_nth_token(1).token,
+                BorrowedToken::Comma | BorrowedToken::Word(Word { keyword: Keyword::ON, .. })
+            ))
+            || self.peek_oracle_words(&["DROP", "ANY", "EDITION"])
+            || self.peek_oracle_words(&["SET", "CONTAINER"])
     }
 
     fn consume_oracle_words(&self, expected: &[&str]) -> bool {

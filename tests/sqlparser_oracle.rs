@@ -4031,6 +4031,22 @@ fn oracle_set_container_is_a_system_privilege() {
 }
 
 #[test]
+fn oracle_create_on_an_object_is_an_object_privilege() {
+    for sql in [
+        "GRANT CREATE ON SCHEMA app TO app_user",
+        "GRANT CREATE, USAGE ON SCHEMA app TO app_user",
+        "REVOKE CREATE ON SCHEMA \"public\" FROM PUBLIC",
+        "REVOKE CREATE, USAGE ON SCHEMA app FROM app_user",
+    ] {
+        let statement = parse_one(sql);
+        assert!(
+            matches!(statement, Statement::Grant { .. } | Statement::Revoke { .. }),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
 fn oracle_view_and_synonym_alter_editionability_is_typed() {
     for (object, expected_type) in [
         ("VIEW", sqlparser::ast::OracleAlterObjectType::View),
