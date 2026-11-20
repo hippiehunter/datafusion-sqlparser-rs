@@ -22,7 +22,7 @@ use crate::{
         AlterConfigurationOperation, AlterPolicyOperation, AlterRoleOperation, AlterUser, Expr,
         ObjectName, Password, ResetConfig, RoleOption, SetConfigValue, Statement,
     },
-    dialect::{MsSqlDialect, PostgreSqlDialect},
+    dialect::{MsSqlDialect, OracleDialect, PostgreSqlDialect},
     keywords::Keyword,
     tokenizer::BorrowedToken,
 };
@@ -55,9 +55,9 @@ impl Parser<'_> {
     }
 
     pub fn parse_alter_database(&self) -> Result<Statement, ParserError> {
-        if !dialect_of!(self is PostgreSqlDialect) {
+        if !dialect_of!(self is PostgreSqlDialect | OracleDialect) {
             return Err(ParserError::ParserError(
-                "ALTER DATABASE is only support for PostgreSqlDialect".into(),
+                "ALTER DATABASE is only support for PostgreSqlDialect, OracleDialect".into(),
             ));
         }
 

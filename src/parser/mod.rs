@@ -1112,7 +1112,9 @@ impl<'a> Parser<'a> {
                     }
                     self.index.set(checkpoint);
                 }
-                if self.dialect.is::<OracleDialect>() {
+                if self.dialect.is::<OracleDialect>()
+                    && !self.peek_gantry_database_administration(w.keyword)
+                {
                     if let Some((action, object_type)) =
                         self.classify_oracle_administrative_statement(w.value.as_ref())
                     {
@@ -1857,6 +1859,41 @@ impl<'a> Parser<'a> {
                 Some((OracleAdministrativeAction::Truncate, object_type("CLUSTER")))
             }
             _ => None,
+        }
+    }
+
+    /// Whether the statement after `action` is Gantry's administration of a
+    /// named database, `DROP DATABASE name` or `ALTER DATABASE name` with a
+    /// PostgreSQL clause, which must be expressible from an Oracle-bound
+    /// session just as `CREATE DATABASE name` is. Oracle's DROP DATABASE
+    /// names no database, and no Oracle ALTER DATABASE clause that follows a
+    /// database name is one of these.
+    fn peek_gantry_database_administration(&self, action: Keyword) -> bool {
+        let is_word =
+            |index: usize| matches!(self.peek_nth_token(index).token, BorrowedToken::Word(_));
+        let unquoted = |index: usize, expected: &[&str]| {
+            matches!(
+                self.peek_nth_token(index).token,
+                BorrowedToken::Word(word)
+                    if word.quote_style.is_none()
+                        && expected
+                            .iter()
+                            .any(|expected| word.value.eq_ignore_ascii_case(expected))
+            )
+        };
+        if !unquoted(0, &["DATABASE"]) || !is_word(1) || unquoted(1, &["LINK", "DICTIONARY"]) {
+            return false;
+        }
+        match action {
+            Keyword::DROP => true,
+            Keyword::ALTER => {
+                unquoted(2, &["RESET", "WITH", "CONNECTION", "ALLOW_CONNECTIONS", "IS_TEMPLATE", "REFRESH"])
+                    || (unquoted(2, &["RENAME", "OWNER"]) && unquoted(3, &["TO"]))
+                    || (unquoted(2, &["SET"])
+                        && is_word(3)
+                        && !unquoted(3, &["DEFAULT", "TIME_ZONE", "STANDBY"]))
+            }
+            _ => false,
         }
     }
 

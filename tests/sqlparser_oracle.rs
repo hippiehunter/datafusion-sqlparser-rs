@@ -4151,3 +4151,29 @@ fn oracle_range_list_and_hash_partition_definitions_are_typed() {
         assert_eq!(parse_one(&statement.to_string()), statement, "{sql}");
     }
 }
+
+/// Gantry administers a named database from an Oracle-bound session with the
+/// PostgreSQL forms, as `CREATE DATABASE name` is; Oracle's own DROP DATABASE
+/// names no database and its ALTER DATABASE clauses keep the Oracle grammar.
+#[test]
+fn oracle_session_administers_named_databases() {
+    assert!(matches!(
+        parse_one("DROP DATABASE \"container_a\""),
+        Statement::Drop { object_type: sqlparser::ast::ObjectType::Database, .. }
+    ));
+    assert!(matches!(
+        parse_one("DROP DATABASE IF EXISTS app"),
+        Statement::Drop { object_type: sqlparser::ast::ObjectType::Database, if_exists: true, .. }
+    ));
+    assert!(matches!(
+        parse_one("ALTER DATABASE \"container_a\" SET search_path TO container_scope"),
+        Statement::AlterDatabase { .. }
+    ));
+    for oracle in ["DROP DATABASE", "DROP DATABASE LINK remote_db"] {
+        let statement = parse_one(oracle);
+        assert!(
+            matches!(statement, Statement::OracleDrop(_)),
+            "{oracle} keeps the Oracle grammar: {statement:?}"
+        );
+    }
+}
