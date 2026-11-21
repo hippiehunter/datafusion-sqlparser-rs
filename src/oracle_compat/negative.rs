@@ -22,12 +22,12 @@ pub struct NegativeCase {
 
 pub const NEGATIVE_CASES: &[NegativeCase] = &[
     NegativeCase {
-        id: "types.number.star_scale",
-        sql: "CREATE TABLE number_star_scale (a NUMBER(10,*))",
+        id: "types.modifier.star_juxtaposed",
+        sql: "CREATE TABLE number_star_juxtaposed (a NUMBER(* 2))",
     },
     NegativeCase {
-        id: "types.number.star_twice",
-        sql: "CREATE TABLE number_star_twice (a NUMBER(*,*))",
+        id: "types.modifier.star_trailing_comma",
+        sql: "CREATE TABLE vector_star_trailing_comma (a VECTOR(*,))",
     },
     NegativeCase {
         id: "lex.alternative_quote.unclosed",

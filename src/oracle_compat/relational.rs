@@ -844,6 +844,11 @@ pub const RELATIONAL_CASES: &[OracleCase] = &[
         sql: "CREATE TABLE number_max_precision (a NUMBER(*,10), b NUMBER(*,0), c NUMBER(*,-2))",
     },
     OracleCase {
+        id: "types.vector_flexible",
+        feature: "Data types: VECTOR with a flexible dimension count, element format or storage",
+        sql: "CREATE TABLE vector_flexible (a VECTOR(*, *), b VECTOR(3, *), c VECTOR(*, FLOAT32), d VECTOR(*, *, SPARSE), e VECTOR(16, BINARY, *))",
+    },
+    OracleCase {
         id: "types.character",
         feature: "Data types: character",
         sql: "CREATE TABLE character_types (a CHAR(10 BYTE), b VARCHAR2(100 CHAR), c NCHAR(10), d NVARCHAR2(100), e CLOB, f NCLOB)",

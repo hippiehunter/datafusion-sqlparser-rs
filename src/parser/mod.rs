@@ -6228,6 +6228,16 @@ impl<'a> Parser<'a> {
             return self.parse_qualified_prefix_operator();
         }
 
+        // PostgreSQL's `ConstInterval '(' Iconst ')' Sconst`. INTERVAL is a
+        // column-name keyword, never a function name, so an unquoted
+        // `INTERVAL` before `(` can only begin this literal.
+        if dialect_of!(self is PostgreSqlDialect)
+            && self.peek_keyword(Keyword::INTERVAL)
+            && self.peek_nth_token_ref(1).token == BorrowedToken::LParen
+        {
+            return self.parse_postgres_interval_precision_literal();
+        }
+
         // PostgreSQL allows any string literal to be preceded by a type name, indicating that the
         // string literal represents a literal of that type. Some examples:
         //
@@ -6251,15 +6261,6 @@ impl<'a> Parser<'a> {
                     fields: None,
                     precision: None,
                 } if parser.next_token_can_begin_interval_literal() => parser.parse_interval(),
-                // PostgreSQL's `INTERVAL(p) 'value'`: a literal of the type
-                // with its modifier, which the type's input applies.
-                data_type @ DataType::Interval { .. } if parser.peek_string_literal() => {
-                    Ok(Expr::TypedString(TypedString {
-                        data_type,
-                        value: parser.parse_value()?,
-                        uses_odbc_syntax: false,
-                    }))
-                }
                 // In dialects where INTERVAL only begins a literal before a
                 // value token, back out so the word resolves as an ordinary
                 // identifier (PostgreSQL: `SELECT interval FROM t`).
@@ -8207,16 +8208,77 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Whether the next token is a string literal.
-    fn peek_string_literal(&self) -> bool {
-        matches!(
+    /// PostgreSQL's `INTERVAL '(' Iconst ')' Sconst`, from the `INTERVAL`
+    /// keyword: a literal of the type `INTERVAL(p)`, whose input applies the
+    /// precision. The production takes no field qualifier, and any departure
+    /// from it is a syntax error at the offending token.
+    fn parse_postgres_interval_precision_literal(&self) -> Result<Expr, ParserError> {
+        self.expect_keyword_is(Keyword::INTERVAL)?;
+        let precision = self.parse_postgres_parenthesized_iconst()?;
+        // Sconst: a quoted, escape, Unicode-escape or dollar-quoted string.
+        // `N'...'` is a typed `nchar` literal and `B'...'`/`X'...'` are bit
+        // strings, so none of them is an Sconst.
+        if !matches!(
             self.peek_token_ref().token,
             BorrowedToken::SingleQuotedString(_)
                 | BorrowedToken::EscapedStringLiteral(_)
-                | BorrowedToken::NationalStringLiteral(_)
                 | BorrowedToken::UnicodeStringLiteral(_)
                 | BorrowedToken::DollarQuotedString(_)
-        )
+        ) {
+            return Err(Self::postgres_syntax_error(&self.peek_token()));
+        }
+        Ok(Expr::TypedString(TypedString {
+            data_type: DataType::Interval {
+                fields: None,
+                precision: Some(precision),
+            },
+            value: self.parse_value()?,
+            uses_odbc_syntax: false,
+        }))
+    }
+
+    /// PostgreSQL's `'(' Iconst ')'`, with each departure a syntax error at
+    /// the offending token.
+    fn parse_postgres_parenthesized_iconst(&self) -> Result<u64, ParserError> {
+        let open = self.next_token();
+        if open.token != BorrowedToken::LParen {
+            return Err(Self::postgres_syntax_error(&open));
+        }
+        let value = self.parse_postgres_iconst()?;
+        let close = self.next_token();
+        if close.token != BorrowedToken::RParen {
+            return Err(Self::postgres_syntax_error(&close));
+        }
+        Ok(value)
+    }
+
+    /// PostgreSQL's `Iconst`: an unsigned integer literal in any radix the
+    /// scanner admits, whose value fits a 32-bit signed integer (a larger
+    /// one scans as a numeric constant). A sign, a fraction, an exponent or
+    /// any other token is a syntax error at that token.
+    fn parse_postgres_iconst(&self) -> Result<u64, ParserError> {
+        let token = self.next_token();
+        let value = match &token.token {
+            BorrowedToken::Number(literal, _) => postgres_integer_literal_value(literal),
+            _ => None,
+        };
+        match value {
+            Some(value) if i32::try_from(value).is_ok() => Ok(value),
+            _ => Err(Self::postgres_syntax_error(&token)),
+        }
+    }
+
+    /// PostgreSQL's own refusal of `token`: `syntax error at or near "…"`, or
+    /// `syntax error at end of input` when the statement ended.
+    fn postgres_syntax_error(token: &TokenWithSpan<'_>) -> ParserError {
+        ParserError::GrammarRejection(GrammarRejection {
+            message: match token.token {
+                BorrowedToken::EOF => "syntax error at end of input".to_string(),
+                _ => format!("syntax error at or near \"{token}\""),
+            },
+            hint: None,
+            location: token.span.start,
+        })
     }
 
     /// Whether the next token can begin an interval literal's value in a
@@ -20360,14 +20422,7 @@ impl<'a> Parser<'a> {
         match next_token.token {
             BorrowedToken::Number(s, _) => Self::parse::<u64>(s, next_token.span.start),
             _ if dialect_of!(self is PostgreSqlDialect) => {
-                Err(ParserError::GrammarRejection(GrammarRejection {
-                    message: match next_token.token {
-                        BorrowedToken::EOF => "syntax error at end of input".to_string(),
-                        _ => format!("syntax error at or near \"{next_token}\""),
-                    },
-                    hint: None,
-                    location: next_token.span.start,
-                }))
+                Err(Self::postgres_syntax_error(&next_token))
             }
             _ => self.expected("literal int", next_token),
         }
@@ -20834,7 +20889,11 @@ impl<'a> Parser<'a> {
                         })
                     } else if self.features.supports_interval_options {
                         let fields = self.maybe_parse_optional_interval_fields()?;
-                        let precision = self.parse_optional_precision()?;
+                        let precision = if self.peek_token_ref().token == BorrowedToken::LParen {
+                            Some(self.parse_postgres_parenthesized_iconst()?)
+                        } else {
+                            None
+                        };
                         Ok(DataType::Interval { fields, precision })
                     } else {
                         Ok(DataType::Interval {
@@ -21996,53 +22055,47 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// A named type's modifier list, `'(' modifier (',' modifier)* ')'`, if
+    /// one follows.
     pub fn parse_optional_type_modifiers(&self) -> Result<Option<Vec<String>>, ParserError> {
-        if self.consume_token(&BorrowedToken::LParen) {
-            let mut modifiers = Vec::new();
-            loop {
-                let next_token = self.next_token();
-                match next_token.token {
-                    // Oracle writes an exact-numeric type's maximum precision
-                    // as `*`, e.g. `NUMBER(*, 10)`. It is a precision, so it is
-                    // only ever the first modifier, and only where the dialect
-                    // defines it.
-                    BorrowedToken::Mul
-                        if self.features.supports_star_numeric_precision
-                            && modifiers.is_empty() =>
-                    {
-                        modifiers.push("*".to_string())
-                    }
-                    BorrowedToken::Word(w) => modifiers.push(w.to_string()),
-                    BorrowedToken::Number(n, _) => modifiers.push(n),
-                    BorrowedToken::SingleQuotedString(s) => modifiers.push(s.into_owned()),
-                    BorrowedToken::Minus => {
-                        let number = self.next_token();
-                        match number.token {
-                            BorrowedToken::Number(n, _) => modifiers.push(format!("-{n}")),
-                            _ => self.expected("numeric type modifier", number)?,
-                        }
-                    }
-                    BorrowedToken::Plus => {
-                        let number = self.next_token();
-                        match number.token {
-                            BorrowedToken::Number(n, _) => modifiers.push(format!("+{n}")),
-                            _ => self.expected("numeric type modifier", number)?,
-                        }
-                    }
-
-                    BorrowedToken::Comma => {
-                        continue;
-                    }
-                    BorrowedToken::RParen => {
-                        break;
-                    }
-                    _ => self.expected("type modifiers", next_token)?,
-                }
+        if !self.consume_token(&BorrowedToken::LParen) {
+            return Ok(None);
+        }
+        let mut modifiers = vec![self.parse_type_modifier()?];
+        loop {
+            let next_token = self.next_token();
+            match next_token.token {
+                BorrowedToken::Comma => modifiers.push(self.parse_type_modifier()?),
+                BorrowedToken::RParen => return Ok(Some(modifiers)),
+                _ => return self.expected("`,` or `)` after a type modifier", next_token),
             }
+        }
+    }
 
-            Ok(Some(modifiers))
-        } else {
-            Ok(None)
+    /// One modifier of a named type: a word, an optionally signed number, a
+    /// quoted string, or, where the dialect writes an unbounded or flexible
+    /// modifier as `*` (Oracle's `NUMBER(*, 2)`, `VECTOR(3, *)`), a star. The
+    /// grammar admits the star in every position; which positions a type
+    /// accepts it in is that type's own rule.
+    fn parse_type_modifier(&self) -> Result<String, ParserError> {
+        let next_token = self.next_token();
+        match next_token.token {
+            BorrowedToken::Mul if self.features.supports_star_type_modifiers => Ok("*".to_string()),
+            BorrowedToken::Word(w) => Ok(w.to_string()),
+            BorrowedToken::Number(n, _) => Ok(n),
+            BorrowedToken::SingleQuotedString(s) => Ok(s.into_owned()),
+            BorrowedToken::Minus => self.parse_signed_type_modifier('-'),
+            BorrowedToken::Plus => self.parse_signed_type_modifier('+'),
+            _ => self.expected("type modifier", next_token),
+        }
+    }
+
+    /// The number after a type modifier's `sign`.
+    fn parse_signed_type_modifier(&self, sign: char) -> Result<String, ParserError> {
+        let number = self.next_token();
+        match number.token {
+            BorrowedToken::Number(n, _) => Ok(format!("{sign}{n}")),
+            _ => self.expected("numeric type modifier", number),
         }
     }
 
@@ -31879,6 +31932,24 @@ fn is_infix_operator_name(token: &BorrowedToken<'_>) -> bool {
             | BorrowedToken::Question
             | BorrowedToken::QuestionAnd
     )
+}
+
+/// The value of an integer literal token as PostgreSQL's scanner spells it:
+/// decimal, or `0x`/`0o`/`0b` with digits of that radix, either one with
+/// single underscores between digits (the tokenizer has validated their
+/// placement). `None` for a fraction, an exponent, or a value beyond `u64`.
+fn postgres_integer_literal_value(literal: &str) -> Option<u64> {
+    let digits = literal.chars().filter(|ch| *ch != '_').collect::<String>();
+    let (radix, digits) = match digits.get(..2) {
+        Some("0x" | "0X") => (16, &digits[2..]),
+        Some("0o" | "0O") => (8, &digits[2..]),
+        Some("0b" | "0B") => (2, &digits[2..]),
+        _ => (10, digits.as_str()),
+    };
+    if !digits.chars().all(|ch| ch.is_digit(radix)) {
+        return None;
+    }
+    u64::from_str_radix(digits, radix).ok()
 }
 
 fn maybe_prefixed_expr(expr: Expr, prefix: Option<Ident>) -> Expr {

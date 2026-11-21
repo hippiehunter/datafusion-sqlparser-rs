@@ -88,7 +88,7 @@ impl Dialect for OracleDialect {
         true
     }
 
-    fn supports_star_numeric_precision(&self) -> bool {
+    fn supports_star_type_modifiers(&self) -> bool {
         true
     }
 

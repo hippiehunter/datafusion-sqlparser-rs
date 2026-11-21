@@ -333,10 +333,12 @@ pub trait Dialect: Debug + Any {
         false
     }
 
-    /// Returns true if the dialect writes an exact-numeric type's maximum
-    /// precision as `*`, as in Oracle's `NUMBER(*, 10)`. The star stands only
-    /// where a precision stands; a scale is still a literal integer.
-    fn supports_star_numeric_precision(&self) -> bool {
+    /// Returns true if the dialect writes an unbounded or flexible type
+    /// modifier as `*`, as in Oracle's `NUMBER(*, 10)` (maximum precision)
+    /// and `VECTOR(*, *)` (any dimension count, any element format). The
+    /// grammar admits `*` as any modifier of a named type; which positions a
+    /// type accepts it in is that type's rule, applied where it is resolved.
+    fn supports_star_type_modifiers(&self) -> bool {
         false
     }
 
@@ -1300,7 +1302,7 @@ pub trait Dialect: Debug + Any {
             supports_outer_join_operator: self.supports_outer_join_operator(),
             supports_cross_join_constraint: self.supports_cross_join_constraint(),
             supports_connect_by: self.supports_connect_by(),
-            supports_star_numeric_precision: self.supports_star_numeric_precision(),
+            supports_star_type_modifiers: self.supports_star_type_modifiers(),
             supports_execute_immediate: self.supports_execute_immediate(),
             supports_match_recognize: self.supports_match_recognize(),
             supports_in_empty_list: self.supports_in_empty_list(),
@@ -1424,7 +1426,7 @@ pub struct DialectFeatures {
     pub supports_outer_join_operator: bool,
     pub supports_cross_join_constraint: bool,
     pub supports_connect_by: bool,
-    pub supports_star_numeric_precision: bool,
+    pub supports_star_type_modifiers: bool,
     pub supports_execute_immediate: bool,
     pub supports_match_recognize: bool,
     pub supports_in_empty_list: bool,
@@ -1642,7 +1644,7 @@ impl<D: Dialect> Dialect for DelegatingDialect<D> {
         supports_outer_join_operator,
         supports_cross_join_constraint,
         supports_connect_by,
-        supports_star_numeric_precision,
+        supports_star_type_modifiers,
         supports_execute_immediate,
         supports_match_recognize,
         supports_in_empty_list,

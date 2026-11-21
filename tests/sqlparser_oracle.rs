@@ -121,6 +121,90 @@ fn oracle_real_and_double_precision_are_float_number_subtypes() {
     assert!(postgres[0].to_string().contains("AS REAL"));
 }
 
+/// Oracle writes an unbounded or flexible type modifier as `*`, and the
+/// grammar admits it as any modifier of a named type: the type's modifier
+/// list carries `"*"` in the position it was written, and the text reads back
+/// to the same tree. Which positions a type accepts it in is the type's rule
+/// (Oracle 23.26, astrm/ora/W0C4: `VECTOR(*, *)`, `VECTOR(3, *)`,
+/// `VECTOR(*, *, *)`, `VECTOR(16, BINARY, *)` and `NUMBER(*, 2)` create;
+/// `NUMBER(5, *)` and `NUMBER(*, *)` are refused by the type with ORA-01728,
+/// not by the grammar). The list itself is comma-separated: juxtaposed or
+/// dangling modifiers are grammar errors (ORA-00907, ORA-51800, ORA-51802).
+#[test]
+fn oracle_star_type_modifier_in_any_position() {
+    for (written, name, modifiers) in [
+        ("VECTOR(*, *)", "VECTOR", &["*", "*"][..]),
+        ("VECTOR(3, *)", "VECTOR", &["3", "*"][..]),
+        ("VECTOR(*, FLOAT32)", "VECTOR", &["*", "FLOAT32"][..]),
+        (
+            "VECTOR(3, FLOAT32, DENSE)",
+            "VECTOR",
+            &["3", "FLOAT32", "DENSE"][..],
+        ),
+        ("VECTOR(*, *, *)", "VECTOR", &["*", "*", "*"][..]),
+        ("VECTOR(*, *, SPARSE)", "VECTOR", &["*", "*", "SPARSE"][..]),
+        ("VECTOR(3, *, DENSE)", "VECTOR", &["3", "*", "DENSE"][..]),
+        (
+            "VECTOR(16, BINARY, *)",
+            "VECTOR",
+            &["16", "BINARY", "*"][..],
+        ),
+        ("VECTOR(*)", "VECTOR", &["*"][..]),
+        ("NUMBER(*, 2)", "NUMBER", &["*", "2"][..]),
+        ("NUMBER(*, -2)", "NUMBER", &["*", "-2"][..]),
+        ("NUMBER(*)", "NUMBER", &["*"][..]),
+        ("NUMBER(5, *)", "NUMBER", &["5", "*"][..]),
+        ("NUMBER(*, *)", "NUMBER", &["*", "*"][..]),
+    ] {
+        let sql = format!("CREATE TABLE t (a {written}, b NUMBER)");
+        let Statement::CreateTable(table) = assert_oracle_round_trip(&sql) else {
+            panic!("expected CREATE TABLE: {sql}");
+        };
+        let DataType::Custom(type_name, type_modifiers) = &table.columns[0].data_type else {
+            panic!(
+                "{sql}: expected a named type, got {:?}",
+                table.columns[0].data_type
+            );
+        };
+        assert_eq!(type_name.to_string(), name, "{sql}");
+        assert_eq!(type_modifiers, modifiers, "{sql}");
+        assert_eq!(table.columns[0].data_type.to_string(), written, "{sql}");
+
+        for sql in [
+            format!("SELECT CAST(x AS {written}) FROM t"),
+            format!("ALTER TABLE t MODIFY (a {written})"),
+            format!("DECLARE v {written}; BEGIN NULL; END;"),
+        ] {
+            let statement = assert_oracle_round_trip(&sql);
+            assert!(statement.to_string().contains(written), "{sql}");
+        }
+    }
+    for written in [
+        "NUMBER(* 2)",
+        "NUMBER(5 2)",
+        "VECTOR(* *)",
+        "VECTOR(3 FLOAT32)",
+        "VECTOR(*,)",
+        "VECTOR(, *)",
+        "VECTOR(**)",
+        "VECTOR(-*, FLOAT32)",
+        "NUMBER(-*, 2)",
+    ] {
+        let sql = format!("CREATE TABLE t (a {written})");
+        assert!(Parser::parse_sql(&OracleDialect {}, &sql).is_err(), "{sql}");
+    }
+    // `*` is Oracle's spelling of a modifier; PostgreSQL has none.
+    for sql in [
+        "CREATE TABLE t (a vector(*, *))",
+        "CREATE TABLE t (a mytype(3, *))",
+    ] {
+        assert!(
+            Parser::parse_sql(&PostgreSqlDialect {}, sql).is_err(),
+            "{sql}"
+        );
+    }
+}
+
 #[test]
 fn oracle_table_organization_clause_parses() {
     let Statement::OracleCreateTable(table) =

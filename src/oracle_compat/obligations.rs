@@ -30,12 +30,15 @@ pub enum GrammarScope {
 
 pub const GRAMMAR_OBLIGATIONS: &[GrammarObligation] = &[
     GrammarObligation {
-        production: "star_numeric_precision",
+        production: "star_type_modifier",
         scope: GrammarScope::OracleSpecific {
             isolation_case: "types.numeric_max_precision",
         },
-        positive_cases: &["types.numeric_max_precision"],
-        negative_cases: &["types.number.star_scale", "types.number.star_twice"],
+        positive_cases: &["types.numeric_max_precision", "types.vector_flexible"],
+        negative_cases: &[
+            "types.modifier.star_juxtaposed",
+            "types.modifier.star_trailing_comma",
+        ],
     },
     GrammarObligation {
         production: "alternative_quoting",

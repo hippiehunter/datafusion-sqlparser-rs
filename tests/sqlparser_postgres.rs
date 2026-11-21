@@ -9753,6 +9753,235 @@ fn parse_interval_prefix_precision_literal() {
     pg().verified_stmt("SELECT interval FROM t");
 }
 
+/// The precision literal parsed under PostgreSQL, which must be
+/// `INTERVAL(p)` with the given precision.
+fn pg_interval_precision_literal(sql: &str) -> (u64, Value) {
+    let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql)
+        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let [Statement::Query(query)] = statements.as_slice() else {
+        panic!("{sql}: expected one query");
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        panic!("{sql}: expected SELECT");
+    };
+    match expr_from_projection(only(&select.projection)) {
+        Expr::TypedString(TypedString {
+            data_type:
+                DataType::Interval {
+                    fields: None,
+                    precision: Some(precision),
+                },
+            value,
+            ..
+        }) => (*precision, value.value.clone()),
+        other => panic!("{sql}: expected INTERVAL(p) literal, got {other:?}"),
+    }
+}
+
+/// PostgreSQL's refusal, `syntax error at or near "<near>"`, or `at end of
+/// input` when `near` is `None` (measured on PostgreSQL 18.6).
+fn assert_pg_syntax_error(sql: &str, near: Option<&str>) {
+    match Parser::parse_sql(&PostgreSqlDialect {}, sql) {
+        Err(ParserError::GrammarRejection(rejection)) => {
+            let expected = match near {
+                Some(near) => format!("syntax error at or near \"{near}\""),
+                None => "syntax error at end of input".to_string(),
+            };
+            assert_eq!(rejection.message, expected, "{sql}");
+        }
+        other => panic!("{sql}: expected a PostgreSQL syntax error, got {other:?}"),
+    }
+}
+
+/// PostgreSQL's `INTERVAL '(' Iconst ')' Sconst`: an unquoted `INTERVAL`
+/// before `(` is only ever this literal, never a call to a function named
+/// interval, so every departure from the production is a syntax error at the
+/// token PostgreSQL 18.6 names. Quoted or qualified `interval(...)` stays an
+/// ordinary call, `interval` stays a column name elsewhere, and the type's
+/// precision in a cast or a column takes the same Iconst.
+#[test]
+fn parse_interval_prefix_precision_refuses_everything_but_iconst_and_sconst() {
+    for prefix in ["INTERVAL", "interval /* precision */", "Interval"] {
+        for (precision, near) in [
+            ("-1", Some("-")),
+            ("-0", Some("-")),
+            ("+1", Some("+")),
+            ("-2147483648", Some("-")),
+            ("+2147483647", Some("+")),
+            ("1.0", Some("1.0")),
+            ("1e0", Some("1e0")),
+            ("", Some(")")),
+            (",", Some(",")),
+            ("1,2", Some(",")),
+            ("NULL", Some("NULL")),
+            ("'1 second'", Some("'1 second'")),
+            ("(2)", Some("(")),
+            ("2147483648", Some("2147483648")),
+            ("9223372036854775808", Some("9223372036854775808")),
+            ("18446744073709551616", Some("18446744073709551616")),
+        ] {
+            assert_pg_syntax_error(&format!("SELECT {prefix}({precision}) '1 second'"), near);
+        }
+        for (suffix, near) in [
+            ("", None),
+            (";", Some(";")),
+            (" AS value", Some("AS")),
+            (" value", Some("value")),
+            (" $1", Some("$1")),
+            (" col FROM t", Some("col")),
+            ("::text", Some("::")),
+            (" + 1", Some("+")),
+            (" (3) '1'", Some("(")),
+            (" ('1 second')", Some("(")),
+            (" NULL", Some("NULL")),
+            (" 1", Some("1")),
+            (" DAY", Some("DAY")),
+        ] {
+            for precision in ["0", "2", "7", "2147483647"] {
+                assert_pg_syntax_error(&format!("SELECT {prefix}({precision}){suffix}"), near);
+            }
+        }
+        // Bit strings and `N'...'` (a typed nchar literal) are not an Sconst.
+        for value in ["B'101'", "X'1F'", "N'1 second'"] {
+            let sql = format!("SELECT {prefix}(2) {value}");
+            assert!(
+                matches!(
+                    Parser::parse_sql(&PostgreSqlDialect {}, &sql),
+                    Err(ParserError::GrammarRejection(_))
+                ),
+                "{sql}"
+            );
+        }
+    }
+    // The rule holds wherever an expression stands.
+    for sql in [
+        "SELECT 1 FROM t WHERE i < INTERVAL(-1) '1 second'",
+        "SELECT f(INTERVAL(1.0) '1 second')",
+        "SELECT CASE WHEN true THEN INTERVAL(NULL) '1 second' END",
+        "SELECT ARRAY[INTERVAL() '1 second']",
+        "SELECT (SELECT INTERVAL(2147483648) '1 second')",
+        "WITH c AS (SELECT INTERVAL(+1) '1 second') SELECT * FROM c",
+        "CREATE TABLE t (i INTERVAL DEFAULT INTERVAL(-0) '1 second')",
+        "INSERT INTO t VALUES (INTERVAL(2) $1)",
+        "UPDATE t SET i = INTERVAL(2)",
+    ] {
+        assert!(
+            Parser::parse_sql(&PostgreSqlDialect {}, sql).is_err(),
+            "{sql}"
+        );
+    }
+
+    // Accepted: every Iconst spelling up to the int4 maximum, with comments
+    // between the tokens, before every Sconst spelling.
+    for (precision, value) in [
+        ("0", 0),
+        ("6", 6),
+        ("7", 7),
+        ("65535", 65535),
+        ("2147483647", 2147483647),
+        ("0x10", 16),
+        ("0o20", 16),
+        ("0b11", 3),
+        ("1_0", 10),
+        ("0x7FFF_FFFF", 2147483647),
+    ] {
+        let sql = format!("SELECT interval /* p */ ({precision}) /* v */ '1.234 seconds'");
+        assert_eq!(
+            pg_interval_precision_literal(&sql),
+            (
+                value,
+                Value::SingleQuotedString("1.234 seconds".to_string())
+            ),
+            "{sql}"
+        );
+    }
+    assert_pg_syntax_error("SELECT INTERVAL(0x80000000) '1 second'", Some("0x80000000"));
+    for (sql, expected) in [
+        (
+            "SELECT INTERVAL(2) $$1.234 seconds$$",
+            Value::DollarQuotedString(DollarQuotedString {
+                value: "1.234 seconds".to_string(),
+                tag: None,
+            }),
+        ),
+        (
+            "SELECT INTERVAL(2) $q$1.234 seconds$q$",
+            Value::DollarQuotedString(DollarQuotedString {
+                value: "1.234 seconds".to_string(),
+                tag: Some("q".to_string()),
+            }),
+        ),
+        (
+            "SELECT INTERVAL(2) E'1.234 seconds'",
+            Value::EscapedStringLiteral("1.234 seconds".to_string()),
+        ),
+        (
+            "SELECT INTERVAL(2) U&'1.234 seconds'",
+            Value::UnicodeStringLiteral("1.234 seconds".to_string()),
+        ),
+    ] {
+        assert_eq!(pg_interval_precision_literal(sql), (2, expected), "{sql}");
+    }
+    for sql in [
+        "SELECT -INTERVAL(2) '1.234 seconds'",
+        "SELECT INTERVAL(2) '1.234 seconds'::TEXT",
+        "SELECT INTERVAL(2) '1.234' AS second",
+        "SELECT INTERVAL(2) '1.234' || 'x'",
+        "SELECT ARRAY[INTERVAL(2) '1.234 seconds']",
+    ] {
+        pg().verified_stmt(sql);
+    }
+
+    // Quoted or qualified, `interval(...)` is an ordinary call.
+    for (sql, name) in [
+        ("SELECT \"interval\"('1 second')", "\"interval\""),
+        (
+            "SELECT pg_catalog.interval('1 second')",
+            "pg_catalog.interval",
+        ),
+        (
+            "SELECT pg_catalog.\"interval\"('1 second')",
+            "pg_catalog.\"interval\"",
+        ),
+        ("SELECT public.interval(2)", "public.interval"),
+    ] {
+        let select = pg().verified_only_select(sql);
+        let Expr::Function(function) = expr_from_projection(only(&select.projection)) else {
+            panic!("{sql}: expected a function call");
+        };
+        assert_eq!(function.name.to_string(), name, "{sql}");
+    }
+    // Unparenthesized, `interval` is a column name.
+    for sql in [
+        "SELECT interval FROM t",
+        "SELECT t.interval FROM t",
+        "SELECT x FROM t WHERE interval > 0",
+    ] {
+        pg().verified_stmt(sql);
+    }
+    // The field grammar and the type in a cast or a column are unchanged.
+    for sql in [
+        "SELECT INTERVAL '1' SECOND (2)",
+        "SELECT INTERVAL '1 2:03:04.5678' DAY TO SECOND (3)",
+        "SELECT '1.234 seconds'::INTERVAL(2)",
+        "SELECT CAST('1.234 seconds' AS INTERVAL(2))",
+        "CREATE TABLE t (a INTERVAL(3))",
+    ] {
+        pg().verified_stmt(sql);
+    }
+    // The type's precision is the same Iconst.
+    for (sql, near) in [
+        ("SELECT '1'::INTERVAL(-1)", "-"),
+        ("SELECT '1'::INTERVAL(+1)", "+"),
+        ("SELECT '1'::INTERVAL(1.0)", "1.0"),
+        ("SELECT '1'::INTERVAL(2147483648)", "2147483648"),
+        ("CREATE TABLE t (a INTERVAL(-1))", "-"),
+    ] {
+        assert_pg_syntax_error(sql, Some(near));
+    }
+    pg().one_statement_parses_to("SELECT '1'::INTERVAL(0x3)", "SELECT '1'::INTERVAL(3)");
+}
+
 /// The Trifox client forms reach the planner as they were written: `TOP n
 /// [SKIP m]` on the SELECT it qualifies, a set-operation branch included;
 /// `CONVERT(x, SQL_<type>)` with its ODBC type name and `CONVERT(x USING cs)`
