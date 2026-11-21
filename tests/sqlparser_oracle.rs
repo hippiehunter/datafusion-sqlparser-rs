@@ -5132,7 +5132,6 @@ fn oracle_vector_function_keywords_are_typed() {
         "SELECT TO_VECTOR('[1,2]', 1+1, FLOAT32) FROM dual",
         "SELECT TO_VECTOR('[1,2]', d, FLOAT32) FROM (SELECT 2 d FROM dual)",
         "SELECT TO_VECTOR('[1,2]', 2, FLOAT16) FROM dual",
-        "SELECT TO_VECTOR('[1,2]', 2, FLOAT32, *) FROM dual",
         "SELECT TO_VECTOR('[1,2]', 2, FLOAT32, DENSE, 1) FROM dual",
         "SELECT VECTOR_DISTANCE(a, b, 'EUCLIDEAN') FROM t",
         "SELECT VECTOR_DISTANCE(a, b, \"EUCLIDEAN\") FROM t",
@@ -5212,12 +5211,87 @@ fn oracle_vector_star_is_typed_by_position() {
         assert!(!debug.contains("OracleVectorKeyword"), "{sql}: {debug}");
         assert!(debug.contains("Wildcard"), "{sql}: {debug}");
     }
-    // `*` has no meaning in the storage position.
-    assert!(Parser::parse_sql(
-        &OracleDialect {},
-        "SELECT TO_VECTOR('[1,2]', *, *, *) FROM dual"
-    )
-    .is_err());
+    // `*` in the storage position leaves the storage DENSE (PY1V/02 T1, T2).
+    let storage = Arg::OracleVectorKeyword(OracleVectorKeyword::Unconstrained(
+        VectorUnconstrainedPosition::Storage,
+    ));
+    for (sql, expected) in [
+        (
+            "SELECT TO_VECTOR('[1,2]', *, *, *) FROM dual",
+            vec![dimensions.clone(), format.clone(), storage.clone()],
+        ),
+        (
+            "SELECT vector('[1,2]', 2, float64, *) FROM dual",
+            vec![
+                Arg::OracleVectorKeyword(OracleVectorKeyword::ElementFormat(
+                    VectorElementFormat::Float64,
+                )),
+                storage.clone(),
+            ],
+        ),
+    ] {
+        let arguments = oracle_call_arguments(sql);
+        let keywords: Vec<Arg> = arguments
+            .into_iter()
+            .skip(1)
+            .filter(|argument| !matches!(argument, Arg::Expr(_)))
+            .collect();
+        assert_eq!(keywords, expected, "{sql}");
+        assert_oracle_round_trip(sql);
+    }
+    assert_eq!(storage.to_string(), "*");
+}
+
+/// A value Oracle refuses in a vector keyword position is the error Oracle
+/// raises for it, naming what was written (PY1V/01, W0C/03 K3, K5, K8, K9,
+/// W1G/01 W1, W2, W11).
+#[test]
+fn oracle_vector_keyword_positions_refuse_with_oracle_errors() {
+    for (sql, expected) in [
+        // Storage: anything but DENSE, SPARSE or `*`.
+        ("SELECT to_vector('[1,2]', 2, float32, 'DENSE') FROM dual", "ORA-51818: Vector rendering format DENSE is invalid"),
+        ("SELECT to_vector('[1,2]', 2, float32, 'dense') FROM dual", "ORA-51818: Vector rendering format dense is invalid"),
+        ("SELECT to_vector('[1,2]', 2, float32, \"DENSE\") FROM dual", "ORA-51818: Vector rendering format DENSE is invalid"),
+        ("SELECT to_vector('[1,2]', 2, float32, foo) FROM dual", "ORA-51818: Vector rendering format FOO is invalid"),
+        ("SELECT to_vector('[1,2]', 2, float32, 1) FROM dual", "ORA-51818: Vector rendering format 1 is invalid"),
+        ("SELECT to_vector('[1,2]', 2, float32, euclidean) FROM dual", "ORA-51818: Vector rendering format EUCLIDEAN is invalid"),
+        // Element format: a format keyword or `*`.
+        ("SELECT to_vector('[1,2]', 2, \"FLOAT32\") FROM dual", "ORA-51802: Invalid VECTOR type specification. Invalid dimension format (FLOAT32)."),
+        ("SELECT to_vector('[1,2]', 2, 'FLOAT32') FROM dual", "ORA-51802: Invalid VECTOR type specification. Invalid dimension format (FLOAT32)."),
+        ("SELECT vector('[1,2]', 2, 'FLOAT64') FROM dual", "ORA-51802: Invalid VECTOR type specification. Invalid dimension format (FLOAT64)."),
+        ("SELECT to_vector('[1,2]', 2, euclidean) FROM dual", "ORA-51802: Invalid VECTOR type specification. Invalid dimension format (EUCLIDEAN)."),
+        ("SELECT to_vector('[1,2]', 2, foo) FROM dual", "ORA-51802: Invalid VECTOR type specification. Invalid dimension format (FOO)."),
+        ("SELECT to_vector('[1,2]', 2, 3) FROM dual", "ORA-51802: Invalid VECTOR type specification. Invalid dimension format (3)."),
+        // Dimension count: an integer from 1 to 65535 alone, or `*`.
+        ("SELECT to_vector('[1,2]', 1+1, float32) FROM dual", "ORA-51800:"),
+        ("SELECT to_vector('[1,2]', 2+0, float32) FROM dual", "ORA-51800:"),
+        ("SELECT to_vector('[1,2]', 2 * 1, float32) FROM dual", "ORA-51800:"),
+        ("SELECT to_vector('[1,2]', 1+1) FROM dual", "ORA-51800:"),
+        ("SELECT to_vector('[1,2]', d, float32) FROM (SELECT 2 d FROM dual)", "Invalid dimension count ('D')"),
+        ("SELECT to_vector('[1,2]', '2', float32) FROM dual", "Invalid dimension count ('2')"),
+        ("SELECT to_vector('[1,2]', (2), float32) FROM dual", "Invalid dimension count ('(')"),
+        ("SELECT to_vector('[1,2]', -2, float32) FROM dual", "Invalid dimension count ('-')"),
+        ("SELECT to_vector('[1,2]', 0, float32) FROM dual", "Invalid dimension count (0)"),
+        ("SELECT to_vector('[1,2]', 70000, float32) FROM dual", "Invalid dimension count ('70000')"),
+        ("SELECT to_vector('[1,2]', 2.5, float32) FROM dual", "ORA-02017: integer value required"),
+        // Metric: a metric keyword.
+        ("SELECT vector_distance(a, b, 'EUCLIDEAN') FROM t", "ORA-00909:"),
+        ("SELECT vector_distance(a, b, \"EUCLIDEAN\") FROM t", "ORA-00909:"),
+        ("SELECT vector_distance(a, b, foo) FROM t", "ORA-00909:"),
+        ("SELECT vector_distance(a, b, *) FROM t", "ORA-00936:"),
+    ] {
+        let error = Parser::parse_sql(&OracleDialect {}, sql)
+            .expect_err(sql)
+            .to_string();
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+    for sql in [
+        "SELECT to_vector('[1,2]', 1, float32) FROM dual",
+        "SELECT to_vector('[1,2]', 65535, float32) FROM dual",
+        "SELECT to_vector('[1,2]', 2) FROM dual",
+    ] {
+        assert_oracle_round_trip(sql);
+    }
 }
 
 /// Oracle has no SUBSTRING and no `FROM` / `FOR` argument syntax: `SUBSTR`

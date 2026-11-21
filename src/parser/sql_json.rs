@@ -23,7 +23,12 @@
 //! Reference: <https://www.postgresql.org/docs/18/functions-json.html>
 
 #[cfg(not(feature = "std"))]
-use alloc::{format, vec, vec::Vec};
+use alloc::{
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 
 use super::{Parser, ParserError};
 use crate::{
@@ -314,19 +319,64 @@ impl Parser<'_> {
         })
     }
 
+    /// The dimension count: `*`, or an unsigned integer literal from 1 to
+    /// 65535 standing alone in its position. Anything else is the error
+    /// Oracle raises for it: ORA-51801 for a token that is no count (a name, a
+    /// string, a sign, a parenthesis) or a count out of range, ORA-02017 for
+    /// a number with a fraction, and ORA-51800 for a count followed by more
+    /// than the next argument or the closing parenthesis (`1+1`).
     fn parse_oracle_vector_dimension_count(&self) -> Result<FunctionArgExpr, ParserError> {
         if self.consume_token(&BorrowedToken::Mul) {
             return Ok(FunctionArgExpr::OracleVectorKeyword(
                 OracleVectorKeyword::Unconstrained(VectorUnconstrainedPosition::DimensionCount),
             ));
         }
-        if matches!(self.peek_token_ref().token, BorrowedToken::Number(_, _)) {
-            return Ok(FunctionArgExpr::Expr(Expr::Value(self.parse_number_value()?)));
+        let location = self.peek_token_ref().span.start;
+        let invalid_count = |written: &str| {
+            ParserError::ParserError(format!(
+                "ORA-51801: Invalid VECTOR type specification: Invalid dimension count ({written}). \
+                 Valid values can either be * (i.e. flexible) or an integer between 1 and 65535.{location}"
+            ))
+        };
+        let BorrowedToken::Number(digits, _) = &self.peek_token_ref().token else {
+            return Err(invalid_count(&format!("'{}'", self.oracle_vector_written_token())));
+        };
+        if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(ParserError::ParserError(format!(
+                "ORA-02017: integer value required{location}"
+            )));
         }
-        Err(ParserError::ParserError(format!(
-            "ORA-51800: Invalid syntax for VECTOR type specification{}",
-            self.peek_token_ref().span.start
-        )))
+        match digits.parse::<u32>() {
+            Ok(0) => return Err(invalid_count("0")),
+            Ok(1..=65535) => {}
+            _ => return Err(invalid_count(&format!("'{digits}'"))),
+        }
+        let count = self.parse_number_value()?;
+        if !matches!(
+            self.peek_token_ref().token,
+            BorrowedToken::Comma | BorrowedToken::RParen
+        ) {
+            return Err(ParserError::ParserError(format!(
+                "ORA-51800: Invalid syntax for VECTOR type specification{}",
+                self.peek_token_ref().span.start
+            )));
+        }
+        Ok(FunctionArgExpr::Expr(Expr::Value(count)))
+    }
+
+    /// What the next token was written as, the way Oracle quotes a value it
+    /// refuses in a vector keyword position: an unquoted name upper-cased, a
+    /// quoted name or a string's text as written, any other token as it is.
+    fn oracle_vector_written_token(&self) -> String {
+        match &self.peek_token_ref().token {
+            BorrowedToken::Word(word) if word.quote_style.is_none() => {
+                word.value.to_ascii_uppercase()
+            }
+            BorrowedToken::Word(word) => word.value.to_string(),
+            BorrowedToken::SingleQuotedString(text) => text.to_string(),
+            BorrowedToken::Number(digits, _) => digits.clone(),
+            token => token.to_string(),
+        }
     }
 
     fn parse_oracle_vector_element_format(&self) -> Result<FunctionArgExpr, ParserError> {
@@ -347,13 +397,22 @@ impl Parser<'_> {
                 OracleVectorKeyword::ElementFormat(format),
             )),
             None => Err(ParserError::ParserError(format!(
-                "ORA-51802: Invalid VECTOR type specification. Invalid dimension format{}",
+                "ORA-51802: Invalid VECTOR type specification. Invalid dimension format ({}).{}",
+                self.oracle_vector_written_token(),
                 self.peek_token_ref().span.start
             ))),
         }
     }
 
+    /// The storage: `DENSE`, `SPARSE`, or `*`, which leaves it as the
+    /// default. Anything else, a string or a quoted name included, is
+    /// ORA-51818 naming what was written.
     fn parse_oracle_vector_storage(&self) -> Result<FunctionArgExpr, ParserError> {
+        if self.consume_token(&BorrowedToken::Mul) {
+            return Ok(FunctionArgExpr::OracleVectorKeyword(
+                OracleVectorKeyword::Unconstrained(VectorUnconstrainedPosition::Storage),
+            ));
+        }
         let storage = self.parse_oracle_vector_keyword(|word| match word {
             "DENSE" => Some(VectorFormat::Dense),
             "SPARSE" => Some(VectorFormat::Sparse),
@@ -364,13 +423,23 @@ impl Parser<'_> {
                 OracleVectorKeyword::Storage(storage),
             )),
             None => Err(ParserError::ParserError(format!(
-                "ORA-51802: Invalid VECTOR type specification{}",
+                "ORA-51818: Vector rendering format {} is invalid. Valid formats are SPARSE or DENSE.{}",
+                self.oracle_vector_written_token(),
                 self.peek_token_ref().span.start
             ))),
         }
     }
 
+    /// The metric keyword. A `*` there is ORA-00936; any other word, quoted
+    /// name or value is an argument `VECTOR_DISTANCE` does not take
+    /// (ORA-00909).
     fn parse_oracle_vector_metric(&self) -> Result<FunctionArgExpr, ParserError> {
+        if self.peek_token_ref().token == BorrowedToken::Mul {
+            return Err(ParserError::ParserError(format!(
+                "ORA-00936: missing expression{}",
+                self.peek_token_ref().span.start
+            )));
+        }
         let metric = self.parse_oracle_vector_keyword(|word| match word {
             "COSINE" => Some(VectorDistanceMetric::Cosine),
             "DOT" => Some(VectorDistanceMetric::Dot),

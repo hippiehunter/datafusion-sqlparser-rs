@@ -18651,8 +18651,8 @@ impl Display for VectorDistanceMetric {
 /// - `TO_VECTOR(expr [, dimensions [, element format [, storage]]])` and the
 ///   `VECTOR(...)` constructor take the element format and the storage as
 ///   keywords; the dimension count is a number or `*`, and `*` in the
-///   dimension count or element format position leaves it unconstrained
-///   ([`OracleVectorKeyword::Unconstrained`]);
+///   dimension count, element format or storage position leaves it
+///   unconstrained ([`OracleVectorKeyword::Unconstrained`]);
 /// - `VECTOR_DISTANCE(expr, expr [, metric])` takes the metric as a keyword.
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -18661,8 +18661,8 @@ pub enum OracleVectorKeyword {
     ElementFormat(VectorElementFormat),
     Storage(VectorFormat),
     Metric(VectorDistanceMetric),
-    /// `*`: any dimension count or any element format, by the position it
-    /// is written in.
+    /// `*`: any dimension count, any element format, or the default storage,
+    /// by the position it is written in.
     Unconstrained(VectorUnconstrainedPosition),
 }
 
@@ -18685,6 +18685,8 @@ impl Display for OracleVectorKeyword {
 pub enum VectorUnconstrainedPosition {
     DimensionCount,
     ElementFormat,
+    /// The storage, which `*` leaves DENSE.
+    Storage,
 }
 
 /// PostgreSQL JSON function RETURNING clause
