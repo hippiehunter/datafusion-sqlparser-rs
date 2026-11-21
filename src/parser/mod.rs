@@ -6571,9 +6571,11 @@ impl<'a> Parser<'a> {
                     }
                     // A qualified name calls these functions plainly: the
                     // special argument syntax of `SUBSTRING (x FROM y)` and
-                    // its kin, and the subquery operand of `EXISTS (...)`,
-                    // belong to the unqualified keyword, as in PostgreSQL's
-                    // grammar (`pg_catalog.substr('abc', 2)`) and Oracle's
+                    // its kin, the subquery operand of `EXISTS (...)`, and the
+                    // `INTERVAL(p) 'value'` literal belong to the unqualified
+                    // keyword, as in PostgreSQL's grammar
+                    // (`pg_catalog.substr('abc', 2)`,
+                    // `pg_catalog.interval('1 second')`) and Oracle's
                     // collection methods (`keys.EXISTS('k')`, `keys.PRIOR(i)`,
                     // where PRIOR is no operator), and so do the keyword
                     // arguments of Oracle's unqualified vector functions.
@@ -6582,7 +6584,8 @@ impl<'a> Parser<'a> {
                             && self.peek_nth_token_ref(1).token == BorrowedToken::LParen
                             && (matches!(
                                 word.keyword,
-                                Keyword::SUBSTR
+                                Keyword::INTERVAL
+                                    | Keyword::SUBSTR
                                     | Keyword::SUBSTRING
                                     | Keyword::TRIM
                                     | Keyword::POSITION

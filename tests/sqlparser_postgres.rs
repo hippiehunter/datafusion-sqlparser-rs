@@ -9932,24 +9932,87 @@ fn parse_interval_prefix_precision_refuses_everything_but_iconst_and_sconst() {
         pg().verified_stmt(sql);
     }
 
-    // Quoted or qualified, `interval(...)` is an ordinary call.
-    for (sql, name) in [
-        ("SELECT \"interval\"('1 second')", "\"interval\""),
+    // Quoted or qualified, `interval(...)` is an ordinary call (PostgreSQL
+    // 18.6, astrm/ora/W0C4/pg_interval_qualified): the literal rule belongs
+    // to the unquoted, unqualified keyword at the start of an expression.
+    for (call, name) in [
+        ("\"interval\"('1 second')", "\"interval\""),
+        ("pg_catalog.interval('1 second')", "pg_catalog.interval"),
+        ("PG_CATALOG.INTERVAL('1 second')", "PG_CATALOG.INTERVAL"),
         (
-            "SELECT pg_catalog.interval('1 second')",
-            "pg_catalog.interval",
-        ),
-        (
-            "SELECT pg_catalog.\"interval\"('1 second')",
+            "pg_catalog.\"interval\"('1 second')",
             "pg_catalog.\"interval\"",
         ),
-        ("SELECT public.interval(2)", "public.interval"),
+        (
+            "pg_catalog.interval('1.234 second'::TEXT)",
+            "pg_catalog.interval",
+        ),
+        ("public.interval('1 second')", "public.interval"),
+        ("public.interval(2)", "public.interval"),
+    ] {
+        for sql in [
+            format!("SELECT {call}"),
+            format!("SELECT ({call})::TEXT"),
+            format!("SELECT x FROM t WHERE {call} > '0'"),
+        ] {
+            let statement = pg().verified_stmt(&sql);
+            let Statement::Query(query) = &statement else {
+                panic!("{sql}: expected a query");
+            };
+            let SetExpr::Select(select) = query.body.as_ref() else {
+                panic!("{sql}: expected SELECT");
+            };
+            let expr = match &select.selection {
+                Some(Expr::BinaryOp { left, .. }) => left.as_ref(),
+                _ => expr_from_projection(only(&select.projection)),
+            };
+            let expr = match expr {
+                Expr::Cast { expr, .. } => match expr.as_ref() {
+                    Expr::Nested(inner) => inner.as_ref(),
+                    other => other,
+                },
+                other => other,
+            };
+            let Expr::Function(function) = expr else {
+                panic!("{sql}: expected a function call, got {expr:?}");
+            };
+            assert_eq!(function.name.to_string(), name, "{sql}");
+        }
+    }
+    // Qualified or quoted, `interval` in a cast is a type name with its
+    // modifiers, as any other named type.
+    for (sql, name, modifiers) in [
+        (
+            "SELECT '1.234 seconds'::pg_catalog.interval(2)",
+            "pg_catalog.interval",
+            &["2"][..],
+        ),
+        (
+            "SELECT CAST('1.234 seconds' AS pg_catalog.interval)",
+            "pg_catalog.interval",
+            &[][..],
+        ),
+        (
+            "SELECT CAST('1.234 seconds' AS pg_catalog.interval(2))",
+            "pg_catalog.interval",
+            &["2"][..],
+        ),
+        (
+            "SELECT '1.234 seconds'::\"interval\"(2)",
+            "\"interval\"",
+            &["2"][..],
+        ),
     ] {
         let select = pg().verified_only_select(sql);
-        let Expr::Function(function) = expr_from_projection(only(&select.projection)) else {
-            panic!("{sql}: expected a function call");
+        let Expr::Cast {
+            data_type: DataType::Custom(type_name, type_modifiers),
+            ..
+        } = expr_from_projection(only(&select.projection))
+        else {
+            panic!("{sql}: expected a cast to a named type");
         };
-        assert_eq!(function.name.to_string(), name, "{sql}");
+        assert_eq!(type_name.to_string(), name, "{sql}");
+        assert_eq!(type_modifiers, modifiers, "{sql}");
     }
     // Unparenthesized, `interval` is a column name.
     for sql in [
