@@ -911,8 +911,14 @@ impl<'a> Parser<'a> {
         let mut index = 0;
         loop {
             let token = self.peek_nth_token_ref(index);
+            let qualifier = self.peek_nth_token_ref(index + 1).token == BorrowedToken::Period;
             if let BorrowedToken::Word(word) = &token.token {
-                if is_oracle_reserved_word(&word.value, word.quote_style) {
+                let refused = if qualifier {
+                    is_oracle_reserved_qualifier(&word.value, word.quote_style)
+                } else {
+                    is_oracle_reserved_word(&word.value, word.quote_style)
+                };
+                if refused {
                     return Err(oracle_reserved_name_error(
                         position,
                         &word.value,
@@ -920,20 +926,29 @@ impl<'a> Parser<'a> {
                     ));
                 }
             }
-            if self.peek_nth_token_ref(index + 1).token != BorrowedToken::Period {
+            if !qualifier {
                 return Ok(());
             }
             index += 2;
         }
     }
 
-    /// [`Parser::refuse_oracle_reserved_name`] for every part of `name`.
+    /// [`Parser::refuse_oracle_reserved_name`] for every part of `name`, a
+    /// qualifier that is a schema this dialect admits
+    /// ([`is_oracle_reserved_qualifier`]: `public.t`) excepted.
     fn refuse_oracle_reserved_name_parts(
         &self,
         name: &ObjectName,
         position: OracleNamePosition,
     ) -> Result<(), ParserError> {
-        for ident in name.0.iter().filter_map(ObjectNamePart::as_ident) {
+        let last = name.0.len().saturating_sub(1);
+        for (index, part) in name.0.iter().enumerate() {
+            let Some(ident) = part.as_ident() else {
+                continue;
+            };
+            if index < last && !is_oracle_reserved_qualifier(&ident.value, ident.quote_style) {
+                continue;
+            }
             self.refuse_oracle_reserved_name(ident, position)?;
         }
         Ok(())
@@ -6777,11 +6792,17 @@ impl<'a> Parser<'a> {
                     // Oracle's SQL reserves its reserved words as names:
                     // `t.sysdate`, `s.t.level` and `pkg.user` are ORA-03050
                     // and `s.user(1)` and `t.sysdate(+)` ORA-01747, while
-                    // `t.rowid` reads the pseudocolumn (W0C3/01, 02, 04).
+                    // `t.rowid` reads the pseudocolumn (W0C3/01, 02, 04). A
+                    // part another part follows may be a schema this dialect
+                    // admits (`x.public.t`, `is_oracle_reserved_qualifier`).
                     BorrowedToken::Word(word)
                         if word.keyword != Keyword::ROWID
                             && self.reads_oracle_sql_references()
-                            && is_oracle_reserved_word(&word.value, word.quote_style) =>
+                            && (if self.peek_nth_token_ref(1).token == BorrowedToken::Period {
+                                is_oracle_reserved_qualifier(&word.value, word.quote_style)
+                            } else {
+                                is_oracle_reserved_word(&word.value, word.quote_style)
+                            }) =>
                     {
                         let location = next_token.span.start;
                         return Err(
@@ -14959,6 +14980,19 @@ impl<'a> Parser<'a> {
                 // W0C5/02 I-FUNCTION ... I-TYPEBODY).
                 let if_exists = self.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
                 let name = self.parse_object_name(false)?;
+                // No part of the unit's name is a reserved word (W0C5/06 Q23,
+                // W0C5/08).
+                let reserved_name_position = match kind {
+                    OraclePlSqlUnitKind::Procedure
+                    | OraclePlSqlUnitKind::Function
+                    | OraclePlSqlUnitKind::Package => Some(OracleNamePosition::PlSqlUnit),
+                    OraclePlSqlUnitKind::Trigger => Some(OracleNamePosition::Trigger),
+                    OraclePlSqlUnitKind::Type => Some(OracleNamePosition::Type),
+                    OraclePlSqlUnitKind::Library => None,
+                };
+                if let Some(position) = reserved_name_position {
+                    self.refuse_oracle_reserved_name_parts(&name, position)?;
+                }
                 let force = self.parse_keyword(Keyword::FORCE);
                 return Ok(Statement::OracleDropPlSqlUnit(OracleDropPlSqlUnit {
                     kind,
@@ -27519,6 +27553,39 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse an INSERT statement
+    /// The alias Oracle gives an INSERT's target, written without `AS`
+    /// (`INSERT INTO t x VALUES (1)`, `INSERT INTO t x (x.a) ...`,
+    /// `INSERT INTO t x SELECT ...`; W0C5/07 I01-I04, I06, I07, I09-I13). A
+    /// reserved word there, `AS` included, is ORA-00926 at the word (I05,
+    /// I08, W0C5/02 T27), except the words that begin the INSERT's source.
+    /// `PARTITION` opens the partition clause.
+    fn maybe_parse_oracle_insert_alias(&self) -> Result<Option<Ident>, ParserError> {
+        let candidate = self.peek_token_ref();
+        let BorrowedToken::Word(word) = &candidate.token else {
+            return Ok(None);
+        };
+        if word.quote_style.is_none()
+            && word.keyword == Keyword::PARTITION
+        {
+            return Ok(None);
+        }
+        if is_oracle_reserved_word(&word.value, word.quote_style) {
+            if matches!(
+                word.keyword,
+                Keyword::VALUES | Keyword::SELECT | Keyword::WITH | Keyword::DEFAULT | Keyword::SET
+            ) {
+                return Ok(None);
+            }
+            return Err(ParserError::ParserError(format!(
+                "ORA-00926: Missing VALUES or SET keyword{}",
+                candidate.span.start
+            )));
+        }
+        let alias = self.word_to_ident(word.clone(), candidate.span);
+        self.advance_token();
+        Ok(Some(alias))
+    }
+
     /// Oracle PL/SQL's record insert, `VALUES record` with no parenthesis
     /// after `VALUES`: the record expression, read in an `INSERT` a PL/SQL
     /// unit embeds (W0C5/02 R01, R04, R05, R25). SQL has no such form: outside
@@ -27574,11 +27641,13 @@ impl<'a> Parser<'a> {
         let table = self.parse_keyword(Keyword::TABLE);
         let table_object = self.parse_table_object()?;
 
-        let table_alias =
+        let (table_alias, table_alias_implicit) =
             if dialect_of!(self is PostgreSqlDialect) && self.parse_keyword(Keyword::AS) {
-                Some(self.parse_identifier()?)
+                (Some(self.parse_identifier()?), false)
+            } else if self.dialect.is::<OracleDialect>() {
+                (self.maybe_parse_oracle_insert_alias()?, true)
             } else {
-                None
+                (None, false)
             };
 
         let is_mysql = dialect_of!(self is MySqlDialect);
@@ -27599,6 +27668,14 @@ impl<'a> Parser<'a> {
                 // as the start of a subquery, ORA-03050 after it (W0C5/01
                 // P12, W0C3/06 T3, W0C5/03 A39, W0C5/05 C01, C03).
                 for (index, column) in columns.iter().enumerate() {
+                    // A schema qualifier this dialect admits (`public.t.c`).
+                    let qualifier = targets
+                        .as_ref()
+                        .is_some_and(|targets| !targets[index].indirection.is_empty());
+                    if qualifier && !is_oracle_reserved_qualifier(&column.value, column.quote_style)
+                    {
+                        continue;
+                    }
                     self.refuse_oracle_reserved_name(
                         column,
                         if index == 0 {
@@ -27727,6 +27804,7 @@ impl<'a> Parser<'a> {
             insert_token: insert_token.into(),
             table: table_object,
             table_alias,
+            table_alias_implicit,
             ignore,
             into,
             overwrite,
@@ -28059,7 +28137,15 @@ impl<'a> Parser<'a> {
     /// One column an assignment writes, possibly qualified.
     fn parse_assignment_column(&self) -> Result<ObjectName, ParserError> {
         let column = self.parse_object_name(false)?;
-        for ident in column.0.iter().filter_map(ObjectNamePart::as_ident) {
+        let last = column.0.len().saturating_sub(1);
+        for (index, part) in column.0.iter().enumerate() {
+            let Some(ident) = part.as_ident() else {
+                continue;
+            };
+            // A schema qualifier this dialect admits (`public.t.c`).
+            if index < last && !is_oracle_reserved_qualifier(&ident.value, ident.quote_style) {
+                continue;
+            }
             self.refuse_oracle_reserved_column_target(ident)?;
         }
         Ok(column)

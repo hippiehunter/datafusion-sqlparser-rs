@@ -26,7 +26,7 @@ use crate::{
         TableFunctionColumnDef, TableFunctionItem, TrimWhereField, XmlRootStandalone,
         XmlRootVersion,
     },
-    dialect::Precedence,
+    dialect::{is_oracle_reserved_qualifier, Precedence},
     keywords::{get_keyword, Keyword, POSTGRES_RESERVED_KEYWORDS},
     tokenizer::BorrowedToken,
 };
@@ -303,7 +303,12 @@ impl Parser<'_> {
         loop {
             if self.consume_token(&BorrowedToken::Period) {
                 let field = self.parse_identifier()?;
-                self.refuse_oracle_reserved_column_target(&field)?;
+                // A schema qualifier this dialect admits (`public.t.c`).
+                if self.peek_token_ref().token != BorrowedToken::Period
+                    || is_oracle_reserved_qualifier(&field.value, field.quote_style)
+                {
+                    self.refuse_oracle_reserved_column_target(&field)?;
+                }
                 indirection.push(AccessExpr::Dot(Expr::Identifier(field)));
             } else if self.peek_token_ref().token == BorrowedToken::LBracket {
                 self.parse_multi_dim_subscript(&mut indirection)?;

@@ -6656,6 +6656,7 @@ fn test_simple_postgres_insert_with_alias() {
                 quote_style: None,
                 span: Span::empty(),
             }),
+            table_alias_implicit: false,
             columns: vec![
                 Ident {
                     value: "id".to_string(),
@@ -6725,6 +6726,7 @@ fn test_simple_insert_with_quoted_alias() {
                 quote_style: Some('"'),
                 span: Span::empty(),
             }),
+            table_alias_implicit: false,
             columns: vec![
                 Ident {
                     value: "id".to_string(),

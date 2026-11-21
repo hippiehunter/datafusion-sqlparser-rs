@@ -127,8 +127,13 @@ pub struct Insert {
     pub into: bool,
     /// TABLE
     pub table: TableObject,
-    /// table_name as foo (for PostgreSQL)
+    /// The target table's alias: `table_name AS foo` (PostgreSQL) or
+    /// `table_name foo` (Oracle, which refuses `AS` there).
     pub table_alias: Option<Ident>,
+    /// Whether [`Insert::table_alias`] was written without `AS`, as Oracle
+    /// writes it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub table_alias_implicit: bool,
     /// COLUMNS
     pub columns: Vec<Ident>,
     /// PostgreSQL column targets that select into a field or subscript of the
@@ -170,7 +175,11 @@ pub struct Insert {
 impl Display for Insert {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let table_name = if let Some(alias) = &self.table_alias {
-            format!("{0} AS {alias}", self.table)
+            if self.table_alias_implicit {
+                format!("{0} {alias}", self.table)
+            } else {
+                format!("{0} AS {alias}", self.table)
+            }
         } else {
             self.table.to_string()
         };

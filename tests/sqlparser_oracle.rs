@@ -6366,3 +6366,229 @@ fn plsql_record_dml_is_typed() {
     )
     .is_err());
 }
+
+/// Oracle names an INSERT's target with an alias written without `AS`,
+/// before a column list, VALUES, a record or a query; `AS` there, or a
+/// reserved word, is ORA-00926 (W0C5/02 T27; W0C5/07; W0C5G/01 R08).
+#[test]
+fn oracle_insert_target_alias() {
+    for sql in [
+        "INSERT INTO c5_ia x VALUES (1, 'a')",
+        "INSERT INTO c5_ia x (a) VALUES (2)",
+        "INSERT INTO c5_ia x (x.a) VALUES (3)",
+        "INSERT INTO c5_ia x SELECT 4, 'd' FROM dual",
+        "INSERT INTO system.c5_ia x VALUES (10, 'j')",
+        "INSERT INTO c5_ia \"SYSDATE\" VALUES (9, 'i')",
+        "INSERT INTO c5_ia type VALUES (12, 'l')",
+        "DECLARE v NUMBER; BEGIN INSERT INTO c5_ia x VALUES (6, 'f') RETURNING x.a INTO v; END;",
+        "DECLARE r c5_ia%ROWTYPE; BEGIN INSERT INTO c5_ia x VALUES r; END;",
+    ] {
+        assert_oracle_round_trip(sql);
+    }
+    let Statement::Insert(insert) = assert_oracle_round_trip("INSERT INTO c5_ia x VALUES (1, 'a')")
+    else {
+        panic!("expected INSERT");
+    };
+    assert!(insert.table_alias_implicit);
+    assert!(matches!(&insert.table_alias, Some(alias) if alias.value.eq_ignore_ascii_case("x")));
+    let statements = plsql_block_statements(
+        "DECLARE r rd_t2%ROWTYPE; BEGIN INSERT INTO rd_t2 x VALUES r; END;",
+    );
+    let Statement::Insert(insert) = &statements[0] else {
+        panic!("expected INSERT");
+    };
+    assert!(insert.table_alias.is_some());
+    assert!(matches!(
+        insert.source.as_ref().map(|source| source.body.as_ref()),
+        Some(SetExpr::RecordValues(_))
+    ));
+    // No alias before VALUES, a query, a column list or PARTITION.
+    for sql in [
+        "INSERT INTO c5_ia VALUES (1, 'a')",
+        "INSERT INTO c5_ia (a) VALUES (1)",
+        "INSERT INTO c5_ia SELECT 1, 'a' FROM dual",
+    ] {
+        let Statement::Insert(insert) = assert_oracle_round_trip(sql) else {
+            panic!("expected INSERT");
+        };
+        assert!(insert.table_alias.is_none(), "{sql}");
+    }
+    for (sql, column) in [
+        ("INSERT INTO c5_ia AS x VALUES (5, 'e')", 19),
+        ("INSERT INTO c5_ia sysdate VALUES (8, 'h')", 19),
+    ] {
+        assert_oracle_refuses(
+            sql,
+            &format!("ORA-00926: Missing VALUES or SET keyword at Line: 1, Column: {column}"),
+        );
+    }
+}
+
+/// A reserved word is refused as every part of an object's name, its
+/// qualifier included: `user.t`, `level.t` as `t` (W0C5/06, W0C5/08). PUBLIC
+/// is this dialect's one exception as a qualifier (see
+/// `oracle_public_is_a_schema_qualifier`). SYS and SYSTEM are no reserved
+/// words; quoted, every word names a schema.
+#[test]
+fn oracle_reserved_words_are_no_name_qualifiers() {
+    for word in ["user", "session", "default", "level", "sysdate", "select"] {
+        for (sql, expected) in [
+            (format!("SELECT * FROM {word}.dual"), "ORA-00903"),
+            (format!("SELECT * FROM {word}.c5_psyn"), "ORA-00903"),
+            (format!("INSERT INTO {word}.c5_base VALUES (1)"), "ORA-00903"),
+            (format!("UPDATE {word}.c5_base SET c = 1"), "ORA-00903"),
+            (format!("DELETE FROM {word}.c5_base"), "ORA-00903"),
+            (
+                format!("MERGE INTO {word}.c5_base t USING dual ON (1 = 1) WHEN MATCHED THEN UPDATE SET c = 1"),
+                "ORA-00903",
+            ),
+            (format!("CREATE TABLE {word}.c5_x (c NUMBER)"), "ORA-00903"),
+            (format!("CREATE VIEW {word}.c5_v AS SELECT 1 c FROM dual"), "ORA-00999"),
+            (format!("CREATE SEQUENCE {word}.c5_s"), "ORA-02277"),
+            (format!("CREATE INDEX {word}.c5_i ON c5_base (c)"), "ORA-00953"),
+            (format!("CREATE INDEX c5_j ON {word}.c5_base (c)"), "ORA-00903"),
+            (format!("CREATE SYNONYM {word}.c5_syn FOR c5_base"), "ORA-00995"),
+            (format!("CREATE SYNONYM c5_tsyn FOR {word}.c5_base"), "ORA-00995"),
+            (
+                format!("CREATE OR REPLACE PROCEDURE {word}.c5_p IS BEGIN NULL; END;"),
+                "ORA-04050",
+            ),
+            (
+                format!("CREATE OR REPLACE FUNCTION {word}.c5_f RETURN NUMBER IS BEGIN RETURN 1; END;"),
+                "ORA-04050",
+            ),
+            (
+                format!("CREATE FUNCTION {word}.pkg.f__derrick_overload_0(n NUMBER) RETURN NUMBER IS BEGIN RETURN n; END;"),
+                "ORA-04050",
+            ),
+            (format!("CREATE OR REPLACE PACKAGE {word}.c5_pk IS x NUMBER; END;"), "ORA-04050"),
+            (
+                format!("CREATE OR REPLACE TRIGGER {word}.c5_tr BEFORE INSERT ON c5_base BEGIN NULL; END;"),
+                "ORA-04070",
+            ),
+            (format!("DROP TABLE {word}.c5_x"), "ORA-00903"),
+            (format!("DROP VIEW {word}.c5_v"), "ORA-00903"),
+            (format!("DROP SEQUENCE {word}.c5_s"), "ORA-02277"),
+            (format!("DROP INDEX {word}.c5_i"), "ORA-00953"),
+            (format!("DROP PROCEDURE {word}.c5_p"), "ORA-04050"),
+            (format!("DROP FUNCTION IF EXISTS {word}.c5_x"), "ORA-04050"),
+            (format!("DROP PACKAGE {word}.c5_x"), "ORA-04050"),
+            (format!("DROP TRIGGER {word}.c5_x"), "ORA-04070"),
+            (format!("DROP TYPE {word}.c5_x"), "ORA-02302: invalid or missing type name"),
+            (format!("ALTER TABLE {word}.c5_base ADD (d NUMBER)"), "ORA-00903"),
+            (format!("TRUNCATE TABLE {word}.c5_base"), "ORA-00903"),
+        ] {
+            assert_oracle_refuses(&sql, expected);
+        }
+    }
+    for (sql, expected) in [
+        ("DROP FUNCTION level", "ORA-04050"),
+        ("DROP PACKAGE BODY level", "ORA-04050"),
+        ("DROP TRIGGER level", "ORA-04070"),
+        ("DROP TYPE level", "ORA-02302"),
+        ("DROP TYPE BODY level", "ORA-02302"),
+    ] {
+        assert_oracle_refuses(sql, expected);
+    }
+    for sql in [
+        "SELECT * FROM sys.dual",
+        "SELECT sys.dual.dummy FROM sys.dual",
+        "CREATE SYNONYM c5_tsyn FOR system.c5_base",
+        "SELECT * FROM \"PUBLIC\".c5_base",
+        "CREATE FUNCTION \"PUBLIC\".pkg.f__derrick_overload_0(n NUMBER) RETURN NUMBER IS BEGIN RETURN n; END;",
+        "CREATE OR REPLACE PROCEDURE \"public\".c5_p IS BEGIN NULL; END;",
+        "DROP PROCEDURE \"PUBLIC\".c5_p",
+    ] {
+        assert_oracle_round_trip(sql);
+    }
+}
+
+/// PUBLIC is a schema in this engine's Oracle-compatible databases, so the
+/// dialect admits it as a schema qualifier, the non-final part of a name,
+/// in every position that refuses reserved name parts (Oracle itself refuses
+/// `public.t`, W0C5/06). As an object's own name, a column, an alias, a bind
+/// or a one-part name it stays refused; other reserved qualifiers stay
+/// refused; `PUBLIC SYNONYM` and `TO PUBLIC` keep their meaning.
+#[test]
+fn oracle_public_is_a_schema_qualifier() {
+    for public in ["public", "PUBLIC", "Public"] {
+        for sql in [
+            format!("SELECT * FROM {public}.dual"),
+            format!("SELECT c FROM {public}.t JOIN {public}.u ON 1 = 1"),
+            format!("SELECT {public}.t.c, {public}.t.* FROM {public}.t"),
+            format!("SELECT c FROM {public}.t WHERE {public}.t.c = 1"),
+            format!("INSERT INTO {public}.t VALUES (1)"),
+            format!("INSERT INTO {public}.t x (a) VALUES (1)"),
+            format!("INSERT INTO t ({public}.t.c) VALUES (1)"),
+            format!("UPDATE {public}.t SET c = 1"),
+            format!("UPDATE {public}.t SET {public}.t.c = 1"),
+            format!("DELETE FROM {public}.t"),
+            format!("MERGE INTO {public}.t x USING {public}.u y ON (x.k = y.k) WHEN MATCHED THEN UPDATE SET x.c = 1"),
+            format!("CREATE TABLE {public}.t (c NUMBER)"),
+            format!("CREATE VIEW {public}.v AS SELECT c FROM {public}.t"),
+            format!("CREATE SEQUENCE {public}.s"),
+            format!("CREATE INDEX {public}.i ON {public}.t (c)"),
+            format!("CREATE SYNONYM {public}.s FOR {public}.t"),
+            format!("CREATE OR REPLACE PROCEDURE {public}.p IS BEGIN NULL; END;"),
+            format!("CREATE OR REPLACE FUNCTION {public}.f RETURN NUMBER IS BEGIN RETURN 1; END;"),
+            format!("CREATE FUNCTION {public}.ie_pk.x RETURN NUMBER IS BEGIN RETURN 1; END;"),
+            format!("CREATE FUNCTION {public}.pkg.f__derrick_overload_0(n NUMBER) RETURN NUMBER IS BEGIN RETURN n; END;"),
+            format!("CREATE OR REPLACE PACKAGE {public}.pk IS x NUMBER; END;"),
+            format!("CREATE OR REPLACE TRIGGER {public}.tr BEFORE INSERT ON {public}.t BEGIN NULL; END;"),
+            format!("CREATE TYPE {public}.ty AS OBJECT (a NUMBER)"),
+            format!("DROP TABLE {public}.t"),
+            format!("DROP VIEW {public}.v"),
+            format!("DROP SEQUENCE {public}.s"),
+            format!("DROP INDEX {public}.i"),
+            format!("DROP PROCEDURE {public}.p"),
+            format!("DROP FUNCTION IF EXISTS {public}.f"),
+            format!("DROP PACKAGE BODY {public}.pk"),
+            format!("DROP TRIGGER {public}.tr"),
+            format!("DROP TYPE {public}.ty"),
+            format!("ALTER TABLE {public}.t ADD (d NUMBER)"),
+            format!("TRUNCATE TABLE {public}.t"),
+            format!("BEGIN {public}.p; {public}.pkg.x := 1; END;"),
+            format!(
+                "DECLARE r {public}.t%ROWTYPE; v {public}.t.c%TYPE; BEGIN SELECT {public}.t.c INTO v FROM {public}.t; END;"
+            ),
+        ] {
+            assert_oracle_round_trip(&sql);
+        }
+        // As an object's own name, a column, an alias or a bind, PUBLIC is
+        // the reserved word it is (W0C5/01).
+        for (sql, expected) in [
+            (format!("SELECT c FROM {public}"), "ORA-00903".to_string()),
+            (format!("SELECT c FROM s.{public}"), "ORA-00903".to_string()),
+            (format!("CREATE TABLE {public}.{public} (c NUMBER)"), "ORA-00903".to_string()),
+            (format!("CREATE TABLE t ({public} NUMBER)"), reserved_identifier("PUBLIC")),
+            (format!("SELECT t.{public} FROM t"), reserved_identifier("PUBLIC")),
+            (format!("SELECT {public}.t.{public} FROM t"), reserved_identifier("PUBLIC")),
+            (format!("SELECT 1 {public} FROM dual"), "ORA-00923".to_string()),
+            (format!("SELECT :{public} FROM dual"), "ORA-01745".to_string()),
+            (format!("CREATE SEQUENCE {public}"), "ORA-02277".to_string()),
+            (format!("CREATE OR REPLACE PROCEDURE {public} IS BEGIN NULL; END;"), "ORA-04050".to_string()),
+            (format!("DROP PROCEDURE {public}.{public}"), "ORA-04050".to_string()),
+            (format!("UPDATE t SET {public} = 1"), reserved_identifier("PUBLIC")),
+        ] {
+            assert_oracle_refuses(&sql, &expected);
+        }
+    }
+    // Other reserved qualifiers stay refused.
+    for (sql, expected) in [
+        ("SELECT * FROM user.t", "ORA-00903"),
+        ("SELECT * FROM session.t", "ORA-00903"),
+        ("CREATE TABLE default.t (c NUMBER)", "ORA-00903"),
+        ("CREATE FUNCTION user.pkg.f RETURN NUMBER IS BEGIN RETURN 1; END;", "ORA-04050"),
+        ("SELECT x.level.c FROM t x", "ORA-03050"),
+    ] {
+        assert_oracle_refuses(sql, expected);
+    }
+    // PUBLIC as the keyword of a public synonym or a grantee.
+    for sql in [
+        "CREATE PUBLIC SYNONYM s FOR public.t",
+        "DROP PUBLIC SYNONYM s",
+        "GRANT SELECT ON public.t TO PUBLIC",
+    ] {
+        assert_oracle_round_trip(sql);
+    }
+}

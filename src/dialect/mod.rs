@@ -31,7 +31,8 @@ pub use self::mssql::MsSqlDialect;
 pub use self::mysql::MySqlDialect;
 pub use self::oracle::OracleDialect;
 pub(crate) use self::oracle::{
-    is_oracle_reserved_word, is_plsql_reserved_name, oracle_reserved_column_specification_error,
+    is_oracle_reserved_qualifier, is_oracle_reserved_word, is_plsql_reserved_name,
+    oracle_reserved_column_specification_error,
     oracle_reserved_identifier_error, oracle_reserved_name_error, oracle_unexpected_token_error,
     plsql_reserved_name_error, OracleNamePosition, OracleUnexpectedToken,
 };

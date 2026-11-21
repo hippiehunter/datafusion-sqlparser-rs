@@ -1606,6 +1606,7 @@ impl Spanned for Insert {
             into: _,   // bool
             table,
             table_alias,
+            table_alias_implicit: _, // bool
             columns,
             column_targets: _,
             overriding: _, // enum, pg specific

@@ -257,6 +257,25 @@ pub(crate) fn is_oracle_reserved_word(value: &str, quote_style: Option<char>) ->
             .is_ok()
 }
 
+/// The reserved words this dialect admits as a schema qualifier, the
+/// non-final part of a qualified name: PUBLIC is a schema in this engine's
+/// Oracle-compatible databases (the default schema of an OraDB database,
+/// named `public.x` by users, stored definitions and the catalog). Oracle
+/// itself reserves the word and has no such schema, so it refuses
+/// `public.t` in every position (W0C5/06). As an object's own name, a
+/// column, an alias, a bind or a one-part name the word stays refused.
+const SCHEMA_QUALIFIER_RESERVED_WORDS: [&str; 1] = ["PUBLIC"];
+
+/// Whether a name part spelled `value` and quoted with `quote_style`,
+/// written before another part (a qualifier), is refused: an unquoted
+/// reserved word other than [`SCHEMA_QUALIFIER_RESERVED_WORDS`].
+pub(crate) fn is_oracle_reserved_qualifier(value: &str, quote_style: Option<char>) -> bool {
+    is_oracle_reserved_word(value, quote_style)
+        && !SCHEMA_QUALIFIER_RESERVED_WORDS
+            .iter()
+            .any(|word| word.eq_ignore_ascii_case(value))
+}
+
 /// A reserved word written where Oracle reads a column, attribute or member
 /// name: ORA-03050, naming the word as Oracle folds it.
 pub(crate) fn oracle_reserved_identifier_error(value: &str, location: Location) -> ParserError {
@@ -268,8 +287,10 @@ pub(crate) fn oracle_reserved_identifier_error(value: &str, location: Location) 
 
 /// A name position of Oracle's SQL grammar that an unquoted reserved word
 /// ([`is_oracle_reserved_word`]) cannot fill, by the error Oracle reports at
-/// the word there (W0C5/01, W0C5/03). The positions are the same in an SQL
-/// statement a PL/SQL unit embeds.
+/// the word there (W0C5/01, W0C5/03). The word is refused as any part of a
+/// name, the qualifier included: `public.t` is ORA-00903 like `t.public`
+/// (W0C5/06). The positions are the same in an SQL statement a PL/SQL unit
+/// embeds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OracleNamePosition {
     /// A column a statement defines, renames, modifies or drops, or that a
@@ -295,6 +316,8 @@ pub(crate) enum OracleNamePosition {
     PlSqlUnit,
     /// A trigger's name: ORA-04070.
     Trigger,
+    /// The name of a type `DROP TYPE` drops: ORA-02302.
+    Type,
     /// An unqualified column of an `INSERT` column list: ORA-00928.
     InsertColumn,
     /// An unqualified column of a `MERGE ... INSERT` column list: ORA-00947.
@@ -323,6 +346,7 @@ pub(crate) fn oracle_reserved_name_error(
             "ORA-04050: invalid or missing procedure, function, or package name"
         }
         OracleNamePosition::Trigger => "ORA-04070: invalid trigger name",
+        OracleNamePosition::Type => "ORA-02302: invalid or missing type name",
         OracleNamePosition::InsertColumn => "ORA-00928: SELECT keyword missing",
         OracleNamePosition::MergeInsertColumn => "ORA-00947: not enough values",
         OracleNamePosition::BindVariable => "ORA-01745: invalid host/bind variable name",
