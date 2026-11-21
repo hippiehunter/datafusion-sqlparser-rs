@@ -188,12 +188,26 @@ impl Dialect for PostgreSqlDialect {
         true
     }
 
-    /// PostgreSQL's reserved keywords are never bare column aliases, which is
-    /// what keeps `INSERT INTO t (a) SELECT 1 ON CONFLICT DO NOTHING` and
+    /// A bare column alias is a `BareColLabel`: no keyword PostgreSQL marks
+    /// `barelabel` false (`SELECT 1 second`, `SELECT 1 year` are syntax
+    /// errors; `SELECT 1 AS second` names the column), and none of its
+    /// reserved keywords, which is what keeps
+    /// `INSERT INTO t (a) SELECT 1 ON CONFLICT DO NOTHING` and
     /// `SELECT 1 FOR UPDATE` from reading their next keyword as an alias.
     fn is_column_alias(&self, kw: &Keyword, _parser: &Parser) -> bool {
         !keywords::RESERVED_FOR_COLUMN_ALIAS.contains(kw)
             && !keywords::POSTGRES_RESERVED_KEYWORDS.contains(kw)
+            && !keywords::POSTGRES_NON_BARE_LABEL_KEYWORDS.contains(kw)
+    }
+
+    /// A table alias is a `ColId`, with `AS` or without: no reserved keyword
+    /// and no type or function name keyword (`FROM t AS select`,
+    /// `FROM t join`, `FROM t verbose` are syntax errors; `FROM t second`
+    /// and `FROM t AS char` alias the table; W0C5/pg_alias A3, A4).
+    fn is_table_factor_alias(&self, explicit: bool, kw: &Keyword, parser: &Parser) -> bool {
+        !keywords::POSTGRES_RESERVED_KEYWORDS.contains(kw)
+            && !keywords::POSTGRES_TYPE_FUNC_NAME_KEYWORDS.contains(kw)
+            && (explicit || self.is_table_alias(kw, parser))
     }
 
     fn prec_value(&self, prec: Precedence) -> u8 {

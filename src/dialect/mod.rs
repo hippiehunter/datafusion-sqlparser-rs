@@ -31,8 +31,9 @@ pub use self::mssql::MsSqlDialect;
 pub use self::mysql::MySqlDialect;
 pub use self::oracle::OracleDialect;
 pub(crate) use self::oracle::{
-    is_oracle_reserved_word, oracle_reserved_column_specification_error,
-    oracle_reserved_identifier_error,
+    is_oracle_reserved_word, is_plsql_reserved_name, oracle_reserved_column_specification_error,
+    oracle_reserved_identifier_error, oracle_reserved_name_error, oracle_unexpected_token_error,
+    plsql_reserved_name_error, OracleNamePosition, OracleUnexpectedToken,
 };
 pub use self::postgresql::PostgreSqlDialect;
 use crate::ast::{ColumnOption, Expr, GranteesType, Ident, ObjectNamePart, Statement};
@@ -939,11 +940,11 @@ pub trait Dialect: Debug + Any {
         false
     }
 
-    /// Returns true if `INTERVAL` only begins an interval literal when the
-    /// following token can start one (a quoted value, a number, or a sign).
+    /// Returns true if `INTERVAL` only begins an interval literal when a
+    /// string constant follows it (or, for the precision form, `(`).
     /// PostgreSQL admits `interval` as an ordinary unquoted identifier, so
-    /// `SELECT interval FROM t` is a column reference there, while
-    /// `INTERVAL '1 hour'` remains an interval literal.
+    /// `SELECT interval FROM t` and `SELECT interval + 1 FROM t` read a
+    /// column there, while `INTERVAL '1 hour'` remains an interval literal.
     fn interval_requires_literal_value(&self) -> bool {
         false
     }

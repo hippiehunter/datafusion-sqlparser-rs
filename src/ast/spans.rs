@@ -232,6 +232,7 @@ impl Spanned for SetExpr {
                 right,
             } => left.span().union(&right.span()),
             SetExpr::Values(values) => values.span(),
+            SetExpr::RecordValues(record) => record.span(),
             SetExpr::Insert(statement) => statement.span(),
             SetExpr::Table(_) => Span::empty(),
             SetExpr::Update(statement) => statement.span(),
@@ -1733,6 +1734,7 @@ impl Spanned for AssignmentTarget {
             AssignmentTarget::ColumnName(object_name) => object_name.span(),
             AssignmentTarget::Indirection(target) => target.column.span(),
             AssignmentTarget::Tuple(vec) => union_spans(vec.iter().map(|i| i.span())),
+            AssignmentTarget::Row(token) => token.0,
         }
     }
 }

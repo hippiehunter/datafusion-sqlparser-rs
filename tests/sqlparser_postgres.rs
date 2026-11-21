@@ -10201,3 +10201,139 @@ fn parse_two_phase_commit_gid_is_a_string_constant() {
         [Statement::Prepare { .. }]
     ));
 }
+
+/// PostgreSQL's keywords that are no `BareColLabel` (`pg_get_keywords()`
+/// with `barelabel` false) name a select list item only after `AS`; the
+/// postfix operators `ISNULL` and `NOTNULL` stay operators (W0C5/pg_keywords,
+/// pg_alias A1, A2, A5).
+#[test]
+fn parse_non_bare_label_keywords_need_as_for_column_aliases() {
+    for word in [
+        "char", "character", "precision", "overlaps", "day", "filter", "hour", "minute", "month",
+        "over", "second", "varying", "within", "without", "year",
+    ] {
+        for sql in [format!("SELECT 1 {word}"), format!("SELECT c {word} FROM t")] {
+            assert!(pg().parse_sql_statements(&sql).is_err(), "{sql}");
+        }
+        let select = pg().verified_only_select(&format!("SELECT 1 AS {word}"));
+        assert!(
+            matches!(&select.projection[0], SelectItem::ExprWithAlias { alias, .. } if alias.value == word),
+            "{word}"
+        );
+    }
+    // Bare labels alias an item.
+    pg().one_statement_parses_to(
+        "SELECT 1 interval, 2 value, 3 name, 4 position, 5 type",
+        "SELECT 1 AS interval, 2 AS value, 3 AS name, 4 AS position, 5 AS type",
+    );
+    let statements = pg().parse_sql_statements("SELECT 1 ISNULL").unwrap();
+    let [Statement::Query(query)] = statements.as_slice() else {
+        panic!("expected one query");
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        panic!("expected SELECT");
+    };
+    assert!(matches!(expr_from_projection(&select.projection[0]), Expr::IsNull(_)));
+    pg().verified_stmt("SELECT 1 AS \"second\", c AS year FROM t");
+    pg().one_statement_parses_to("SELECT 1 \"second\"", "SELECT 1 AS \"second\"");
+}
+
+/// A PostgreSQL table alias is a `ColId`, with `AS` or without: no reserved
+/// keyword and no type or function name keyword, while unreserved and column
+/// name keywords alias a table (W0C5/pg_alias A3, A4, A6).
+#[test]
+fn parse_table_aliases_are_col_ids() {
+    for sql in [
+        "SELECT 1 FROM t AS select",
+        "SELECT 1 FROM t AS join",
+        "SELECT 1 FROM t AS verbose",
+        "SELECT 1 FROM t AS isnull",
+        "SELECT 1 FROM t AS user",
+        "SELECT 1 FROM t AS both",
+        "SELECT 1 FROM t AS collation",
+        "SELECT 1 FROM t verbose",
+        "SELECT 1 FROM t user",
+        "SELECT 1 FROM t freeze",
+        "SELECT x.c FROM (SELECT 1 c) AS select",
+        "UPDATE t AS join SET c = 1",
+        "DELETE FROM t AS select",
+    ] {
+        assert!(pg().parse_sql_statements(sql).is_err(), "{sql}");
+    }
+    for sql in [
+        "SELECT 1 FROM t AS second",
+        "SELECT 1 FROM t AS char",
+        "SELECT 1 FROM t AS precision",
+        "SELECT 1 FROM t AS \"select\"",
+        "SELECT x.c FROM (SELECT 1 AS c) AS day",
+        "UPDATE t AS year SET c = 1",
+    ] {
+        pg().verified_stmt(sql);
+    }
+    for (sql, canonical) in [
+        ("SELECT 1 FROM t second", "SELECT 1 FROM t AS second"),
+        ("SELECT 1 FROM t char", "SELECT 1 FROM t AS char"),
+        ("DELETE FROM t second WHERE second.second = 0", "DELETE FROM t AS second WHERE second.second = 0"),
+    ] {
+        pg().one_statement_parses_to(sql, canonical);
+    }
+}
+
+/// PostgreSQL's interval literal is `INTERVAL Sconst`: only a string
+/// constant after the word begins it. Before a number or a sign the word is
+/// the column `interval`, and `INTERVAL 1 DAY` is a syntax error
+/// (W0C4/pg_interval_value_token, W0C5/pg_interval_alias).
+#[test]
+fn parse_interval_literal_needs_a_string_constant() {
+    for (sql, op) in [
+        ("SELECT interval + 1 FROM tv", BinaryOperator::Plus),
+        ("SELECT interval - 1 FROM tv", BinaryOperator::Minus),
+        ("SELECT interval * 2 FROM tv", BinaryOperator::Multiply),
+        ("SELECT INTERVAL -1 FROM tv", BinaryOperator::Minus),
+        ("SELECT INTERVAL + 1", BinaryOperator::Plus),
+    ] {
+        let statement = pg().parse_sql_statements(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let [Statement::Query(query)] = statement.as_slice() else {
+            panic!("{sql}: expected one query");
+        };
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            panic!("{sql}: expected SELECT");
+        };
+        let Expr::BinaryOp { left, op: found, .. } = expr_from_projection(&select.projection[0]) else {
+            panic!("{sql}: expected a binary operation");
+        };
+        assert_eq!(found, &op, "{sql}");
+        assert!(
+            matches!(left.as_ref(), Expr::Identifier(ident) if ident.value.eq_ignore_ascii_case("interval")),
+            "{sql}"
+        );
+    }
+    pg().verified_stmt("SELECT 1 + interval, interval = 5 FROM tv WHERE interval > 1");
+    for sql in [
+        "SELECT INTERVAL 1 DAY",
+        "SELECT INTERVAL 5 DAY",
+        "SELECT INTERVAL 1",
+        "SELECT INTERVAL 1.5 HOUR",
+        "SELECT interval 1 FROM tv",
+        "SELECT INTERVAL 5 FROM tv",
+        "SELECT INTERVAL B'1'",
+        "SELECT INTERVAL X'1'",
+        "SELECT INTERVAL N'1 day'",
+    ] {
+        assert!(pg().parse_sql_statements(sql).is_err(), "{sql}");
+    }
+    for sql in [
+        "SELECT INTERVAL '1' DAY",
+        "SELECT INTERVAL '1 day'",
+        "SELECT INTERVAL E'1 day'",
+        "SELECT INTERVAL $$1 day$$",
+        "SELECT INTERVAL U&'1 day'",
+        "SELECT INTERVAL '1.234' SECOND (2)",
+    ] {
+        let select = pg().verified_only_select(sql);
+        assert!(
+            matches!(expr_from_projection(&select.projection[0]), Expr::Interval(_)),
+            "{sql}"
+        );
+    }
+}

@@ -27,7 +27,7 @@ use sqlparser::ast::{
     OracleObjectTypeElement, OracleTypeDefinition, PlSqlDeclaration, Privileges, RaiseMessage,
     SelectItem, SetExpr, SqlPsmDataType, Statement, Value, VectorFormat,
     OracleAlterOperation, OracleAlterPlSqlUnitAction, OracleCommand, OracleIsPredicate,
-    OracleObjectTypeMethodModifier, OracleSystemPrivilege,
+    OracleObjectTypeMethodModifier, OracleSystemPrivilege, AssignmentTarget,
 };
 use sqlparser::dialect::{OracleDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
@@ -1819,6 +1819,7 @@ fn oracle_synonym_directory_link_and_sequence_lifecycle_is_typed() {
             definition: sqlparser::ast::OracleCreateDefinition::Synonym {
                 editionable: None,
                 public: true,
+                if_not_exists: false,
                 name,
                 target,
             },
@@ -5445,9 +5446,18 @@ fn oracle_reserved_words_are_no_qualified_name_parts() {
         let lower = word.to_ascii_lowercase();
         let mixed = format!("{}{}", &word[..1], &lower[1..]);
         for spelling in [word.to_string(), lower, mixed] {
+            // `SET ROW = ...` is PL/SQL's record update: SQL finds an
+            // expression missing at `ROW` (W0C3/11 R1, W0C5/02 R22).
+            assert_oracle_refuses(
+                &format!("UPDATE t SET {spelling} = 1"),
+                &if word == "ROW" {
+                    "ORA-00936: missing expression".to_string()
+                } else {
+                    reserved_identifier(word)
+                },
+            );
             let writes = [
                 format!("UPDATE t SET t.{spelling} = 1"),
-                format!("UPDATE t SET {spelling} = 1"),
                 format!("UPDATE t x SET (x.c, x.{spelling}) = (SELECT 1, 2 FROM dual)"),
                 format!("INSERT INTO t (t.{spelling}) VALUES (1)"),
                 format!("MERGE INTO t USING s ON (t.k = s.k) WHEN MATCHED THEN UPDATE SET t.{spelling} = 1"),
@@ -5628,4 +5638,731 @@ fn oracle_reserved_qualified_name_part_positions() {
     ] {
         Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
     }
+}
+
+/// The reserved words measured in every name position: value words, clause
+/// words, type words and operators (W0C5/01).
+const RESERVED_SAMPLE: [&str; 24] = [
+    "SYSDATE", "USER", "UID", "LEVEL", "ROWNUM", "ROWID", "NULL", "SELECT", "FROM", "WHERE", "GROUP",
+    "ORDER", "TABLE", "INDEX", "NUMBER", "DATE", "CHAR", "VARCHAR2", "AND", "OR", "NOT", "IN",
+    "LIKE", "BETWEEN",
+];
+
+/// The statements a PL/SQL block runs.
+fn plsql_block_statements(sql: &str) -> Vec<Statement> {
+    match assert_oracle_round_trip(sql) {
+        Statement::PlSqlBlock(block) => block.statements,
+        other => panic!("{sql}: expected a PL/SQL block, got {other:?}"),
+    }
+}
+
+/// An unquoted reserved word is no select list item's alias, with `AS` or
+/// without: ORA-00923 at the word, in SQL a PL/SQL unit embeds as well. A
+/// `(` after an item is ORA-00923 at the `(`. An `AS` before what follows a
+/// select list names nothing (W0C5/01 P01, P02, L03; W0C5/02 N00-N15;
+/// W0C5/04 E09, E10).
+#[test]
+fn oracle_reserved_words_are_no_select_item_aliases() {
+    let item_words = [
+        "SYSDATE", "USER", "UID", "LEVEL", "ROWNUM", "ROWID", "NULL", "SELECT", "TABLE", "INDEX",
+        "NUMBER", "DATE", "CHAR", "VARCHAR2",
+    ];
+    for word in item_words {
+        for spelling in [word.to_string(), word.to_ascii_lowercase()] {
+            assert_oracle_refuses(
+                &format!("SELECT 1 {spelling} FROM dual"),
+                "ORA-00923: FROM keyword not found where expected at Line: 1, Column: 10",
+            );
+            assert_oracle_refuses(
+                &format!("SELECT * FROM (SELECT 1 {spelling} FROM dual)"),
+                "ORA-00923: FROM keyword not found where expected at Line: 1, Column: 25",
+            );
+            assert_oracle_refuses(
+                &format!("CREATE TABLE w0c5_x2 AS SELECT 1 {spelling} FROM dual"),
+                "ORA-00923",
+            );
+            assert_oracle_refuses(
+                &format!("DECLARE v NUMBER; BEGIN SELECT 1 {spelling} INTO v FROM dual; END;"),
+                "ORA-00923",
+            );
+        }
+    }
+    for word in RESERVED_SAMPLE
+        .iter()
+        .filter(|word| !["FROM", "WHERE", "GROUP", "ORDER"].contains(*word))
+    {
+        assert_oracle_refuses(
+            &format!("SELECT 1 AS {word} FROM dual"),
+            "ORA-00923: FROM keyword not found where expected at Line: 1, Column: 13",
+        );
+    }
+    // `AS` before the FROM clause names nothing (P01 AS); the FROM clause
+    // after it then reads `from` as a table name (P02 FROM: ORA-00903).
+    let (_, alias) = first_select_item("SELECT 1 AS FROM dual");
+    assert_eq!(alias, None);
+    assert_oracle_refuses(
+        "SELECT 1 AS from FROM dual",
+        "ORA-00903: invalid table name at Line: 1, Column: 18",
+    );
+    // A `(` after an item or its alias: a niladic function written with
+    // parentheses ends at the function (W0C5/02 N00-N15, W0C5/03 N07).
+    for (sql, column) in [
+        ("SELECT sysdate() FROM dual", 15),
+        ("SELECT user() FROM dual", 12),
+        ("SELECT uid() FROM dual", 11),
+        ("SELECT current_date() FROM dual", 20),
+        ("SELECT sessiontimezone() FROM dual", 23),
+        ("SELECT dbtimezone() FROM dual", 18),
+        ("SELECT rownum() FROM dual", 14),
+        ("SELECT level() FROM dual", 13),
+        ("SELECT sysdate(1) FROM dual", 15),
+        ("SELECT user(1) FROM dual", 12),
+        ("SELECT sysdate ( ) FROM dual", 16),
+        ("SELECT 1 ( FROM dual", 10),
+        ("SELECT 1 x ( FROM dual", 12),
+    ] {
+        assert_oracle_refuses(
+            sql,
+            &format!("ORA-00923: FROM keyword not found where expected at Line: 1, Column: {column}"),
+        );
+    }
+    // Quoted, and for words Oracle does not reserve, an alias (P01 controls,
+    // T29); PL/SQL's own words alias an item of the SQL it embeds (L03).
+    let statement = assert_oracle_round_trip(
+        "SELECT 1 \"SYSDATE\", 2 AS \"LEVEL\", 3 systimestamp, 4 AS nextval, 5 type FROM dual",
+    );
+    let Statement::Query(query) = statement else {
+        panic!("expected a query");
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        panic!("expected SELECT");
+    };
+    assert!(select
+        .projection
+        .iter()
+        .all(|item| matches!(item, SelectItem::ExprWithAlias { .. })));
+    assert_oracle_round_trip("DECLARE v NUMBER; BEGIN SELECT 1 begin INTO v FROM dual; END;");
+}
+
+/// PL/SQL calls its STANDARD functions with an empty list, in the SQL it
+/// embeds too; SQL gives `SYSTIMESTAMP`, `CURRENT_TIMESTAMP` and
+/// `LOCALTIMESTAMP` a precision, refusing an empty one with ORA-30088 at the
+/// `)` (W0C5/02 N01-N11, NP00-NP06; W0C5/03 N05, N06, N08, N09).
+#[test]
+fn oracle_niladic_functions_take_no_empty_parentheses_in_sql() {
+    for (sql, column) in [
+        ("SELECT systimestamp() FROM dual", 21),
+        ("SELECT current_timestamp() FROM dual", 26),
+        ("SELECT localtimestamp() FROM dual", 23),
+        ("SELECT 1 FROM dual WHERE systimestamp() IS NOT NULL", 39),
+        ("SELECT to_char(systimestamp()) FROM dual", 29),
+    ] {
+        assert_oracle_refuses(
+            sql,
+            &format!("ORA-30088: datetime/interval precision is out of range at Line: 1, Column: {column}"),
+        );
+    }
+    assert_oracle_round_trip(
+        "SELECT systimestamp(3), current_timestamp(3), localtimestamp(3) FROM dual",
+    );
+    for sql in [
+        "DECLARE v VARCHAR2(100); BEGIN v := sysdate(); v := systimestamp(); v := user(); \
+         v := uid(); v := current_date(); v := current_timestamp(); v := localtimestamp(); END;",
+        "DECLARE v DATE; BEGIN SELECT sysdate() INTO v FROM dual; END;",
+        "BEGIN IF sysdate() IS NOT NULL THEN NULL; END IF; END;",
+    ] {
+        assert_oracle_round_trip(sql);
+    }
+}
+
+/// A complete statement followed by a token it cannot read: ORA-03046 for a
+/// string, ORA-03047 for a number, ORA-03048 for a reserved word or a
+/// symbol, ORA-03049 for another word, quoting at most the last 30
+/// characters before the token from a token's start. A reserved word is no
+/// table alias, so it is such a token (W0C3/02 P6; W0C5/01 P03, P04;
+/// W0C5/02 T00-T28; W0C5/03 A02, N02, N13, N15, N16; W0C5/04).
+#[test]
+fn oracle_reports_the_token_a_complete_statement_cannot_read() {
+    for (sql, expected) in [
+        (
+            "select 1 from dual sysdate",
+            "ORA-03048: SQL reserved word 'SYSDATE' is not syntactically valid following 'select 1 from dual ' at Line: 1, Column: 20",
+        ),
+        (
+            "select x.c from w0c3_t sysdate, w0c3_t x",
+            "ORA-03048: SQL reserved word 'SYSDATE' is not syntactically valid following 'select x.c from w0c3_t '",
+        ),
+        (
+            "select 1 from (select 1 c from dual) sysdate",
+            "ORA-03048: SQL reserved word 'SYSDATE' is not syntactically valid following '...1 from (select 1 c from dual) '",
+        ),
+        (
+            "select 1 from (select 1 xc from dual) sysdate",
+            "following '...from (select 1 xc from dual) '",
+        ),
+        (
+            "select 1 from (select 1 xxxc from dual) sysdate",
+            "following '...(select 1 xxxc from dual) '",
+        ),
+        (
+            "select 1 from (select 1 xxxxxxxxc from dual) sysdate",
+            "following '...select 1 xxxxxxxxc from dual) '",
+        ),
+        (
+            "select 1 from (select 1 xxxxxxxxxc from dual) sysdate",
+            "following '...1 xxxxxxxxxc from dual) '",
+        ),
+        (
+            "select 1\nfrom dual sysdate",
+            "ORA-03048: SQL reserved word 'SYSDATE' is not syntactically valid following 'select 1\nfrom dual ' at Line: 2, Column: 11",
+        ),
+        (
+            "select 1 from dual a, dual sysdate",
+            "following 'select 1 from dual a, dual '",
+        ),
+        (
+            "delete from c5_base sysdate",
+            "ORA-03048: SQL reserved word 'SYSDATE' is not syntactically valid following 'delete from c5_base '",
+        ),
+        (
+            "SELECT 1 FROM DUAL LEVEL",
+            "ORA-03048: SQL reserved word 'LEVEL' is not syntactically valid following 'SELECT 1 FROM DUAL '",
+        ),
+        (
+            "select 1 from dual as sysdate",
+            "ORA-03048: SQL reserved word 'AS' is not syntactically valid following 'select 1 from dual '",
+        ),
+        (
+            "select 1 from dual x y",
+            "ORA-03049: SQL keyword 'Y' is not syntactically valid following 'select 1 from dual x '",
+        ),
+        (
+            "select 1 from dual x \"Y\"",
+            "ORA-03049: SQL keyword 'Y' is not syntactically valid following 'select 1 from dual x '",
+        ),
+        (
+            "select 1 from dual 5",
+            "ORA-03047: number '5' is not syntactically valid following 'select 1 from dual '",
+        ),
+        (
+            "select 1 from dual 'x'",
+            "ORA-03046: string 'x' is not syntactically valid following 'select 1 from dual '",
+        ),
+        (
+            "select 1 from dual )",
+            "ORA-03048: SQL reserved word ')' is not syntactically valid following 'select 1 from dual '",
+        ),
+        (
+            "select 1 from dual where 1 = 1 , 2",
+            "ORA-03048: SQL reserved word ',' is not syntactically valid following '...1 from dual where 1 = 1 '",
+        ),
+        (
+            "select 1 from dual where 1 = 1 foo",
+            "ORA-03049: SQL keyword 'FOO' is not syntactically valid following '...1 from dual where 1 = 1 '",
+        ),
+        (
+            "select 1 from dual where 1 = 1 sysdate",
+            "ORA-03048: SQL reserved word 'SYSDATE' is not syntactically valid following '...1 from dual where 1 = 1 '",
+        ),
+        (
+            "select 1 from dual \"X\" level",
+            "ORA-03048: SQL reserved word 'LEVEL' is not syntactically valid following 'select 1 from dual \"X\" '",
+        ),
+        (
+            "select 1 from dual x +",
+            "ORA-03048: SQL reserved word '+' is not syntactically valid following 'select 1 from dual x '",
+        ),
+        (
+            "select 1 from dual order by sysdate()",
+            "ORA-03048: SQL reserved word '(' is not syntactically valid following '...1 from dual order by sysdate'",
+        ),
+        (
+            "select 1 from dual where uid() > 0",
+            "ORA-03048: SQL reserved word '(' is not syntactically valid following 'select 1 from dual where uid'",
+        ),
+        (
+            "select 1 from dual where current_date() is not null",
+            "ORA-03048: SQL reserved word '(' is not syntactically valid following '...1 from dual where current_date'",
+        ),
+        (
+            "select 1 from dual where sessiontimezone() is not null",
+            "ORA-03048: SQL reserved word '(' is not syntactically valid following '...dual where sessiontimezone'",
+        ),
+    ] {
+        assert_oracle_refuses(sql, expected);
+    }
+    for word in RESERVED_SAMPLE {
+        // A reserved word after a table or a derived table is no alias.
+        for sql in [
+            format!("SELECT 1 FROM dual {word}"),
+            format!("SELECT 1 FROM (SELECT 1 c FROM dual) {word}"),
+        ] {
+            assert!(Parser::parse_sql(&OracleDialect {}, &sql).is_err(), "{sql}");
+        }
+    }
+    // A reserved word is no alias in UPDATE either (ORA-00971 in Oracle).
+    assert!(Parser::parse_sql(&OracleDialect {}, "UPDATE c5_base sysdate SET c = 1").is_err());
+    // Quoted, it is one (T30), and other words are (P03 controls).
+    for sql in [
+        "SELECT 1 FROM dual \"SYSDATE\"",
+        "SELECT 1 FROM dual systimestamp",
+        "SELECT 1 FROM (SELECT 1 c FROM dual) nextval",
+        "DELETE FROM c5_base d WHERE d.c = 1",
+    ] {
+        assert_oracle_round_trip(sql);
+    }
+}
+
+/// A column a statement defines, renames, modifies, drops or names in a
+/// view's or a CTE's column list is no unquoted reserved word: ORA-03050
+/// (W0C3/02 P11, W0C3/03 M11, M12; W0C5/01 P05-P07, P15, P16; W0C5/03 A03-A06,
+/// A38).
+#[test]
+fn oracle_reserved_words_are_no_defined_column_names() {
+    for word in [
+        "SYSDATE", "USER", "UID", "LEVEL", "ROWNUM", "ROWID", "NULL", "SELECT", "FROM", "WHERE",
+        "NUMBER", "DATE", "VARCHAR2", "COMMENT", "SIZE",
+    ] {
+        let lower = word.to_ascii_lowercase();
+        for sql in [
+            format!("CREATE TABLE w0c5_t ({lower} NUMBER)"),
+            format!("CREATE TABLE w0c5_t (c NUMBER, {lower} VARCHAR2(10))"),
+            format!("ALTER TABLE w0c5_a ADD ({lower} NUMBER)"),
+            format!("ALTER TABLE w0c5_r RENAME COLUMN c TO {lower}"),
+            format!("ALTER TABLE w0c5_q RENAME COLUMN {lower} TO c"),
+            format!("ALTER TABLE w0c5_q MODIFY ({lower} NUMBER)"),
+            format!("ALTER TABLE w0c5_q MODIFY {lower} NUMBER"),
+            format!("ALTER TABLE w0c5_q DROP COLUMN {lower}"),
+            format!("WITH q ({lower}) AS (SELECT 1 FROM dual) SELECT 1 FROM q"),
+            format!("CREATE VIEW w0c5_v ({lower}) AS SELECT 1 FROM dual"),
+        ] {
+            assert_oracle_refuses(&sql, &reserved_identifier(word));
+        }
+    }
+    for sql in [
+        "CREATE TABLE w0c3_t (\"SYSDATE\" NUMBER, \"USER\" NUMBER, \"LEVEL\" NUMBER, c NUMBER)",
+        "ALTER TABLE w0c5_a ADD (\"UID\" NUMBER)",
+        "ALTER TABLE w0c5_r RENAME COLUMN c TO \"LEVEL\"",
+        "WITH q (\"LEVEL\") AS (SELECT 1 FROM dual) SELECT 1 FROM q",
+        "CREATE VIEW w0c5_v (\"LEVEL\", systimestamp) AS SELECT 1, 2 FROM dual",
+        "CREATE TABLE w0c5_t (systimestamp NUMBER, nextval NUMBER, type NUMBER)",
+    ] {
+        assert_oracle_round_trip(sql);
+    }
+}
+
+/// The name of a table (wherever a statement names one, in any part), a
+/// CTE, a view, a materialized view, a sequence, an index, a synonym, a
+/// PL/SQL unit or a trigger is no unquoted reserved word, each with its
+/// error (W0C3/02 P4, P4c, P5, P12; W0C5/01 P08-P11, P14, P20; W0C5/03
+/// A11-A25, A32, A34-A37, A45-A48).
+#[test]
+fn oracle_reserved_words_are_no_object_names() {
+    for word in RESERVED_SAMPLE {
+        let lower = word.to_ascii_lowercase();
+        for (sql, expected) in [
+            (format!("CREATE TABLE {lower} (c NUMBER)"), "ORA-00903: invalid table name"),
+            (format!("CREATE VIEW {lower} AS SELECT 1 c FROM dual"), "ORA-00999: invalid view name"),
+            (format!("CREATE SEQUENCE {lower}"), "ORA-02277: invalid sequence name"),
+            (
+                format!("CREATE INDEX {lower} ON c5_base (c)"),
+                "ORA-00953: missing or invalid index name",
+            ),
+            (
+                format!("CREATE SYNONYM {lower} FOR c5_base"),
+                "ORA-00995: missing or invalid synonym identifier",
+            ),
+            (
+                format!("WITH {lower} AS (SELECT 1 c FROM dual) SELECT c FROM {lower}"),
+                "ORA-00903: invalid table name",
+            ),
+        ] {
+            assert_oracle_refuses(&sql, expected);
+        }
+    }
+    for (sql, expected) in [
+        ("SELECT c FROM sysdate", "ORA-00903: invalid table name at Line: 1, Column: 15"),
+        ("SELECT c FROM w0c3_u.sysdate", "ORA-00903: invalid table name at Line: 1, Column: 22"),
+        ("SELECT c FROM user.w0c3_t", "ORA-00903: invalid table name at Line: 1, Column: 15"),
+        ("SELECT 1 FROM dual a JOIN sysdate b ON 1 = 1", "ORA-00903"),
+        ("CREATE TABLE w0c3_u.uid (c NUMBER)", "ORA-00903: invalid table name at Line: 1, Column: 21"),
+        ("CREATE TABLE user.x (c NUMBER)", "ORA-00903"),
+        ("DROP TABLE sysdate", "ORA-00903"),
+        ("DROP VIEW sysdate", "ORA-00903"),
+        ("ALTER TABLE sysdate ADD (x NUMBER)", "ORA-00903"),
+        ("TRUNCATE TABLE sysdate", "ORA-00903"),
+        ("INSERT INTO sysdate VALUES (1)", "ORA-00903"),
+        ("UPDATE sysdate SET c = 1", "ORA-00903"),
+        ("DELETE FROM sysdate", "ORA-00903"),
+        (
+            "MERGE INTO sysdate t USING dual ON (1 = 1) WHEN MATCHED THEN UPDATE SET c = 1",
+            "ORA-00903",
+        ),
+        ("CREATE INDEX c5_i2 ON sysdate (c)", "ORA-00903"),
+        ("CREATE MATERIALIZED VIEW sysdate AS SELECT c FROM c5_base", "ORA-00931: missing identifier"),
+        ("CREATE SEQUENCE user.x", "ORA-02277"),
+        ("DROP SEQUENCE level", "ORA-02277"),
+        ("DROP INDEX level", "ORA-00953"),
+        ("CREATE SYNONYM c5_s1 FOR sysdate", "ORA-00995"),
+        (
+            "CREATE FUNCTION sysdate RETURN NUMBER IS BEGIN RETURN 1; END;",
+            "ORA-04050: invalid or missing procedure, function, or package name",
+        ),
+        ("CREATE PROCEDURE level IS BEGIN NULL; END;", "ORA-04050"),
+        ("CREATE PACKAGE user IS x NUMBER; END;", "ORA-04050"),
+        (
+            "CREATE TRIGGER sysdate BEFORE INSERT ON c5_base BEGIN NULL; END;",
+            "ORA-04070: invalid trigger name",
+        ),
+        (
+            "DECLARE v NUMBER; BEGIN WITH sysdate AS (SELECT 1 c FROM dual) SELECT c INTO v FROM sysdate; END;",
+            "ORA-00903",
+        ),
+    ] {
+        assert_oracle_refuses(sql, expected);
+    }
+    for sql in [
+        "CREATE TABLE \"SYSDATE\" (c NUMBER)",
+        "SELECT c FROM w0c3_u.\"SYSDATE\"",
+        "CREATE VIEW \"USER\" AS SELECT 1 c FROM dual",
+        "CREATE SEQUENCE \"LEVEL\"",
+        "WITH \"SYSDATE\" AS (SELECT 1 c FROM dual) SELECT c FROM \"SYSDATE\"",
+        "CREATE TABLE systimestamp (c NUMBER)",
+    ] {
+        assert_oracle_round_trip(sql);
+    }
+}
+
+/// The column an INSERT or MERGE ... INSERT column list names, in its first
+/// part, is no unquoted reserved word: ORA-00928 and ORA-00947 (W0C3/02
+/// P9b, P9c; W0C3/06 T3, T6; W0C5/01 P12, P13; W0C5/03 A30), and a later
+/// column is an invalid identifier, ORA-03050 (W0C5/03 A39; W0C5/05). A bind
+/// variable is not named with one either: ORA-01745 (W0C5/01 P17).
+#[test]
+fn oracle_reserved_words_are_no_insert_columns_or_binds() {
+    for word in RESERVED_SAMPLE {
+        let lower = word.to_ascii_lowercase();
+        if word != "SELECT" {
+            assert_oracle_refuses(
+                &format!("INSERT INTO c5_base ({lower}) VALUES (1)"),
+                "ORA-00928: SELECT keyword missing at Line: 1, Column: 22",
+            );
+        }
+        assert_oracle_refuses(
+            &format!(
+                "MERGE INTO c5_base t USING dual ON (1 = 0) WHEN NOT MATCHED THEN INSERT ({lower}) VALUES (1)"
+            ),
+            "ORA-00947: not enough values at Line: 1, Column: 74",
+        );
+        assert_oracle_refuses(
+            &format!("SELECT :{lower} FROM dual"),
+            "ORA-01745: invalid host/bind variable name at Line: 1, Column: 8",
+        );
+    }
+    for (sql, expected) in [
+        ("INSERT INTO \"USER\" (user.c) VALUES (1)", "ORA-00928".to_string()),
+        ("INSERT INTO c5_lc (level, c) VALUES (1, 2)", "ORA-00928".to_string()),
+        ("BEGIN INSERT INTO c5_q (level) VALUES (1); END;", "ORA-00928".to_string()),
+        // After the first column, a reserved word is an invalid identifier.
+        ("INSERT INTO c5_q (c, sysdate) SELECT 1, 2 FROM dual", reserved_identifier("SYSDATE")),
+        ("INSERT INTO c5_lc (c, level) VALUES (1, 2)", reserved_identifier("LEVEL")),
+        (
+            "MERGE INTO c5_lc t USING dual ON (1 = 0) WHEN NOT MATCHED THEN INSERT (level, c) VALUES (1, 2)",
+            "ORA-00947".to_string(),
+        ),
+        (
+            "MERGE INTO c5_lc t USING dual ON (1 = 0) WHEN NOT MATCHED THEN INSERT (c, level) VALUES (1, 2)",
+            reserved_identifier("LEVEL"),
+        ),
+    ] {
+        assert_oracle_refuses(sql, &expected);
+    }
+    for sql in [
+        "INSERT INTO c5_base (\"SYSDATE\", \"LEVEL\") VALUES (1, 2)",
+        "MERGE INTO c5_base t USING dual ON (1 = 0) WHEN NOT MATCHED THEN INSERT (\"LEVEL\") VALUES (1)",
+        "SELECT :systimestamp, :1, :new_value FROM dual",
+    ] {
+        assert_oracle_round_trip(sql);
+    }
+}
+
+/// PL/SQL reserves its own 81 words for what it declares: a variable,
+/// constant, parameter or record field, and, where a statement begins, a
+/// label or a FOR loop index, which also refuse the collection method names
+/// CURRENT, DELETE and PRIOR: PLS-00103. SQL's reserved words LEVEL, USER,
+/// SYSDATE, UID, ROWNUM, DATE and COMMENT name a PL/SQL variable
+/// (W0C5/01 L01, L02, L04-L06).
+#[test]
+fn plsql_declarations_refuse_plsql_reserved_words() {
+    const PLSQL_RESERVED: [&str; 81] = [
+        "ALL", "ALTER", "AND", "ANY", "AS", "ASC", "AT", "BEGIN", "BETWEEN", "BY", "CASE", "CHECK",
+        "CLUSTER", "CLUSTERS", "COLAUTH", "COLUMNS", "COMPRESS", "CONNECT", "CRASH", "CREATE",
+        "DECLARE", "DEFAULT", "DESC", "DISTINCT", "DROP", "ELSE", "END", "EXCEPTION", "EXCLUSIVE",
+        "FETCH", "FOR", "FROM", "GOTO", "GRANT", "GROUP", "HAVING", "IDENTIFIED", "IF", "IN",
+        "INDEX", "INDEXES", "INSERT", "INTERSECT", "INTO", "IS", "LIKE", "LOCK", "MINUS", "MODE",
+        "NOCOMPRESS", "NOT", "NOWAIT", "NULL", "OF", "ON", "OPTION", "OR", "ORDER", "OVERLAPS",
+        "PROCEDURE", "PUBLIC", "RESOURCE", "REVOKE", "SELECT", "SHARE", "SIZE", "SQL", "START",
+        "TABAUTH", "TABLE", "THEN", "TO", "UNION", "UNIQUE", "UPDATE", "VALUES", "VIEW", "VIEWS",
+        "WHEN", "WHERE", "WITH",
+    ];
+    let encountered = |word: &str| format!("PLS-00103: Encountered the symbol \"{word}\"");
+    for word in PLSQL_RESERVED {
+        let lower = word.to_ascii_lowercase();
+        assert_oracle_refuses(
+            &format!("DECLARE PROCEDURE p ({lower} NUMBER) IS BEGIN NULL; END; BEGIN NULL; END;"),
+            &encountered(word),
+        );
+        assert_oracle_refuses(
+            &format!("DECLARE TYPE r IS RECORD ({lower} NUMBER); BEGIN NULL; END;"),
+            &encountered(word),
+        );
+    }
+    for word in [
+        "SELECT", "FROM", "END", "IF", "WHEN", "TABLE", "NULL", "AND", "SIZE", "SQL", "MODE", "AT",
+    ] {
+        let lower = word.to_ascii_lowercase();
+        assert_oracle_refuses(
+            &format!("DECLARE {lower} NUMBER; BEGIN NULL; END;"),
+            &encountered(word),
+        );
+    }
+    for word in ["SELECT", "TABLE", "SIZE", "CURRENT", "DELETE", "PRIOR"] {
+        let lower = word.to_ascii_lowercase();
+        assert_oracle_refuses(&format!("BEGIN <<{lower}>> NULL; END;"), &encountered(word));
+        assert_oracle_refuses(
+            &format!("BEGIN FOR {lower} IN 1 .. 1 LOOP NULL; END LOOP; END;"),
+            &encountered(word),
+        );
+    }
+    for sql in [
+        "DECLARE level NUMBER; user NUMBER; sysdate NUMBER; uid NUMBER; rownum NUMBER; \
+         date NUMBER; comment NUMBER; delete NUMBER; BEGIN NULL; END;",
+        "DECLARE PROCEDURE p (level NUMBER, sysdate DATE, current NUMBER) IS BEGIN NULL; END; \
+         BEGIN NULL; END;",
+        "DECLARE TYPE r IS RECORD (level NUMBER, user NUMBER, exists NUMBER); BEGIN NULL; END;",
+        "BEGIN <<level>> NULL; END;",
+        "BEGIN FOR level IN 1 .. 1 LOOP NULL; END LOOP; END;",
+        "DECLARE \"SELECT\" NUMBER; BEGIN NULL; END;",
+    ] {
+        assert_oracle_round_trip(sql);
+    }
+}
+
+/// An expression list with an element missing before its `)`: ORA-00936 at
+/// the `)` (PY1/drop_if_exists; W0C5/02 Q00-Q09; W0C5/03 Q01).
+#[test]
+fn oracle_empty_expression_lists_miss_an_expression() {
+    for (sql, column) in [
+        ("SELECT 1 FROM dual WHERE 3 = ANY ()", 35),
+        ("SELECT 1 FROM dual WHERE 3 = SOME ()", 36),
+        ("SELECT 1 FROM dual WHERE 3 = ALL ()", 35),
+        ("SELECT 1 FROM dual WHERE 3 != ANY ()", 36),
+        ("SELECT 1 FROM dual WHERE 3 IN ()", 32),
+        ("SELECT 1 FROM dual WHERE 3 NOT IN ()", 36),
+        ("SELECT 1 FROM dual WHERE 3 = ANY (1,)", 37),
+        ("SELECT CASE WHEN 1 = ANY () THEN 1 END FROM dual", 27),
+    ] {
+        assert_oracle_refuses(
+            sql,
+            &format!("ORA-00936: missing expression at Line: 1, Column: {column}"),
+        );
+    }
+    assert_oracle_round_trip("SELECT 1 FROM dual WHERE 3 = ANY (1, 2) AND 3 IN (3)");
+}
+
+/// Oracle 23ai drops and creates every kind of object `IF [NOT] EXISTS`,
+/// and refuses `OR REPLACE` with `IF NOT EXISTS`: ORA-11541 (PY1/
+/// drop_if_exists; W0C5/02 I-TABLE ... I-ROLE).
+#[test]
+fn oracle_if_exists_and_if_not_exists_forms() {
+    for sql in [
+        "DROP TABLE IF EXISTS c5_o_table",
+        "DROP TABLE IF EXISTS c5_o_t2 CASCADE CONSTRAINTS PURGE",
+        "DROP VIEW IF EXISTS c5_o_view",
+        "DROP MATERIALIZED VIEW IF EXISTS c5_o_mv",
+        "DROP SEQUENCE IF EXISTS c5_o_seq",
+        "DROP INDEX IF EXISTS c5_o_idx",
+        "DROP SYNONYM IF EXISTS c5_o_syn",
+        "DROP PUBLIC SYNONYM IF EXISTS c5_o_psyn",
+        "DROP USER IF EXISTS c5_o_usr",
+        "DROP USER IF EXISTS c5_o_usr2 CASCADE",
+        "DROP ROLE IF EXISTS c5_o_role",
+    ] {
+        let statement = assert_oracle_round_trip(sql);
+        assert!(statement.to_string().contains(" IF EXISTS "), "{sql}: {statement}");
+    }
+    for (sql, kind, body, force) in [
+        ("DROP FUNCTION IF EXISTS c5_o_fn", sqlparser::ast::OraclePlSqlUnitKind::Function, false, false),
+        ("DROP PROCEDURE IF EXISTS c5_o_pr", sqlparser::ast::OraclePlSqlUnitKind::Procedure, false, false),
+        ("DROP PACKAGE IF EXISTS c5_o_pk", sqlparser::ast::OraclePlSqlUnitKind::Package, false, false),
+        ("DROP PACKAGE BODY IF EXISTS c5_o_pk", sqlparser::ast::OraclePlSqlUnitKind::Package, true, false),
+        ("DROP TYPE IF EXISTS c5_o_ty", sqlparser::ast::OraclePlSqlUnitKind::Type, false, false),
+        ("DROP TYPE BODY IF EXISTS c5_o_ty", sqlparser::ast::OraclePlSqlUnitKind::Type, true, false),
+        ("DROP TYPE IF EXISTS c5_o_ty3 FORCE", sqlparser::ast::OraclePlSqlUnitKind::Type, false, true),
+        ("DROP TRIGGER IF EXISTS c5_o_tr", sqlparser::ast::OraclePlSqlUnitKind::Trigger, false, false),
+    ] {
+        let Statement::OracleDropPlSqlUnit(unit) = assert_oracle_round_trip(sql) else {
+            panic!("{sql}: expected a PL/SQL unit drop");
+        };
+        assert!(unit.if_exists, "{sql}");
+        assert_eq!((unit.kind, unit.body, unit.force), (kind, body, force), "{sql}");
+    }
+    let Statement::OracleDropPlSqlUnit(unit) = parse_one("DROP FUNCTION c5_o_fn") else {
+        panic!("expected a PL/SQL unit drop");
+    };
+    assert!(!unit.if_exists);
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS c5_o_table (c NUMBER)",
+        "CREATE VIEW IF NOT EXISTS c5_o_view AS SELECT 1 c FROM dual",
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS c5_o_mv AS SELECT c FROM c5_base",
+        "CREATE SEQUENCE IF NOT EXISTS c5_o_seq",
+        "CREATE INDEX IF NOT EXISTS c5_o_idx ON c5_base (c)",
+        "CREATE FUNCTION IF NOT EXISTS c5_o_fn RETURN NUMBER IS BEGIN RETURN 1; END;",
+        "CREATE PROCEDURE IF NOT EXISTS c5_o_pr IS BEGIN NULL; END;",
+        "CREATE PACKAGE IF NOT EXISTS c5_o_pk IS x NUMBER; END c5_o_pk;",
+        "CREATE TYPE IF NOT EXISTS c5_o_ty AS OBJECT (a NUMBER)",
+        "CREATE TRIGGER IF NOT EXISTS c5_o_tr BEFORE INSERT ON c5_base FOR EACH ROW BEGIN NULL; END;",
+        "CREATE SYNONYM IF NOT EXISTS c5_o_syn FOR c5_base",
+        "CREATE PUBLIC SYNONYM IF NOT EXISTS c5_o_psyn FOR c5_base",
+        "CREATE USER IF NOT EXISTS c5_o_usr IDENTIFIED BY c5pw2",
+        "CREATE ROLE IF NOT EXISTS c5_o_role",
+    ] {
+        let statement = assert_oracle_round_trip(sql);
+        assert!(statement.to_string().contains(" IF NOT EXISTS "), "{sql}: {statement}");
+    }
+    assert!(matches!(
+        parse_one("CREATE SYNONYM IF NOT EXISTS c5_o_syn FOR c5_base"),
+        Statement::OracleCreate(sqlparser::ast::OracleCreateStatement {
+            definition: OracleCreateDefinition::Synonym { if_not_exists: true, .. },
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse_one("CREATE USER IF NOT EXISTS c5_o_usr IDENTIFIED BY c5pw2"),
+        Statement::OracleCreate(sqlparser::ast::OracleCreateStatement {
+            definition: OracleCreateDefinition::User { if_not_exists: true, .. },
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse_one("CREATE ROLE IF NOT EXISTS c5_o_role"),
+        Statement::OracleCreate(sqlparser::ast::OracleCreateStatement {
+            definition: OracleCreateDefinition::Role { if_not_exists: true, .. },
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse_one("CREATE TYPE IF NOT EXISTS c5_o_ty AS OBJECT (a NUMBER)"),
+        Statement::OracleCreateType(sqlparser::ast::OracleCreateType { if_not_exists: true, .. })
+    ));
+    assert!(matches!(
+        parse_one("CREATE ROLE c5_o_role"),
+        Statement::OracleCreate(sqlparser::ast::OracleCreateStatement {
+            definition: OracleCreateDefinition::Role { if_not_exists: false, .. },
+            ..
+        })
+    ));
+    for sql in [
+        "CREATE OR REPLACE VIEW IF NOT EXISTS c5_o_view2 AS SELECT 1 c FROM dual",
+        "CREATE OR REPLACE FUNCTION IF NOT EXISTS c5_o_fn2 RETURN NUMBER IS BEGIN RETURN 1; END;",
+        "CREATE OR REPLACE PROCEDURE IF NOT EXISTS c5_o_pr2 IS BEGIN NULL; END;",
+        "CREATE OR REPLACE SYNONYM IF NOT EXISTS c5_o_syn FOR c5_base",
+        "CREATE OR REPLACE TRIGGER IF NOT EXISTS c5_o_tr BEFORE INSERT ON c5_base BEGIN NULL; END;",
+    ] {
+        assert_oracle_refuses(
+            sql,
+            "ORA-11541: REPLACE and IF NOT EXISTS cannot coexist in the same DDL statement",
+        );
+    }
+}
+
+/// PL/SQL's record DML: `INSERT INTO t VALUES record` and
+/// `UPDATE t SET ROW = record`, each its own node, the record any
+/// expression (a variable, `recs(i)` in FORALL). SQL has neither form:
+/// ORA-03001 and ORA-00936 (W0C3/11; W0C5/02 R01-R23).
+#[test]
+fn plsql_record_dml_is_typed() {
+    let statements = plsql_block_statements(
+        "DECLARE r c5_rec%ROWTYPE; BEGIN INSERT INTO c5_rec VALUES r; \
+         UPDATE c5_rec SET ROW = r WHERE a = 1; END;",
+    );
+    let Statement::Insert(insert) = &statements[0] else {
+        panic!("expected INSERT, got {:?}", statements[0]);
+    };
+    assert!(insert.columns.is_empty());
+    let source = insert.source.as_ref().expect("INSERT source");
+    let SetExpr::RecordValues(record) = source.body.as_ref() else {
+        panic!("expected record values, got {source:?}");
+    };
+    assert!(matches!(record.as_ref(), Expr::Identifier(ident) if ident.value.eq_ignore_ascii_case("r")));
+    assert_eq!(
+        statements[0].to_string().to_ascii_uppercase(),
+        "INSERT INTO C5_REC VALUES R"
+    );
+    let Statement::Update(update) = &statements[1] else {
+        panic!("expected UPDATE, got {:?}", statements[1]);
+    };
+    let [assignment] = update.assignments.as_slice() else {
+        panic!("expected one assignment: {:?}", update.assignments);
+    };
+    assert!(matches!(assignment.target, AssignmentTarget::Row(_)));
+    assert!(matches!(&assignment.value, Expr::Identifier(ident) if ident.value.eq_ignore_ascii_case("r")));
+    assert!(update.selection.is_some());
+    for (sql, form) in [
+        (
+            "DECLARE r c5_rec%ROWTYPE; v NUMBER; BEGIN INSERT INTO c5_rec VALUES r RETURNING a INTO v; END;",
+            "VALUES R RETURNING",
+        ),
+        (
+            "DECLARE TYPE t IS TABLE OF c5_rec%ROWTYPE; arr t := t(); BEGIN \
+             FORALL i IN 1 .. 2 INSERT INTO c5_rec VALUES arr(i); END;",
+            "VALUES ARR(I)",
+        ),
+        (
+            "DECLARE TYPE t IS TABLE OF c5_rec%ROWTYPE; arr t := t(); BEGIN \
+             FORALL i IN 1 .. 1 UPDATE c5_rec SET ROW = arr(i) WHERE a = 7; END;",
+            "SET ROW = ARR(I) WHERE",
+        ),
+        (
+            "DECLARE r c5_rec%ROWTYPE; BEGIN UPDATE c5_rec x SET ROW = r WHERE x.a = 9; END;",
+            "SET ROW = R WHERE",
+        ),
+        (
+            "DECLARE r c5_rec%ROWTYPE; v NUMBER; BEGIN UPDATE c5_rec SET ROW = r WHERE a = 9 RETURNING a INTO v; END;",
+            "SET ROW = R WHERE",
+        ),
+        (
+            "CREATE OR REPLACE PROCEDURE c5_p (r c5_rec%ROWTYPE) IS BEGIN INSERT INTO c5_rec VALUES r; \
+             UPDATE c5_rec SET ROW = r; END;",
+            "VALUES R;",
+        ),
+    ] {
+        let text = assert_oracle_round_trip(sql).to_string().to_ascii_uppercase();
+        assert!(text.contains(form), "{sql}: {text}");
+    }
+    // A parenthesized record is an ordinary VALUES row (R02: ORA-00947 once
+    // the record's type is known).
+    let statements =
+        plsql_block_statements("DECLARE r c5_rec%ROWTYPE; BEGIN INSERT INTO c5_rec VALUES (r); END;");
+    let Statement::Insert(insert) = &statements[0] else {
+        panic!("expected INSERT");
+    };
+    assert!(matches!(
+        insert.source.as_ref().map(|source| source.body.as_ref()),
+        Some(SetExpr::Values(_))
+    ));
+    for (sql, expected) in [
+        ("INSERT INTO c5_rec VALUES r", "ORA-03001: unimplemented feature at Line: 1, Column: 27"),
+        ("INSERT INTO c5_rec VALUES c5_rec", "ORA-03001: unimplemented feature at Line: 1, Column: 27"),
+        ("UPDATE c5_rec SET ROW = r", "ORA-00936: missing expression at Line: 1, Column: 19"),
+        ("UPDATE c5_rec SET row = (1, 2)", "ORA-00936: missing expression at Line: 1, Column: 19"),
+    ] {
+        assert_oracle_refuses(sql, expected);
+    }
+    // ROW is the UPDATE's one assignment (R07).
+    assert!(Parser::parse_sql(
+        &OracleDialect {},
+        "DECLARE r c5_rec%ROWTYPE; BEGIN UPDATE c5_rec SET ROW = r, a = 1; END;"
+    )
+    .is_err());
 }

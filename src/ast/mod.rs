@@ -4438,6 +4438,8 @@ pub struct OraclePlSqlCompileParameter {
 pub struct OracleDropPlSqlUnit {
     pub kind: OraclePlSqlUnitKind,
     pub body: bool,
+    /// `IF EXISTS`: dropping a unit that does not exist does nothing.
+    pub if_exists: bool,
     pub name: ObjectName,
     pub force: bool,
 }
@@ -4602,6 +4604,8 @@ pub struct OracleCreateType {
     pub or_replace: bool,
     pub editionable: Option<bool>,
     pub is_body: bool,
+    /// `IF NOT EXISTS`: creating a type or type body that exists does nothing.
+    pub if_not_exists: bool,
     pub name: ObjectName,
     pub definition: OracleTypeDefinition,
 }
@@ -5144,6 +5148,9 @@ impl fmt::Display for OracleDropPlSqlUnit {
         if self.body {
             write!(f, " BODY")?;
         }
+        if self.if_exists {
+            write!(f, " IF EXISTS")?;
+        }
         write!(f, " {}", self.name)?;
         if self.force {
             write!(f, " FORCE")?;
@@ -5458,6 +5465,9 @@ impl fmt::Display for OracleCreateType {
         write!(f, "TYPE")?;
         if self.is_body {
             write!(f, " BODY")?;
+        }
+        if self.if_not_exists {
+            write!(f, " IF NOT EXISTS")?;
         }
         write!(f, " {} {}", self.name, self.definition)
     }
@@ -9610,6 +9620,8 @@ pub enum OracleCreateDefinition {
         guarantee_flashback_database: bool,
     },
     Role {
+        /// `IF NOT EXISTS`: creating a role that exists does nothing.
+        if_not_exists: bool,
         name: ObjectName,
         not_identified: bool,
     },
@@ -9624,6 +9636,8 @@ pub enum OracleCreateDefinition {
     Synonym {
         editionable: Option<bool>,
         public: bool,
+        /// `IF NOT EXISTS`: creating a synonym that exists does nothing.
+        if_not_exists: bool,
         name: ObjectName,
         target: ObjectName,
     },
@@ -9643,6 +9657,8 @@ pub enum OracleCreateDefinition {
         datafile_size: OracleSize,
     },
     User {
+        /// `IF NOT EXISTS`: creating a user that exists does nothing.
+        if_not_exists: bool,
         name: ObjectName,
         password: Ident,
         /// `DEFAULT TABLESPACE <name>`, optional in Oracle: a user created
@@ -10189,10 +10205,11 @@ impl fmt::Display for OracleCreateStatement {
                 Ok(())
             }
             OracleCreateDefinition::Role {
+                if_not_exists,
                 name,
                 not_identified,
             } => {
-                write!(f, " ROLE {name}")?;
+                write!(f, " ROLE {}{name}", if *if_not_exists { "IF NOT EXISTS " } else { "" })?;
                 if *not_identified {
                     write!(f, " NOT IDENTIFIED")?;
                 }
@@ -10214,6 +10231,7 @@ impl fmt::Display for OracleCreateStatement {
             OracleCreateDefinition::Synonym {
                 editionable,
                 public,
+                if_not_exists,
                 name,
                 target,
             } => {
@@ -10222,8 +10240,9 @@ impl fmt::Display for OracleCreateStatement {
                 }
                 write!(
                     f,
-                    " {}SYNONYM {name} FOR {target}",
-                    if *public { "PUBLIC " } else { "" }
+                    " {}SYNONYM {}{name} FOR {target}",
+                    if *public { "PUBLIC " } else { "" },
+                    if *if_not_exists { "IF NOT EXISTS " } else { "" }
                 )
             }
             OracleCreateDefinition::MultiColumnDomain { name, columns } => {
@@ -10260,13 +10279,18 @@ impl fmt::Display for OracleCreateStatement {
                 " TABLESPACE SET {name} USING TEMPLATE (DATAFILE SIZE {datafile_size})"
             ),
             OracleCreateDefinition::User {
+                if_not_exists,
                 name,
                 password,
                 default_tablespace,
                 quota,
                 quota_tablespace,
             } => {
-                write!(f, " USER {name} IDENTIFIED BY {password}")?;
+                write!(
+                    f,
+                    " USER {}{name} IDENTIFIED BY {password}",
+                    if *if_not_exists { "IF NOT EXISTS " } else { "" }
+                )?;
                 if let Some(default_tablespace) = default_tablespace {
                     write!(f, " DEFAULT TABLESPACE {default_tablespace}")?;
                 }
@@ -14616,6 +14640,12 @@ pub enum AssignmentTarget {
     Indirection(ColumnTarget),
     /// A tuple of columns
     Tuple(Vec<ObjectName>),
+    /// Oracle PL/SQL's `SET ROW = record`: every column of the updated row,
+    /// from the fields of a record (a variable, `recs(i)` in `FORALL`) whose
+    /// type is known only once its name is resolved. It is an `UPDATE`'s one
+    /// assignment, in an `UPDATE` a PL/SQL unit embeds. The token is the
+    /// `ROW` keyword.
+    Row(AttachedToken),
 }
 
 impl fmt::Display for AssignmentTarget {
@@ -14624,6 +14654,7 @@ impl fmt::Display for AssignmentTarget {
             AssignmentTarget::ColumnName(column) => write!(f, "{column}"),
             AssignmentTarget::Indirection(target) => write!(f, "{target}"),
             AssignmentTarget::Tuple(columns) => write!(f, "({})", display_comma_separated(columns)),
+            AssignmentTarget::Row(_) => f.write_str("ROW"),
         }
     }
 }

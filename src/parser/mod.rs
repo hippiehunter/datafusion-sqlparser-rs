@@ -834,7 +834,13 @@ impl<'a> Parser<'a> {
     /// which PL/SQL resolves before SQL reads the statement and which Oracle
     /// accepts; whether it does is known only once its names are resolved.
     fn reads_oracle_sql_references(&self) -> bool {
-        self.dialect.is::<OracleDialect>() && self.plsql_unit_depth.get() == 0
+        self.dialect.is::<OracleDialect>() && !self.in_plsql_unit()
+    }
+
+    /// Whether the parser is inside a PL/SQL unit, an SQL statement it
+    /// embeds included.
+    fn in_plsql_unit(&self) -> bool {
+        self.plsql_unit_depth.get() != 0
     }
 
     /// Refuse, under Oracle, an unquoted reserved word naming a column a
@@ -852,6 +858,158 @@ impl<'a> Parser<'a> {
             ));
         }
         Ok(())
+    }
+
+    /// Refuse, under Oracle, an unquoted reserved word as a name the grammar
+    /// reads in `position` (W0C5/01, 03). Unlike a qualified reference, such
+    /// a name is never a PL/SQL variable, so an SQL statement a PL/SQL unit
+    /// embeds refuses it as well.
+    fn refuse_oracle_reserved_name(
+        &self,
+        ident: &Ident,
+        position: OracleNamePosition,
+    ) -> Result<(), ParserError> {
+        if self.dialect.is::<OracleDialect>()
+            && is_oracle_reserved_word(&ident.value, ident.quote_style)
+        {
+            return Err(oracle_reserved_name_error(
+                position,
+                &ident.value,
+                ident.span.start,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Oracle refuses `CREATE OR REPLACE ... IF NOT EXISTS`: ORA-11541, at
+    /// the name after `IF NOT EXISTS` (W0C5/02 I-ORVIEW, I-ORFUNCTION).
+    fn refuse_oracle_replace_if_not_exists(
+        &self,
+        or_replace: bool,
+        if_not_exists: bool,
+    ) -> Result<(), ParserError> {
+        if self.dialect.is::<OracleDialect>() && or_replace && if_not_exists {
+            return Err(ParserError::ParserError(format!(
+                "ORA-11541: REPLACE and IF NOT EXISTS cannot coexist in the same DDL statement{}",
+                self.peek_token_ref().span.start
+            )));
+        }
+        Ok(())
+    }
+
+    /// [`Parser::refuse_oracle_reserved_name`] for every part of the
+    /// possibly qualified name the parser is at, before it is read: a
+    /// statement that names its object first and its body after refuses the
+    /// name before the body.
+    fn refuse_oracle_reserved_name_ahead(
+        &self,
+        position: OracleNamePosition,
+    ) -> Result<(), ParserError> {
+        if !self.dialect.is::<OracleDialect>() {
+            return Ok(());
+        }
+        let mut index = 0;
+        loop {
+            let token = self.peek_nth_token_ref(index);
+            if let BorrowedToken::Word(word) = &token.token {
+                if is_oracle_reserved_word(&word.value, word.quote_style) {
+                    return Err(oracle_reserved_name_error(
+                        position,
+                        &word.value,
+                        token.span.start,
+                    ));
+                }
+            }
+            if self.peek_nth_token_ref(index + 1).token != BorrowedToken::Period {
+                return Ok(());
+            }
+            index += 2;
+        }
+    }
+
+    /// [`Parser::refuse_oracle_reserved_name`] for every part of `name`.
+    fn refuse_oracle_reserved_name_parts(
+        &self,
+        name: &ObjectName,
+        position: OracleNamePosition,
+    ) -> Result<(), ParserError> {
+        for ident in name.0.iter().filter_map(ObjectNamePart::as_ident) {
+            self.refuse_oracle_reserved_name(ident, position)?;
+        }
+        Ok(())
+    }
+
+    /// Refuse, in an Oracle PL/SQL unit, a word PL/SQL reserves as the name
+    /// of what it declares (PLS-00103, W0C5/01 L01-L06). PL/SQL's list is
+    /// its own: `level`, `user` and `sysdate` name variables. A label and a
+    /// `FOR` loop index, written where a statement begins (`statement_start`),
+    /// refuse the collection method names `CURRENT`, `DELETE`, `EXISTS` and
+    /// `PRIOR` too.
+    fn refuse_plsql_reserved_name(
+        &self,
+        ident: &Ident,
+        statement_start: bool,
+    ) -> Result<(), ParserError> {
+        if self.dialect.is::<OracleDialect>()
+            && is_plsql_reserved_name(&ident.value, ident.quote_style, statement_start)
+        {
+            return Err(plsql_reserved_name_error(&ident.value, ident.span.start));
+        }
+        Ok(())
+    }
+
+    /// Oracle's refusal of the token the parser is at, where the statement
+    /// that began at token `start` should have ended: ORA-03046 to ORA-03049
+    /// by the token's kind, quoting the text before it (W0C5/02 T00-T28,
+    /// W0C5/03 N02, N13, N15, N16, W0C5/04).
+    fn oracle_statement_end_error(&self, start: usize) -> ParserError {
+        let token = self.peek_token_ref();
+        let location = token.span.start;
+        let unexpected = match &token.token {
+            BorrowedToken::SingleQuotedString(text) => OracleUnexpectedToken::String(&**text),
+            BorrowedToken::NationalStringLiteral(text) => OracleUnexpectedToken::String(text),
+            BorrowedToken::Number(text, _) => OracleUnexpectedToken::Number(text),
+            BorrowedToken::Word(word) if word.quote_style.is_some() => {
+                OracleUnexpectedToken::Word(word.value.to_string())
+            }
+            BorrowedToken::Word(word) if is_oracle_reserved_word(&word.value, None) => {
+                OracleUnexpectedToken::Reserved(word.value.to_ascii_uppercase())
+            }
+            BorrowedToken::Word(word) => {
+                OracleUnexpectedToken::Word(word.value.to_ascii_uppercase())
+            }
+            other => OracleUnexpectedToken::Reserved(other.to_string()),
+        };
+        let mut end = self.index.get();
+        while matches!(
+            self.tokens.get(end).map(|token| &token.token),
+            Some(BorrowedToken::Whitespace(_))
+        ) {
+            end += 1;
+        }
+        let mut following = String::new();
+        let mut token_starts = Vec::new();
+        let mut previous_end = None;
+        for token in &self.tokens[start..end] {
+            if let BorrowedToken::Whitespace(whitespace) = &token.token {
+                if !token_starts.is_empty() {
+                    following.push_str(&whitespace.to_string());
+                }
+                continue;
+            }
+            if let Some(previous_end) = previous_end {
+                push_source_gap(&mut following, previous_end, token.span.start);
+            }
+            token_starts.push(following.len());
+            following.push_str(&token.token.to_string());
+            if !self.tokens_include_whitespace {
+                previous_end = Some(token.span.end);
+            }
+        }
+        if let Some(previous_end) = previous_end {
+            push_source_gap(&mut following, previous_end, location);
+        }
+        oracle_unexpected_token_error(unexpected, &following, &token_starts, location)
     }
 
     /// Read expressions with SQL's grammar until the guard drops: an SQL
@@ -1116,6 +1274,7 @@ impl<'a> Parser<'a> {
         let mut stmts = Vec::new();
         let mut spans = Vec::new();
         let mut expecting_statement_delimiter = false;
+        let mut statement_start = None;
         loop {
             // ignore empty statements (between successive statement delimiters)
             while self.consume_token(&BorrowedToken::SemiColon) {
@@ -1139,9 +1298,13 @@ impl<'a> Parser<'a> {
             }
 
             if expecting_statement_delimiter {
+                if let (true, Some(start)) = (self.dialect.is::<OracleDialect>(), statement_start) {
+                    return Err(self.oracle_statement_end_error(start));
+                }
                 return self.expected("end of statement", self.peek_token());
             }
 
+            statement_start = Some(self.index.get());
             let start = self.peek_token_ref().span.start;
             let statement = match self.parse_statement() {
                 Ok(stmt) => stmt,
@@ -2624,8 +2787,12 @@ impl<'a> Parser<'a> {
                 let if_not_exists =
                     self.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
                 let name = self.parse_object_name(false)?;
+                // ORA-00953 for the index, ORA-00903 for its table (W0C5/01
+                // P11, W0C5/03 A47).
+                self.refuse_oracle_reserved_name_parts(&name, OracleNamePosition::Index)?;
                 self.expect_keyword(Keyword::ON)?;
                 let table = self.parse_object_name(false)?;
+                self.refuse_oracle_reserved_name_parts(&table, OracleNamePosition::Table)?;
                 let columns = self.parse_parenthesized_index_column_list()?;
                 let mut options = OracleIndexOptions {
                     online: false,
@@ -2948,9 +3115,12 @@ impl<'a> Parser<'a> {
                 }
             }
             "ROLE" => {
+                let if_not_exists =
+                    self.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
                 let name = self.parse_object_name(false)?;
                 let not_identified = self.consume_oracle_words(&["NOT", "IDENTIFIED"]);
                 OracleCreateDefinition::Role {
+                    if_not_exists,
                     name,
                     not_identified,
                 }
@@ -2984,13 +3154,22 @@ impl<'a> Parser<'a> {
                     return self.expected("CREATE SYNONYM without AND COMPILE", self.peek_token());
                 }
                 let public = phrase == "PUBLIC SYNONYM";
+                let if_not_exists =
+                    self.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
+                self.refuse_oracle_replace_if_not_exists(or_replace, if_not_exists)?;
                 let name = self.parse_object_name(false)?;
+                // Neither the synonym nor what it names is a reserved word:
+                // ORA-00995 (W0C5/01 P20, W0C5/03 A48).
+                self.refuse_oracle_reserved_name_parts(&name, OracleNamePosition::Synonym)?;
                 self.expect_keyword(Keyword::FOR)?;
+                let target = self.parse_object_name(false)?;
+                self.refuse_oracle_reserved_name_parts(&target, OracleNamePosition::Synonym)?;
                 OracleCreateDefinition::Synonym {
                     editionable,
                     public,
+                    if_not_exists,
                     name,
-                    target: self.parse_object_name(false)?,
+                    target,
                 }
             }
             "TABLESPACE" => {
@@ -3032,6 +3211,8 @@ impl<'a> Parser<'a> {
                 }
             }
             "USER" => {
+                let if_not_exists =
+                    self.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
                 let name = self.parse_object_name(false)?;
                 self.expect_oracle_words(&["IDENTIFIED", "BY"])?;
                 let password = self.parse_identifier()?;
@@ -3050,6 +3231,7 @@ impl<'a> Parser<'a> {
                     (None, None)
                 };
                 OracleCreateDefinition::User {
+                    if_not_exists,
                     name,
                     password,
                     default_tablespace,
@@ -4339,6 +4521,7 @@ impl<'a> Parser<'a> {
 
         // Parse loop_name (the variable that will hold the row/value)
         let loop_name = self.parse_identifier()?;
+        self.refuse_plsql_reserved_name(&loop_name, true)?;
         // PL/pgSQL allows a list of scalar targets: FOR a, b, c IN query LOOP
         let additional_loop_names = self.parse_plpgsql_for_targets()?;
 
@@ -5257,7 +5440,11 @@ impl<'a> Parser<'a> {
 
         let table_names = self
             .parse_comma_separated(|p| {
-                Ok((p.parse_keyword(Keyword::ONLY), p.parse_object_name(false)?))
+                let only = p.parse_keyword(Keyword::ONLY);
+                let name = p.parse_object_name(false)?;
+                // ORA-00903 (W0C5/03 A25).
+                p.refuse_oracle_reserved_name_parts(&name, OracleNamePosition::Table)?;
+                Ok((only, name))
             })?
             .into_iter()
             .map(|(only, name)| TruncateTableTarget { name, only })
@@ -5719,7 +5906,7 @@ impl<'a> Parser<'a> {
         w_span: Span,
     ) -> Result<Option<Expr>, ParserError> {
         if self.dialect.is::<OracleDialect>() {
-            if let Some(expr) = self.maybe_parse_oracle_word_expression(w, w_span) {
+            if let Some(expr) = self.maybe_parse_oracle_word_expression(w, w_span)? {
                 return Ok(Some(expr));
             }
         }
@@ -5778,9 +5965,29 @@ impl<'a> Parser<'a> {
             | Keyword::CURRENT_DATE
             | Keyword::LOCALTIME
             | Keyword::LOCALTIMESTAMP => {
-                Ok(Some(self.parse_time_functions(ObjectName::from(vec![
-                    self.word_to_ident(w.clone(), w_span),
-                ]))?))
+                let name = ObjectName::from(vec![self.word_to_ident(w.clone(), w_span)]);
+                // Oracle's SQL gives `CURRENT_TIMESTAMP` and `LOCALTIMESTAMP`
+                // a precision and `CURRENT_DATE` nothing: `CURRENT_DATE()`
+                // leaves its `(` to the enclosing grammar and an empty
+                // precision is ORA-30088 at the `)` (W0C5/02 N04-N08, W0C5/03
+                // N14, N15). A PL/SQL unit, and the SQL it embeds, calls all
+                // three with an empty list.
+                if self.dialect.is::<OracleDialect>()
+                    && !self.in_plsql_unit()
+                    && self.peek_token_ref().token == BorrowedToken::LParen
+                {
+                    if w.keyword == Keyword::CURRENT_DATE {
+                        return Ok(Some(niladic_function_call(name)));
+                    }
+                    if matches!(w.keyword, Keyword::CURRENT_TIMESTAMP | Keyword::LOCALTIMESTAMP)
+                        && self.peek_nth_token_ref(1).token == BorrowedToken::RParen
+                    {
+                        return Err(oracle_datetime_precision_error(
+                            self.peek_nth_token_ref(1).span.start,
+                        ));
+                    }
+                }
+                Ok(Some(self.parse_time_functions(name)?))
             }
             Keyword::CASE => Ok(Some(self.parse_case_expr()?)),
             Keyword::CONVERT => Ok(Some(self.parse_convert_expr(false)?)),
@@ -6077,44 +6284,60 @@ impl<'a> Parser<'a> {
     /// Each is what Oracle reads even where a column of the same name is in
     /// scope; a quoted or qualified name (`"LEVEL"`, `t.sysdate`) is the
     /// column. The word itself has been consumed.
-    fn maybe_parse_oracle_word_expression(&self, w: &Word, w_span: Span) -> Option<Expr> {
-        if w.quote_style.is_some()
-            || matches!(
-                self.peek_token_ref().token,
-                BorrowedToken::Period | BorrowedToken::LParen
-            )
-        {
-            return None;
+    ///
+    /// SQL calls none of them, nor `ROWNUM`, with parentheses: written before
+    /// `(`, each is still the expression, and the `(` is the token the
+    /// enclosing grammar refuses (`SELECT sysdate() FROM dual`: ORA-00923 at
+    /// the `(`). `SYSTIMESTAMP()` gives the precision it may take no value:
+    /// ORA-30088 at the `)` (W0C5/02 N00-N16, W0C5/03 N01-N20). A PL/SQL
+    /// unit, and the SQL it embeds, calls them with an empty list
+    /// (`v := sysdate();`, `SELECT sysdate() INTO v FROM dual`) as functions
+    /// of its package STANDARD (W0C5/02 NP00-NP06, W0C5/03 N08, N09).
+    fn maybe_parse_oracle_word_expression(
+        &self,
+        w: &Word,
+        w_span: Span,
+    ) -> Result<Option<Expr>, ParserError> {
+        if w.quote_style.is_some() || self.peek_token_ref().token == BorrowedToken::Period {
+            return Ok(None);
+        }
+        if self.peek_token_ref().token == BorrowedToken::LParen {
+            if self.in_plsql_unit() {
+                return Ok(None);
+            }
+            if w.value.eq_ignore_ascii_case("SYSTIMESTAMP") {
+                if self.peek_nth_token_ref(1).token == BorrowedToken::RParen {
+                    return Err(oracle_datetime_precision_error(
+                        self.peek_nth_token_ref(1).span.start,
+                    ));
+                }
+                return Ok(None);
+            }
+            if w.value.eq_ignore_ascii_case("ROWNUM") {
+                return Ok(Some(Expr::Identifier(self.word_to_ident(w.clone(), w_span))));
+            }
+            if !w.value.eq_ignore_ascii_case("LEVEL")
+                && !ORACLE_UNCALLABLE_NILADIC_FUNCTIONS
+                    .iter()
+                    .any(|name| w.value.eq_ignore_ascii_case(name))
+            {
+                return Ok(None);
+            }
         }
         if let Some(pseudocolumn) = HierarchicalPseudoColumn::from_word(&w.value) {
-            return Some(Expr::HierarchicalPseudoColumn {
+            return Ok(Some(Expr::HierarchicalPseudoColumn {
                 pseudocolumn,
                 token: AttachedToken(w_span, None),
-            });
-        }
-        const NILADIC_FUNCTIONS: [&str; 6] = [
-            "SYSDATE",
-            "SYSTIMESTAMP",
-            "SESSIONTIMEZONE",
-            "DBTIMEZONE",
-            "USER",
-            "UID",
-        ];
-        if NILADIC_FUNCTIONS
-            .iter()
-            .any(|name| w.value.eq_ignore_ascii_case(name))
-        {
-            return Some(Expr::Function(Function {
-                name: ObjectName::from(vec![self.word_to_ident(w.clone(), w_span)]),
-                uses_odbc_syntax: false,
-                parameters: FunctionArguments::None,
-                args: FunctionArguments::None,
-                filter: None,
-                nth_value_order: None,
-                null_treatment: None,
-                over: None,
-                within_group: vec![],
             }));
+        }
+        if w.value.eq_ignore_ascii_case("SYSTIMESTAMP")
+            || ORACLE_UNCALLABLE_NILADIC_FUNCTIONS
+                .iter()
+                .any(|name| w.value.eq_ignore_ascii_case(name))
+        {
+            return Ok(Some(niladic_function_call(ObjectName::from(vec![
+                self.word_to_ident(w.clone(), w_span),
+            ]))));
         }
         let constant = if w.value.eq_ignore_ascii_case("BINARY_FLOAT_NAN") {
             Value::OracleBinaryFloat(ORACLE_FLOAT_NAN.to_string())
@@ -6125,9 +6348,9 @@ impl<'a> Parser<'a> {
         } else if w.value.eq_ignore_ascii_case("BINARY_DOUBLE_INFINITY") {
             Value::OracleBinaryDouble(ORACLE_FLOAT_INFINITY.to_string())
         } else {
-            return None;
+            return Ok(None);
         };
-        Some(Expr::Value(constant.with_span(w_span)))
+        Ok(Some(Expr::Value(constant.with_span(w_span))))
     }
 
     /// Whether the token after the word `CONNECT_BY_ROOT` begins its operand,
@@ -8284,11 +8507,14 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Whether the next token can begin an interval literal's value in a
+    /// Whether the next token begins an interval literal's value in a
     /// dialect where `INTERVAL` is otherwise an ordinary identifier
-    /// (PostgreSQL admits an unquoted column named `interval`). A quoted
-    /// value, a number, or a sign commits to the literal; any other token
-    /// leaves the word to the identifier grammar.
+    /// (PostgreSQL admits an unquoted column named `interval`). PostgreSQL's
+    /// literal is `INTERVAL Sconst`: only a string constant (`'…'`, `E'…'`,
+    /// `U&'…'`, `$$…$$`) commits to it. Before anything else, a number or a
+    /// sign included, the word is the column: `interval + 1` adds to it and
+    /// `INTERVAL 1 DAY` is a syntax error at the `1` (W0C4/
+    /// pg_interval_value_token, W0C5/pg_interval_alias).
     fn next_token_can_begin_interval_literal(&self) -> bool {
         if !self.features.interval_requires_literal_value {
             return true;
@@ -8297,15 +8523,8 @@ impl<'a> Parser<'a> {
             self.peek_token_ref().token,
             BorrowedToken::SingleQuotedString(_)
                 | BorrowedToken::EscapedStringLiteral(_)
-                | BorrowedToken::NationalStringLiteral(_)
                 | BorrowedToken::UnicodeStringLiteral(_)
                 | BorrowedToken::DollarQuotedString(_)
-                | BorrowedToken::SingleQuotedByteStringLiteral(_)
-                | BorrowedToken::HexStringLiteral(_)
-                | BorrowedToken::AlternativeQuotedString(_)
-                | BorrowedToken::Number(_, _)
-                | BorrowedToken::Plus
-                | BorrowedToken::Minus
         )
     }
 
@@ -8797,7 +9016,7 @@ impl<'a> Parser<'a> {
                 } else if self.dialect.supports_quantified_comparison_list() {
                     // Any other parenthesized operand is an expression list,
                     // one element long or more.
-                    let list = self.parse_comma_separated(Parser::parse_expr)?;
+                    let list = self.parse_comma_separated(Parser::parse_list_element_expr)?;
                     self.expect_token(&BorrowedToken::RParen)?;
                     QuantifiedOperand::List(list)
                 } else {
@@ -9492,6 +9711,21 @@ impl<'a> Parser<'a> {
         Ok(JsonPath { path })
     }
 
+    /// One element of a parenthesized expression list: an `IN` list or a
+    /// quantified comparison's list. Oracle finds an element missing before
+    /// the `)` (`x = ANY ()`, `x IN ()`, `x = ANY (1,)`): ORA-00936 at the
+    /// `)` (PY1/drop_if_exists, W0C5/02 Q00-Q09, W0C5/03 Q01, Q03).
+    fn parse_list_element_expr(&self) -> Result<Expr, ParserError> {
+        let next = self.peek_token_ref();
+        if next.token == BorrowedToken::RParen && self.dialect.is::<OracleDialect>() {
+            return Err(ParserError::ParserError(format!(
+                "ORA-00936: missing expression{}",
+                next.span.start
+            )));
+        }
+        self.parse_expr()
+    }
+
     /// Parses the parens following the `[ NOT ] IN` operator.
     pub fn parse_in(&self, expr: Expr, negated: bool) -> Result<Expr, ParserError> {
         // Allow `IN UNNEST(array_expression)`
@@ -9512,7 +9746,7 @@ impl<'a> Parser<'a> {
             None if self.features.supports_in_empty_list => {
                 self.parse_comma_separated0(Parser::parse_expr, BorrowedToken::RParen)?
             }
-            None => self.parse_comma_separated(Parser::parse_expr)?,
+            None => self.parse_comma_separated(Parser::parse_list_element_expr)?,
         };
         let close_paren = self.expect_token(&BorrowedToken::RParen)?;
         Ok(match subquery {
@@ -11138,6 +11372,7 @@ impl<'a> Parser<'a> {
     fn parse_sql_psm_label(&self) -> Result<Option<Ident>, ParserError> {
         if self.consume_token(&BorrowedToken::ShiftLeft) {
             let label = self.parse_identifier()?;
+            self.refuse_plsql_reserved_name(&label, true)?;
             self.expect_token(&BorrowedToken::ShiftRight)?;
             Ok(Some(label))
         } else {
@@ -11263,6 +11498,7 @@ impl<'a> Parser<'a> {
         }
 
         let name = self.parse_identifier()?;
+        self.refuse_plsql_reserved_name(&name, false)?;
         if self.dialect.is::<OracleDialect>() && self.parse_keyword(Keyword::EXCEPTION) {
             return Ok(PlSqlDeclaration::Exception { name });
         }
@@ -11295,6 +11531,9 @@ impl<'a> Parser<'a> {
         kind: OraclePlSqlRoutineKind,
     ) -> Result<Statement, ParserError> {
         let if_not_exists = self.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
+        self.refuse_oracle_replace_if_not_exists(or_replace, if_not_exists)?;
+        // ORA-04050 (W0C5/03 A11, A12).
+        self.refuse_oracle_reserved_name_ahead(OracleNamePosition::PlSqlUnit)?;
         let routine = self.parse_oracle_plsql_routine(kind, false, false)?;
         Ok(Statement::OracleCreatePlSqlRoutine(
             OracleCreatePlSqlRoutine {
@@ -11315,7 +11554,10 @@ impl<'a> Parser<'a> {
     ) -> Result<Statement, ParserError> {
         let is_body = self.parse_keyword(Keyword::BODY);
         let if_not_exists = self.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
+        self.refuse_oracle_replace_if_not_exists(or_replace, if_not_exists)?;
         let name = self.parse_object_name(false)?;
+        // ORA-04050 (W0C5/03 A13).
+        self.refuse_oracle_reserved_name_parts(&name, OracleNamePosition::PlSqlUnit)?;
         let mut clauses = vec![];
         loop {
             if self.parse_keyword(Keyword::AUTHID) {
@@ -11390,13 +11632,10 @@ impl<'a> Parser<'a> {
         editionable: Option<bool>,
     ) -> Result<Statement, ParserError> {
         let if_not_exists = self.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
-        if if_not_exists && or_replace {
-            return parser_err!(
-                "CREATE OR REPLACE TRIGGER cannot include IF NOT EXISTS",
-                self.peek_token().span.start
-            );
-        }
+        self.refuse_oracle_replace_if_not_exists(or_replace, if_not_exists)?;
         let name = self.parse_object_name(false)?;
+        // ORA-04070 (W0C5/03 A14).
+        self.refuse_oracle_reserved_name_parts(&name, OracleNamePosition::Trigger)?;
         let timing = if self.parse_keyword(Keyword::BEFORE) {
             Some(OracleTriggerTiming::Before)
         } else if self.parse_keyword(Keyword::AFTER) {
@@ -11590,6 +11829,10 @@ impl<'a> Parser<'a> {
         editionable: Option<bool>,
     ) -> Result<Statement, ParserError> {
         let is_body = self.parse_keyword(Keyword::BODY);
+        // Oracle 23ai creates a type or type body `IF NOT EXISTS` (W0C5/02
+        // I-TYPE, I-TYPEBODY).
+        let if_not_exists = self.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
+        self.refuse_oracle_replace_if_not_exists(or_replace, if_not_exists)?;
         let name = self.parse_object_name(false)?;
         let definition = if is_body {
             self.expect_one_of_keywords(&[Keyword::IS, Keyword::AS])?;
@@ -11642,6 +11885,7 @@ impl<'a> Parser<'a> {
             or_replace,
             editionable,
             is_body,
+            if_not_exists,
             name,
             definition,
         }))
@@ -12049,6 +12293,7 @@ impl<'a> Parser<'a> {
 
     fn parse_oracle_plsql_parameter(&self) -> Result<OraclePlSqlParameter, ParserError> {
         let name = self.parse_identifier()?;
+        self.refuse_plsql_reserved_name(&name, false)?;
         let mode = if self.parse_keyword(Keyword::IN) {
             if self.parse_keyword(Keyword::OUT) {
                 Some(PlSqlParameterMode::InOut)
@@ -12203,6 +12448,7 @@ impl<'a> Parser<'a> {
             self.expect_token(&BorrowedToken::LParen)?;
             let fields = self.parse_comma_separated(|parser| {
                 let name = parser.parse_identifier()?;
+                parser.refuse_plsql_reserved_name(&name, false)?;
                 parser.parse_sql_psm_variable_declaration_after_name(name)
             })?;
             self.expect_token(&BorrowedToken::RParen)?;
@@ -13292,8 +13538,19 @@ impl<'a> Parser<'a> {
 
         // IF NOT EXISTS (materialized views)
         let if_not_exists = self.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
+        self.refuse_oracle_replace_if_not_exists(or_replace, if_not_exists)?;
         let allow_unquoted_hyphen = false;
         let name = self.parse_object_name(allow_unquoted_hyphen)?;
+        // ORA-00999 for a view, ORA-00931 for a materialized view (W0C5/01
+        // P09, W0C5/03 A16).
+        self.refuse_oracle_reserved_name_parts(
+            &name,
+            if materialized {
+                OracleNamePosition::MaterializedView
+            } else {
+                OracleNamePosition::View
+            },
+        )?;
         if self.dialect.is::<OracleDialect>() && self.parse_keyword(Keyword::OF) {
             let data_type = self.parse_object_name(false)?;
             self.expect_keywords(&[Keyword::WITH, Keyword::OBJECT, Keyword::IDENTIFIER])?;
@@ -14698,11 +14955,15 @@ impl<'a> Parser<'a> {
                     kind,
                     OraclePlSqlUnitKind::Package | OraclePlSqlUnitKind::Type
                 ) && self.parse_keyword(Keyword::BODY);
+                // Oracle 23ai drops any of these `IF EXISTS` (PY1/drop_if_exists,
+                // W0C5/02 I-FUNCTION ... I-TYPEBODY).
+                let if_exists = self.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
                 let name = self.parse_object_name(false)?;
                 let force = self.parse_keyword(Keyword::FORCE);
                 return Ok(Statement::OracleDropPlSqlUnit(OracleDropPlSqlUnit {
                     kind,
                     body,
+                    if_exists,
                     name,
                     force,
                 }));
@@ -14831,6 +15092,19 @@ impl<'a> Parser<'a> {
         // specifying multiple objects to delete in a single statement
         let if_exists = self.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
         let names = self.parse_comma_separated(|p| p.parse_object_name(false))?;
+        // The name of the table, view, sequence or index Oracle drops is no
+        // reserved word (W0C5/03 A18, A19, A34, A35).
+        let reserved_name_position = match object_type {
+            ObjectType::Table | ObjectType::View => Some(OracleNamePosition::Table),
+            ObjectType::Sequence => Some(OracleNamePosition::Sequence),
+            ObjectType::Index => Some(OracleNamePosition::Index),
+            _ => None,
+        };
+        if let Some(position) = reserved_name_position {
+            for name in &names {
+                self.refuse_oracle_reserved_name_parts(name, position)?;
+            }
+        }
         let force = object_type == ObjectType::Database && self.parse_drop_database_force()?;
 
         let loc = self.peek_token().span.start;
@@ -16284,6 +16558,8 @@ impl<'a> Parser<'a> {
             return self.expected("table name", self.peek_token());
         }
         let table_name = self.parse_object_name(allow_unquoted_hyphen)?;
+        // ORA-00903 (W0C3/02 P12, W0C5/01 P08, W0C5/03 A46).
+        self.refuse_oracle_reserved_name_parts(&table_name, OracleNamePosition::Table)?;
 
         if self.parse_keyword(Keyword::OF) {
             let of_type = self.parse_object_name(allow_unquoted_hyphen)?;
@@ -17122,6 +17398,7 @@ impl<'a> Parser<'a> {
 
     pub fn parse_column_def(&self) -> Result<ColumnDef, ParserError> {
         let col_name = self.parse_identifier()?;
+        self.refuse_oracle_reserved_name(&col_name, OracleNamePosition::Column)?;
         let data_type = if self.column_type_omitted_for_generation_expression() {
             DataType::derived_from_generation_expression()
         } else {
@@ -18255,6 +18532,7 @@ impl<'a> Parser<'a> {
     fn parse_oracle_modify_column(&self) -> Result<OracleModifyColumn, ParserError> {
         let _ = self.parse_keyword(Keyword::COLUMN); // [ COLUMN ]
         let name = self.parse_identifier()?;
+        self.refuse_oracle_reserved_name(&name, OracleNamePosition::Column)?;
         let data_type = if self
             .peek_one_of_keywords(&[
                 Keyword::DEFAULT,
@@ -18373,8 +18651,10 @@ impl<'a> Parser<'a> {
             } else {
                 let _ = self.parse_keyword(Keyword::COLUMN); // [ COLUMN ]
                 let old_column_name = self.parse_identifier()?;
+                self.refuse_oracle_reserved_name(&old_column_name, OracleNamePosition::Column)?;
                 self.expect_keyword_is(Keyword::TO)?;
                 let new_column_name = self.parse_identifier()?;
+                self.refuse_oracle_reserved_name(&new_column_name, OracleNamePosition::Column)?;
                 AlterTableOperation::RenameColumn {
                     old_column_name,
                     new_column_name,
@@ -18533,6 +18813,9 @@ impl<'a> Parser<'a> {
                 } else {
                     vec![self.parse_identifier()?]
                 };
+                for column_name in &column_names {
+                    self.refuse_oracle_reserved_name(column_name, OracleNamePosition::Column)?;
+                }
                 let drop_behavior = self.parse_optional_drop_behavior();
                 AlterTableOperation::DropColumn {
                     has_column_keyword,
@@ -19227,6 +19510,8 @@ impl<'a> Parser<'a> {
         let if_exists = self.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
         let only = self.parse_keyword(Keyword::ONLY); // [ ONLY ]
         let table_name = self.parse_object_name(false)?;
+        // ORA-00903 (W0C5/03 A20).
+        self.refuse_oracle_reserved_name_parts(&table_name, OracleNamePosition::Table)?;
         let descendants = !only && self.consume_token(&BorrowedToken::Mul);
         let operations = self.parse_comma_separated(Parser::parse_alter_table_operation)?;
 
@@ -20327,6 +20612,18 @@ impl<'a> Parser<'a> {
                     BorrowedToken::Number(w, false) => Ok(Ident::with_span(next_token.span, w)),
                     _ => self.expected("placeholder", next_token),
                 }?;
+                // Oracle names no bind variable with a reserved word:
+                // `:sysdate`, `:level` are ORA-01745 (W0C5/01 P17).
+                if tok == BorrowedToken::Colon
+                    && self.dialect.is::<OracleDialect>()
+                    && is_oracle_reserved_word(&ident.value, ident.quote_style)
+                {
+                    return Err(oracle_reserved_name_error(
+                        OracleNamePosition::BindVariable,
+                        &ident.value,
+                        span.start,
+                    ));
+                }
                 Ok(Value::Placeholder(tok.to_string() + &ident.value)
                     .with_span(Span::new(span.start, ident.span.end)))
             }
@@ -21076,9 +21373,74 @@ impl<'a> Parser<'a> {
         fn validator(explicit: bool, kw: &Keyword, parser: &Parser) -> bool {
             parser.dialect.is_select_item_alias(explicit, kw, parser)
         }
-        Ok(self
-            .parse_optional_alias_inner(None, validator)?
-            .map(|(ident, _)| ident))
+        if !self.dialect.is::<OracleDialect>() {
+            return Ok(self
+                .parse_optional_alias_inner(None, validator)?
+                .map(|(ident, _)| ident));
+        }
+        let alias = if self.skip_oracle_select_item_alias()? {
+            None
+        } else {
+            self.parse_optional_alias_inner(None, validator)?
+                .map(|(ident, _)| ident)
+        };
+        if self.peek_token_ref().token == BorrowedToken::LParen {
+            return Err(oracle_reserved_name_error(
+                OracleNamePosition::SelectItemAlias,
+                "(",
+                self.peek_token_ref().span.start,
+            ));
+        }
+        Ok(alias)
+    }
+
+    /// Oracle reads no unquoted reserved word as a select list item's alias,
+    /// with `AS` or without: after an item, a reserved word either begins
+    /// what may follow the select list (`FROM`, `INTO`, `WHERE`, `GROUP`,
+    /// `HAVING`, `ORDER`, `CONNECT`, `START`, a set operator, `FOR`) or is
+    /// ORA-00923 at the word: `SELECT 1 sysdate FROM dual`,
+    /// `SELECT 1 AS level FROM dual`, `SELECT 1 select FROM dual`, in an SQL
+    /// statement a PL/SQL unit embeds as well (W0C5/01 P01, P02, L03). An
+    /// `AS` before such a beginning names nothing: `SELECT 1 AS FROM dual`
+    /// reads the item without an alias (P01). Whether the item has no alias
+    /// is the result. Oracle reads nothing but a `,` or the next clause after
+    /// an item or its alias, so a `(` there is ORA-00923 too:
+    /// `SELECT sysdate() FROM dual` (W0C5/02 N00, W0C5/04 E09-E11).
+    fn skip_oracle_select_item_alias(&self) -> Result<bool, ParserError> {
+        const SELECT_LIST_FOLLOWERS: [Keyword; 13] = [
+            Keyword::FROM,
+            Keyword::INTO,
+            Keyword::WHERE,
+            Keyword::GROUP,
+            Keyword::HAVING,
+            Keyword::ORDER,
+            Keyword::CONNECT,
+            Keyword::START,
+            Keyword::UNION,
+            Keyword::INTERSECT,
+            Keyword::MINUS,
+            Keyword::EXCEPT,
+            Keyword::FOR,
+        ];
+        let explicit = self.peek_keyword(Keyword::AS);
+        let candidate = self.peek_nth_token_ref(usize::from(explicit));
+        let BorrowedToken::Word(word) = &candidate.token else {
+            return Ok(false);
+        };
+        if !is_oracle_reserved_word(&word.value, word.quote_style) {
+            return Ok(false);
+        }
+        if !SELECT_LIST_FOLLOWERS.contains(&word.keyword) {
+            return Err(oracle_reserved_name_error(
+                OracleNamePosition::SelectItemAlias,
+                &word.value,
+                candidate.span.start,
+            ));
+        }
+        if explicit {
+            self.advance_token();
+        }
+        Ok(true)
     }
 
     /// Optionally parses an alias for a table like in `... FROM generate_series(1, 10) AS t (col)`.
@@ -21087,6 +21449,9 @@ impl<'a> Parser<'a> {
     pub fn maybe_parse_table_alias(&self) -> Result<Option<TableAlias>, ParserError> {
         fn validator(explicit: bool, kw: &Keyword, parser: &Parser) -> bool {
             parser.dialect.is_table_factor_alias(explicit, kw, parser)
+        }
+        if self.dialect.is::<OracleDialect>() && self.peek_oracle_token_no_table_alias() {
+            return Ok(None);
         }
         match self.parse_optional_alias_inner(None, validator)? {
             Some((name, explicit_as)) => {
@@ -21098,6 +21463,21 @@ impl<'a> Parser<'a> {
                 }))
             }
             None => Ok(None),
+        }
+    }
+
+    /// Whether the table alias the parser is at, after an `AS` if one is
+    /// written, is an unquoted Oracle reserved word or a string. Oracle gives
+    /// a table no such alias: the token is the statement's next one, and
+    /// refused as such (`SELECT 1 FROM dual sysdate`: ORA-03048 at the word;
+    /// `SELECT 1 FROM dual 'x'`: ORA-03046; in UPDATE, ORA-00971; W0C5/01
+    /// P03, P04, W0C5/02 T21-T28, W0C5/03 A33, W0C5/04 E03).
+    fn peek_oracle_token_no_table_alias(&self) -> bool {
+        let candidate = self.peek_nth_token_ref(usize::from(self.peek_keyword(Keyword::AS)));
+        match &candidate.token {
+            BorrowedToken::Word(word) => is_oracle_reserved_word(&word.value, word.quote_style),
+            BorrowedToken::SingleQuotedString(_) => true,
+            _ => false,
         }
     }
 
@@ -21194,16 +21574,18 @@ impl<'a> Parser<'a> {
 
         let next_token = self.next_token();
         match next_token.token {
-            // By default, if a word is located after the `AS` keyword we consider it an alias
-            // as long as it's not reserved.
+            // With a list of reserved keywords, a word after the `AS` keyword is an
+            // alias, and so is any word the list does not hold.
             BorrowedToken::Word(w)
-                if after_as || reserved_kwds.is_some_and(|x| !x.contains(&w.keyword)) =>
+                if reserved_kwds.is_some_and(|x| after_as || !x.contains(&w.keyword)) =>
             {
                 Ok(Some((self.word_to_ident(w, next_token.span), after_as)))
             }
             // This pattern allows for customizing the acceptance of words as aliases based on the caller's
             // context, such as to what SQL element this word is a potential alias of (select item alias, table name
             // alias, etc.) or dialect-specific logic that goes beyond a simple list of reserved keywords.
+            // The validator is told whether `AS` was written; the dialects accept any word after it
+            // except where their grammar narrows the alias (PostgreSQL's table alias is a `ColId`).
             BorrowedToken::Word(w) if validator(after_as, &w.keyword, self) => {
                 Ok(Some((self.word_to_ident(w, next_token.span), after_as)))
             }
@@ -21392,7 +21774,9 @@ impl<'a> Parser<'a> {
             self.parse_function_call(fn_name)
                 .map(TableObject::TableFunction)
         } else {
-            self.parse_object_name(false).map(TableObject::TableName)
+            let name = self.parse_object_name(false)?;
+            self.refuse_oracle_reserved_name_parts(&name, OracleNamePosition::Table)?;
+            Ok(TableObject::TableName(name))
         }
     }
 
@@ -21633,6 +22017,7 @@ impl<'a> Parser<'a> {
     /// Parses a column definition within a view.
     fn parse_view_column(&self) -> Result<ViewColumnDef, ParserError> {
         let name = self.parse_identifier()?;
+        self.refuse_oracle_reserved_name(&name, OracleNamePosition::Column)?;
         let options = self.parse_view_column_options()?;
         let data_type = None;
         Ok(ViewColumnDef {
@@ -22526,10 +22911,16 @@ impl<'a> Parser<'a> {
     /// Parse a CTE (`alias [( col1, col2, ... )] AS (subquery)`)
     pub fn parse_cte(&self) -> Result<Cte, ParserError> {
         let name = self.parse_identifier()?;
+        // Oracle names no CTE or CTE column with a reserved word: ORA-00903
+        // and ORA-03050 (W0C5/01 P14, P15, W0C5/03 A32).
+        self.refuse_oracle_reserved_name(&name, OracleNamePosition::Table)?;
         let columns = if self.parse_keyword(Keyword::AS) {
             vec![]
         } else {
             let columns = self.parse_table_alias_column_defs()?;
+            for column in &columns {
+                self.refuse_oracle_reserved_name(&column.name, OracleNamePosition::Column)?;
+            }
             self.expect_keyword_is(Keyword::AS)?;
             columns
         };
@@ -24381,9 +24772,18 @@ impl<'a> Parser<'a> {
             // `parse_derived_table_factor` below will return success after parsing the
             // subquery, followed by the closing ')', and the alias of the derived table.
             // In the example above this is case (3).
-            if let Some(mut table) =
-                self.maybe_parse(|parser| parser.parse_derived_table_factor(NotLateral))?
+            //
+            // A `(` that `SELECT` or `WITH` follows can only open a derived
+            // table, so Oracle's refusal of the query inside it is the
+            // statement's error rather than a reason to read a nested join.
+            let derived = if self.dialect.is::<OracleDialect>()
+                && self.peek_one_of_keywords(&[Keyword::SELECT, Keyword::WITH]).is_some()
             {
+                Some(self.parse_derived_table_factor(NotLateral)?)
+            } else {
+                self.maybe_parse(|parser| parser.parse_derived_table_factor(NotLateral))?
+            };
+            if let Some(mut table) = derived {
                 while let Some(kw) = self.parse_one_of_keywords(&[Keyword::PIVOT, Keyword::UNPIVOT])
                 {
                     table = match kw {
@@ -24514,6 +24914,9 @@ impl<'a> Parser<'a> {
                 false
             };
             let name = self.parse_object_name(true)?;
+            // Oracle names no table with a reserved word, in any part of its
+            // name: ORA-00903 (W0C3/02 P4-P5, W0C5/03 A22-A24, A36, A37).
+            self.refuse_oracle_reserved_name_parts(&name, OracleNamePosition::Table)?;
 
             // PostgreSQL's explicit inheritance marker `name *` selects the
             // table and its descendants, which is what a bare name already
@@ -27116,6 +27519,28 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse an INSERT statement
+    /// Oracle PL/SQL's record insert, `VALUES record` with no parenthesis
+    /// after `VALUES`: the record expression, read in an `INSERT` a PL/SQL
+    /// unit embeds (W0C5/02 R01, R04, R05, R25). SQL has no such form: outside
+    /// a unit it is ORA-03001 at the record (R20, R21). `None` when the
+    /// parser is not at it.
+    fn maybe_parse_oracle_record_values(&self) -> Result<Option<Expr>, ParserError> {
+        if !self.dialect.is::<OracleDialect>()
+            || !self.peek_keyword(Keyword::VALUES)
+            || self.peek_nth_token_ref(1).token == BorrowedToken::LParen
+        {
+            return Ok(None);
+        }
+        if !self.in_plsql_unit() {
+            return Err(ParserError::ParserError(format!(
+                "ORA-03001: unimplemented feature{}",
+                self.peek_nth_token_ref(1).span.start
+            )));
+        }
+        self.expect_keyword_is(Keyword::VALUES)?;
+        self.parse_expr().map(Some)
+    }
+
     pub fn parse_insert(&self, insert_token: TokenWithSpan) -> Result<Statement, ParserError> {
         let _guard = self.enter_context(ParseContext::InsertStatement);
         let _sql = self.enter_sql_expressions();
@@ -27169,6 +27594,20 @@ impl<'a> Parser<'a> {
         } else {
             let (columns, partitioned, after_columns) = if !self.peek_subquery_start() {
                 let (columns, targets) = self.parse_insert_column_list(Optional, is_mysql)?;
+                // The column a target names, qualified or not, is no Oracle
+                // reserved word: ORA-00928 for the first, which Oracle reads
+                // as the start of a subquery, ORA-03050 after it (W0C5/01
+                // P12, W0C3/06 T3, W0C5/03 A39, W0C5/05 C01, C03).
+                for (index, column) in columns.iter().enumerate() {
+                    self.refuse_oracle_reserved_name(
+                        column,
+                        if index == 0 {
+                            OracleNamePosition::InsertColumn
+                        } else {
+                            OracleNamePosition::Column
+                        },
+                    )?;
+                }
                 column_targets = targets;
 
                 let partitioned = self.parse_insert_partition()?;
@@ -27192,6 +27631,19 @@ impl<'a> Parser<'a> {
                     (None, vec![])
                 } else if self.features.supports_insert_set && self.parse_keyword(Keyword::SET) {
                     (None, self.parse_comma_separated(Parser::parse_assignment)?)
+                } else if let Some(record) = self.maybe_parse_oracle_record_values()? {
+                    (
+                        Some(Box::new(Query {
+                            with: None,
+                            body: Box::new(SetExpr::RecordValues(Box::new(record))),
+                            order_by: None,
+                            limit_clause: None,
+                            fetch: None,
+                            locks: vec![],
+                            for_clause: None,
+                        })),
+                        vec![],
+                    )
                 } else {
                     (Some(self.parse_query()?), vec![])
                 };
@@ -27424,7 +27876,10 @@ impl<'a> Parser<'a> {
             None
         };
         self.expect_keyword(Keyword::SET)?;
-        let assignments = self.parse_comma_separated(Parser::parse_assignment)?;
+        let assignments = match self.maybe_parse_oracle_record_update()? {
+            Some(assignment) => vec![assignment],
+            None => self.parse_comma_separated(Parser::parse_assignment)?,
+        };
         let from = if self.parse_keyword(Keyword::FROM) {
             Some(UpdateTableFromKind::AfterSet(
                 self.parse_table_with_joins()?,
@@ -27461,6 +27916,37 @@ impl<'a> Parser<'a> {
             error_logging,
         }
         .into())
+    }
+
+    /// Oracle PL/SQL's record update, `SET ROW = record`, the one assignment
+    /// of an `UPDATE` a PL/SQL unit embeds (W0C3/11 R2, W0C5/02 R06, R08-R10).
+    /// SQL has no such form: outside a unit `ROW` there is ORA-00936 (W0C3/11
+    /// R1, W0C5/02 R22, R23). `None` when the parser is not at it.
+    fn maybe_parse_oracle_record_update(&self) -> Result<Option<Assignment>, ParserError> {
+        let row = self.peek_token_ref();
+        let at_row = matches!(
+            &row.token,
+            BorrowedToken::Word(word) if word.keyword == Keyword::ROW && word.quote_style.is_none()
+        );
+        if !self.dialect.is::<OracleDialect>()
+            || !at_row
+            || self.peek_nth_token_ref(1).token != BorrowedToken::Eq
+        {
+            return Ok(None);
+        }
+        if !self.in_plsql_unit() {
+            return Err(ParserError::ParserError(format!(
+                "ORA-00936: missing expression{}",
+                row.span.start
+            )));
+        }
+        let token = AttachedToken(row.span, Some(Keyword::ROW));
+        self.advance_token();
+        self.advance_token();
+        Ok(Some(Assignment {
+            target: AssignmentTarget::Row(token),
+            value: self.parse_expr()?,
+        }))
     }
 
     fn parse_returning_clause(&self) -> Result<ReturningClause, ParserError> {
@@ -29681,6 +30167,18 @@ impl<'a> Parser<'a> {
                     let is_mysql = dialect_of!(self is MySqlDialect);
 
                     let columns = self.parse_parenthesized_column_list(Optional, is_mysql)?;
+                    // ORA-00947 for the first column, ORA-03050 after it
+                    // (W0C5/01 P13, W0C3/06 T6, W0C5/05 C02, C04).
+                    for (index, column) in columns.iter().enumerate() {
+                        self.refuse_oracle_reserved_name(
+                            column,
+                            if index == 0 {
+                                OracleNamePosition::MergeInsertColumn
+                            } else {
+                                OracleNamePosition::Column
+                            },
+                        )?;
+                    }
                     let overriding = self.parse_overriding_kind()?;
                     let kind = if self.parse_keywords(&[Keyword::DEFAULT, Keyword::VALUES]) {
                         MergeInsertKind::DefaultValues
@@ -29954,6 +30452,8 @@ impl<'a> Parser<'a> {
         let if_not_exists = self.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
         //name
         let name = self.parse_object_name(false)?;
+        // ORA-02277 (W0C5/01 P10, W0C5/03 A45).
+        self.refuse_oracle_reserved_name_parts(&name, OracleNamePosition::Sequence)?;
         //[ AS data_type ]
         let mut data_type: Option<DataType> = None;
         if self.parse_keywords(&[Keyword::AS]) {
@@ -31953,6 +32453,55 @@ fn postgres_integer_literal_value(literal: &str) -> Option<u64> {
         return None;
     }
     u64::from_str_radix(digits, radix).ok()
+}
+
+/// Oracle's built-in functions written without parentheses that SQL never
+/// calls with them, `SYSTIMESTAMP` aside, which takes a precision.
+const ORACLE_UNCALLABLE_NILADIC_FUNCTIONS: [&str; 5] =
+    ["SYSDATE", "SESSIONTIMEZONE", "DBTIMEZONE", "USER", "UID"];
+
+/// A call of the function `name` written without parentheses.
+fn niladic_function_call(name: ObjectName) -> Expr {
+    Expr::Function(Function {
+        name,
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::None,
+        filter: None,
+        nth_value_order: None,
+        null_treatment: None,
+        over: None,
+        within_group: vec![],
+    })
+}
+
+/// An empty precision for `SYSTIMESTAMP`, `CURRENT_TIMESTAMP` or
+/// `LOCALTIMESTAMP` in SQL, at its `)`: ORA-30088 (W0C5/02 N01, N05, N07).
+fn oracle_datetime_precision_error(location: Location) -> ParserError {
+    ParserError::ParserError(format!(
+        "ORA-30088: datetime/interval precision is out of range{location}"
+    ))
+}
+
+/// The whitespace written between a token that ends at `previous_end` and
+/// one that starts at `next`: a line break per line between them and the
+/// columns before `next`, or the columns between them on one line. Tokens
+/// without a source position are one space apart.
+fn push_source_gap(text: &mut String, previous_end: Location, next: Location) {
+    if previous_end.line == 0 || next.line == 0 {
+        text.push(' ');
+    } else if next.line > previous_end.line {
+        for _ in previous_end.line..next.line {
+            text.push('\n');
+        }
+        for _ in 1..next.column {
+            text.push(' ');
+        }
+    } else {
+        for _ in previous_end.column..next.column {
+            text.push(' ');
+        }
+    }
 }
 
 fn maybe_prefixed_expr(expr: Expr, prefix: Option<Ident>) -> Expr {

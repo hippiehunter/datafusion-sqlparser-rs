@@ -6130,8 +6130,12 @@ fn parse_interval_all() {
         expr_from_projection(only(&select.projection)),
     );
 
+    // A number is an interval value only where `INTERVAL` is no identifier;
+    // PostgreSQL's literal takes a string constant alone (`INTERVAL 5 DAY`:
+    // syntax error at the `5`, W0C4/pg_interval_value_token).
+    let numeric_value_dialects = all_dialects_except(|d| d.interval_requires_literal_value());
     let sql = "SELECT INTERVAL 5 DAY";
-    let select = verified_only_select(sql);
+    let select = numeric_value_dialects.verified_only_select(sql);
     assert_eq!(
         &Expr::Interval(Interval {
             value: Box::new(Expr::value(number("5"))),
@@ -6144,7 +6148,7 @@ fn parse_interval_all() {
     );
 
     let sql = "SELECT INTERVAL 5 DAYS";
-    let select = verified_only_select(sql);
+    let select = numeric_value_dialects.verified_only_select(sql);
     assert_eq!(
         &Expr::Interval(Interval {
             value: Box::new(Expr::value(number("5"))),
@@ -6204,20 +6208,20 @@ fn parse_interval_all() {
     verified_only_select("SELECT INTERVAL '1' HOUR TO MINUTE");
     verified_only_select("SELECT INTERVAL '1' HOUR TO SECOND");
     verified_only_select("SELECT INTERVAL '1' MINUTE TO SECOND");
-    verified_only_select("SELECT INTERVAL 1 YEAR");
-    verified_only_select("SELECT INTERVAL 1 MONTH");
-    verified_only_select("SELECT INTERVAL 1 WEEK");
-    verified_only_select("SELECT INTERVAL 1 DAY");
-    verified_only_select("SELECT INTERVAL 1 HOUR");
-    verified_only_select("SELECT INTERVAL 1 MINUTE");
-    verified_only_select("SELECT INTERVAL 1 SECOND");
-    verified_only_select("SELECT INTERVAL 1 YEARS");
-    verified_only_select("SELECT INTERVAL 1 MONTHS");
-    verified_only_select("SELECT INTERVAL 1 WEEKS");
-    verified_only_select("SELECT INTERVAL 1 DAYS");
-    verified_only_select("SELECT INTERVAL 1 HOURS");
-    verified_only_select("SELECT INTERVAL 1 MINUTES");
-    verified_only_select("SELECT INTERVAL 1 SECONDS");
+    numeric_value_dialects.verified_only_select("SELECT INTERVAL 1 YEAR");
+    numeric_value_dialects.verified_only_select("SELECT INTERVAL 1 MONTH");
+    numeric_value_dialects.verified_only_select("SELECT INTERVAL 1 WEEK");
+    numeric_value_dialects.verified_only_select("SELECT INTERVAL 1 DAY");
+    numeric_value_dialects.verified_only_select("SELECT INTERVAL 1 HOUR");
+    numeric_value_dialects.verified_only_select("SELECT INTERVAL 1 MINUTE");
+    numeric_value_dialects.verified_only_select("SELECT INTERVAL 1 SECOND");
+    numeric_value_dialects.verified_only_select("SELECT INTERVAL 1 YEARS");
+    numeric_value_dialects.verified_only_select("SELECT INTERVAL 1 MONTHS");
+    numeric_value_dialects.verified_only_select("SELECT INTERVAL 1 WEEKS");
+    numeric_value_dialects.verified_only_select("SELECT INTERVAL 1 DAYS");
+    numeric_value_dialects.verified_only_select("SELECT INTERVAL 1 HOURS");
+    numeric_value_dialects.verified_only_select("SELECT INTERVAL 1 MINUTES");
+    numeric_value_dialects.verified_only_select("SELECT INTERVAL 1 SECONDS");
     verified_only_select(
         "SELECT '2 years 15 months 100 weeks 99 hours 123456789 milliseconds'::INTERVAL",
     );

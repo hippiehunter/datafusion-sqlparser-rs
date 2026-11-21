@@ -119,6 +119,12 @@ pub enum SetExpr {
         right: Box<SetExpr>,
     },
     Values(Values),
+    /// Oracle PL/SQL's `INSERT INTO t VALUES record`: the one row a record
+    /// holds, `record` being any expression of a record type (a variable,
+    /// `recs(i)` in `FORALL`). Its fields are the record type's, known only
+    /// once its name is resolved. Written only as the source of an `INSERT`
+    /// a PL/SQL unit embeds.
+    RecordValues(Box<Expr>),
     Insert(Box<Statement>),
     Update(Box<Statement>),
     Delete(Box<Statement>),
@@ -147,6 +153,7 @@ impl fmt::Display for SetExpr {
                 f.write_str(")")
             }
             SetExpr::Values(v) => v.fmt(f),
+            SetExpr::RecordValues(record) => write!(f, "VALUES {record}"),
             SetExpr::Insert(v) => v.fmt(f),
             SetExpr::Update(v) => v.fmt(f),
             SetExpr::Delete(v) => v.fmt(f),

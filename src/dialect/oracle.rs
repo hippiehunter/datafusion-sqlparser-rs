@@ -266,6 +266,172 @@ pub(crate) fn oracle_reserved_identifier_error(value: &str, location: Location) 
     ))
 }
 
+/// A name position of Oracle's SQL grammar that an unquoted reserved word
+/// ([`is_oracle_reserved_word`]) cannot fill, by the error Oracle reports at
+/// the word there (W0C5/01, W0C5/03). The positions are the same in an SQL
+/// statement a PL/SQL unit embeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OracleNamePosition {
+    /// A column a statement defines, renames, modifies or drops, or that a
+    /// view's or a CTE's column list names: ORA-03050.
+    Column,
+    /// A select list item's alias, with `AS` or without: ORA-00923.
+    SelectItemAlias,
+    /// Any part of a table's name, wherever a statement names a table, and a
+    /// CTE's name: ORA-00903.
+    Table,
+    /// The name `CREATE VIEW` gives: ORA-00999.
+    View,
+    /// The name `CREATE MATERIALIZED VIEW` gives: ORA-00931.
+    MaterializedView,
+    /// A sequence's name: ORA-02277.
+    Sequence,
+    /// An index's name: ORA-00953.
+    Index,
+    /// A synonym's name, and the object `CREATE SYNONYM ... FOR` names:
+    /// ORA-00995.
+    Synonym,
+    /// A function's, procedure's or package's name: ORA-04050.
+    PlSqlUnit,
+    /// A trigger's name: ORA-04070.
+    Trigger,
+    /// An unqualified column of an `INSERT` column list: ORA-00928.
+    InsertColumn,
+    /// An unqualified column of a `MERGE ... INSERT` column list: ORA-00947.
+    MergeInsertColumn,
+    /// The name of a bind variable, `:name`: ORA-01745.
+    BindVariable,
+}
+
+/// The unquoted reserved word `value`, at `location`, where Oracle reads a
+/// name in `position`.
+pub(crate) fn oracle_reserved_name_error(
+    position: OracleNamePosition,
+    value: &str,
+    location: Location,
+) -> ParserError {
+    let message = match position {
+        OracleNamePosition::Column => return oracle_reserved_identifier_error(value, location),
+        OracleNamePosition::SelectItemAlias => "ORA-00923: FROM keyword not found where expected",
+        OracleNamePosition::Table => "ORA-00903: invalid table name",
+        OracleNamePosition::View => "ORA-00999: invalid view name",
+        OracleNamePosition::MaterializedView => "ORA-00931: missing identifier",
+        OracleNamePosition::Sequence => "ORA-02277: invalid sequence name",
+        OracleNamePosition::Index => "ORA-00953: missing or invalid index name",
+        OracleNamePosition::Synonym => "ORA-00995: missing or invalid synonym identifier",
+        OracleNamePosition::PlSqlUnit => {
+            "ORA-04050: invalid or missing procedure, function, or package name"
+        }
+        OracleNamePosition::Trigger => "ORA-04070: invalid trigger name",
+        OracleNamePosition::InsertColumn => "ORA-00928: SELECT keyword missing",
+        OracleNamePosition::MergeInsertColumn => "ORA-00947: not enough values",
+        OracleNamePosition::BindVariable => "ORA-01745: invalid host/bind variable name",
+    };
+    ParserError::ParserError(format!("{message}{location}"))
+}
+
+/// The words PL/SQL reserves as the name of a variable, constant, parameter
+/// or record field it declares: the 81 words such a declaration refuses with
+/// PLS-00103 (W0C5/01 L04, L05), in byte order. They are a list of their own:
+/// `LEVEL`, `SYSDATE`, `USER`, `UID`, `ROWNUM`, `DATE` and `NUMBER` name a
+/// PL/SQL variable, while `BEGIN`, `END`, `IF`, `SQL` and `WHEN` do not.
+const PLSQL_RESERVED_WORDS: [&str; 81] = [
+    "ALL", "ALTER", "AND", "ANY", "AS", "ASC", "AT", "BEGIN", "BETWEEN", "BY", "CASE", "CHECK",
+    "CLUSTER", "CLUSTERS", "COLAUTH", "COLUMNS", "COMPRESS", "CONNECT", "CRASH", "CREATE",
+    "DECLARE", "DEFAULT", "DESC", "DISTINCT", "DROP", "ELSE", "END", "EXCEPTION", "EXCLUSIVE",
+    "FETCH", "FOR", "FROM", "GOTO", "GRANT", "GROUP", "HAVING", "IDENTIFIED", "IF", "IN", "INDEX",
+    "INDEXES", "INSERT", "INTERSECT", "INTO", "IS", "LIKE", "LOCK", "MINUS", "MODE", "NOCOMPRESS",
+    "NOT", "NOWAIT", "NULL", "OF", "ON", "OPTION", "OR", "ORDER", "OVERLAPS", "PROCEDURE",
+    "PUBLIC", "RESOURCE", "REVOKE", "SELECT", "SHARE", "SIZE", "SQL", "START", "TABAUTH", "TABLE",
+    "THEN", "TO", "UNION", "UNIQUE", "UPDATE", "VALUES", "VIEW", "VIEWS", "WHEN", "WHERE", "WITH",
+];
+
+/// The words that, written where a PL/SQL statement begins, open no label
+/// and name no loop index although PL/SQL lets a declaration use them: the
+/// collection methods (W0C5/01 L02, L06).
+const PLSQL_STATEMENT_START_WORDS: [&str; 4] = ["CURRENT", "DELETE", "EXISTS", "PRIOR"];
+
+fn contains_word<const N: usize>(words: &[&str; N], value: &str) -> bool {
+    words
+        .binary_search_by(|word| {
+            word.bytes()
+                .cmp(value.bytes().map(|byte| byte.to_ascii_uppercase()))
+        })
+        .is_ok()
+}
+
+/// Whether an unquoted `value` is a name PL/SQL refuses for what it
+/// declares: a variable, constant, parameter or record field, or, when
+/// `statement_start` is set, a label or a `FOR` loop index.
+pub(crate) fn is_plsql_reserved_name(
+    value: &str,
+    quote_style: Option<char>,
+    statement_start: bool,
+) -> bool {
+    quote_style.is_none()
+        && (contains_word(&PLSQL_RESERVED_WORDS, value)
+            || (statement_start && contains_word(&PLSQL_STATEMENT_START_WORDS, value)))
+}
+
+/// PL/SQL's refusal of the reserved word `value` written where it reads the
+/// name of what it declares: PLS-00103.
+pub(crate) fn plsql_reserved_name_error(value: &str, location: Location) -> ParserError {
+    ParserError::ParserError(format!(
+        "PLS-00103: Encountered the symbol \"{}\" when expecting one of the following: \
+         <an identifier> <a double-quoted delimited-identifier>{location}",
+        value.to_ascii_uppercase()
+    ))
+}
+
+/// The longest end of a statement's text that Oracle quotes when it names
+/// what precedes a token it cannot read.
+const ORACLE_FOLLOWING_TEXT_LIMIT: usize = 30;
+
+/// The token Oracle could not read where a statement should have ended, as
+/// its errors ORA-03046 to ORA-03049 classify and spell it.
+pub(crate) enum OracleUnexpectedToken<'a> {
+    /// A string literal, by its contents: ORA-03046.
+    String(&'a str),
+    /// A number: ORA-03047.
+    Number(&'a str),
+    /// A reserved word, upper-cased, or a symbol: ORA-03048.
+    Reserved(String),
+    /// Any other word, upper-cased unless quoted: ORA-03049.
+    Word(String),
+}
+
+/// Oracle's refusal of a token that follows a complete statement
+/// (W0C5/02 T00-T33, W0C5/04): the kind of token, the token, and the text
+/// before it. `following` is that text, split where its tokens begin; when
+/// it is longer than 30 characters Oracle quotes only its longest end that
+/// begins a token and is at most 30 characters long, after `...`.
+pub(crate) fn oracle_unexpected_token_error(
+    token: OracleUnexpectedToken,
+    following: &str,
+    token_starts: &[usize],
+    location: Location,
+) -> ParserError {
+    let quoted = if following.chars().count() <= ORACLE_FOLLOWING_TEXT_LIMIT {
+        following.to_owned()
+    } else {
+        let start = token_starts
+            .iter()
+            .copied()
+            .find(|&start| following[start..].chars().count() <= ORACLE_FOLLOWING_TEXT_LIMIT)
+            .unwrap_or_else(|| token_starts.last().copied().unwrap_or(0));
+        format!("...{}", &following[start..])
+    };
+    let (code, kind, text) = match &token {
+        OracleUnexpectedToken::String(text) => ("ORA-03046", "string", *text),
+        OracleUnexpectedToken::Number(text) => ("ORA-03047", "number", *text),
+        OracleUnexpectedToken::Reserved(text) => ("ORA-03048", "SQL reserved word", text.as_str()),
+        OracleUnexpectedToken::Word(text) => ("ORA-03049", "SQL keyword", text.as_str()),
+    };
+    ParserError::ParserError(format!(
+        "{code}: {kind} '{text}' is not syntactically valid following '{quoted}'{location}"
+    ))
+}
+
 /// A reserved word written as a qualified name part that a parenthesis
 /// follows (`s.user(1)`, `t.sysdate(+)`): ORA-01747.
 pub(crate) fn oracle_reserved_column_specification_error(
