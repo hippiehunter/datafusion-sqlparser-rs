@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::ast::{AstBox, BinaryOperator, Expr};
 use crate::dialect::Dialect;
 use crate::dialect::Precedence;
 use crate::keywords::{self, Keyword};
@@ -21,7 +22,10 @@ use crate::parser::{Parser, ParserError};
 use crate::tokenizer::{BorrowedToken, Word};
 
 #[cfg(not(feature = "std"))]
-use alloc::{borrow::ToOwned, string::String};
+use alloc::{
+    borrow::ToOwned,
+    string::{String, ToString},
+};
 
 /// A dialect for Oracle AI Database.
 /// Oracle grammar extensions are represented directly in the parser and AST.
@@ -130,6 +134,9 @@ impl Dialect for OracleDialect {
     }
 
     fn get_next_precedence(&self, parser: &Parser) -> Option<Result<u8, ParserError>> {
+        if exponent_follows(parser) {
+            return Some(Ok(EXPONENT_PRECEDENCE));
+        }
         match (
             &parser.peek_token_ref().token,
             &parser.peek_nth_token_ref(1).token,
@@ -159,4 +166,59 @@ impl Dialect for OracleDialect {
             _ => None,
         }
     }
+
+    /// PL/SQL's exponentiation `a ** b`, the binary operator `**`
+    /// ([`BinaryOperator::Custom`]). It binds tighter than unary minus and
+    /// `*` (`-2**2` is `-4`, `2*3**2` is `18`), takes no signed exponent
+    /// (`2**-1`) and does not chain (`2**3**2`). SQL has no such operator:
+    /// a statement's planner refuses it.
+    fn parse_infix(
+        &self,
+        parser: &Parser,
+        expr: &Expr,
+        precedence: u8,
+    ) -> Option<Result<Expr, ParserError>> {
+        if !exponent_follows(parser) {
+            return None;
+        }
+        Some(parse_exponent(parser, expr, precedence))
+    }
+}
+
+/// The precedence of `**`, above unary minus and `*` and below `::`.
+const EXPONENT_PRECEDENCE: u8 = 45;
+
+/// PL/SQL's exponentiation operator.
+pub const EXPONENT_OPERATOR: &str = "**";
+
+/// Whether the next two tokens are `*` `*` written as one `**`.
+fn exponent_follows(parser: &Parser) -> bool {
+    let first = parser.peek_token_ref();
+    let second = parser.peek_nth_token_ref(1);
+    first.token == BorrowedToken::Mul
+        && second.token == BorrowedToken::Mul
+        && first.span.end == second.span.start
+}
+
+fn parse_exponent(parser: &Parser, base: &Expr, precedence: u8) -> Result<Expr, ParserError> {
+    parser.advance_token();
+    parser.advance_token();
+    if matches!(
+        parser.peek_token_ref().token,
+        BorrowedToken::Minus | BorrowedToken::Plus
+    ) {
+        return parser.expected("an unsigned exponent", parser.peek_token_ref().clone());
+    }
+    let exponent = parser.parse_subexpr(precedence)?;
+    if exponent_follows(parser) {
+        return parser.expected(
+            "the end of the exponentiation",
+            parser.peek_token_ref().clone(),
+        );
+    }
+    Ok(Expr::BinaryOp {
+        left: AstBox::new(base.clone()),
+        op: BinaryOperator::Custom(EXPONENT_OPERATOR.to_string()),
+        right: AstBox::new(exponent),
+    })
 }

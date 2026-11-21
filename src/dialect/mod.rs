@@ -29,7 +29,7 @@ use log::debug;
 
 pub use self::mssql::MsSqlDialect;
 pub use self::mysql::MySqlDialect;
-pub use self::oracle::OracleDialect;
+pub use self::oracle::{OracleDialect, EXPONENT_OPERATOR};
 pub use self::postgresql::PostgreSqlDialect;
 use crate::ast::{ColumnOption, Expr, GranteesType, Ident, ObjectNamePart, Statement};
 pub use crate::keywords;

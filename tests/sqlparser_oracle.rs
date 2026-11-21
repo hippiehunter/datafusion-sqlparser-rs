@@ -2297,6 +2297,28 @@ fn oracle_fetch_approximate_is_typed() {
     assert_eq!(parse_one(&statement.to_string()), statement);
 }
 
+/// `FETCH FIRST n PERCENT` is Oracle's; PostgreSQL has no percentage row
+/// limit and refuses the word.
+#[test]
+fn oracle_fetch_percent_is_oracle_only() {
+    let sql = "SELECT foo FROM bar ORDER BY foo OFFSET 2 ROWS FETCH FIRST 14.3 PERCENT ROWS WITH TIES";
+    let statement = parse_one(sql);
+    let Statement::Query(query) = &statement else {
+        panic!("expected query");
+    };
+    assert!(matches!(
+        query.fetch.as_deref(),
+        Some(sqlparser::ast::Fetch {
+            approximate: false,
+            with_ties: true,
+            percent: true,
+            quantity: Some(_),
+        })
+    ));
+    assert_eq!(parse_one(&statement.to_string()), statement);
+    assert!(Parser::parse_sql(&PostgreSqlDialect {}, sql).is_err());
+}
+
 #[test]
 fn oracle_group_by_vector_is_typed() {
     let statement = parse_one(
@@ -4176,4 +4198,31 @@ fn oracle_session_administers_named_databases() {
             "{oracle} keeps the Oracle grammar: {statement:?}"
         );
     }
+}
+
+/// PL/SQL's `**` is the binary operator `**`, binding tighter than unary
+/// minus and `*`; a signed exponent and a chain of `**` are refused. Its
+/// rendering parses back to the same expression.
+#[test]
+fn oracle_exponent_operator() {
+    let expression = |sql: &str| {
+        Parser::new(&OracleDialect {})
+            .try_with_sql(sql)
+            .and_then(|parser| parser.parse_expr())
+    };
+    let rendered = |sql: &str| expression(sql).unwrap().to_string();
+    assert_eq!(rendered("-2**2"), "-2 ** 2");
+    assert_eq!(rendered("2*3**2"), "2 * 3 ** 2");
+    assert_eq!(rendered("2**3+1"), "2 ** 3 + 1");
+    assert_eq!(rendered("(2**3)**2"), "(2 ** 3) ** 2");
+    for sql in ["-2**2", "2*3**2", "2**3+1", "(2**3)**2"] {
+        assert_eq!(expression(&rendered(sql)).unwrap(), expression(sql).unwrap());
+    }
+    assert!(matches!(
+        expression("2**3").unwrap(),
+        Expr::BinaryOp { op: BinaryOperator::Custom(op), .. } if op == "**"
+    ));
+    assert!(expression("2**-1").is_err());
+    assert!(expression("2**3**2").is_err());
+    assert_eq!(rendered("2 * 3"), "2 * 3");
 }

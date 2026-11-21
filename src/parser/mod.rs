@@ -28136,7 +28136,10 @@ impl<'a> Parser<'a> {
                 BorrowedToken::Plus | BorrowedToken::Minus => self.parse_number()?,
                 _ => self.parse_prefix()?,
             };
-            let percent = self.parse_keyword(Keyword::PERCENT);
+            // `PERCENT` is Oracle's row-limiting clause; PostgreSQL has none,
+            // so under any other dialect the word is not part of the clause.
+            let percent =
+                self.dialect.is::<OracleDialect>() && self.parse_keyword(Keyword::PERCENT);
             let _ = self.parse_one_of_keywords(&[Keyword::ROW, Keyword::ROWS]);
             (Some(quantity), percent)
         };

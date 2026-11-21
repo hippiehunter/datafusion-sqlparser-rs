@@ -8579,16 +8579,10 @@ fn parse_fetch() {
             quantity: Some(Expr::value(number("2"))),
         })
     );
-    let ast = verified_query("SELECT foo FROM bar FETCH FIRST 50 PERCENT ROWS ONLY");
-    assert_eq!(
-        ast.fetch.map(Box::into_owned),
-        Some(Fetch {
-            approximate: false,
-            with_ties: false,
-            percent: true,
-            quantity: Some(Expr::value(number("50"))),
-        })
-    );
+    // A percentage row limit is Oracle's alone.
+    assert!(all_dialects()
+        .parse_sql_statements("SELECT foo FROM bar FETCH FIRST 50 PERCENT ROWS ONLY")
+        .is_err());
     let ast = verified_query(
         "SELECT foo FROM bar WHERE foo = 4 ORDER BY baz OFFSET 2 ROWS FETCH FIRST 2 ROWS ONLY",
     );
