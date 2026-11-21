@@ -2047,6 +2047,14 @@ impl Spanned for Expr {
             ),
             Expr::OuterJoin(expr) => expr.span(),
             Expr::Prior(expr) => expr.span(),
+            Expr::ConnectByRoot {
+                expr,
+                operator_token,
+            } => operator_token.0.union(&expr.span()),
+            Expr::HierarchicalPseudoColumn { token, .. } => token.0,
+            Expr::QuantifiedList { left, list, .. } => union_spans(
+                iter::once(left.span()).chain(list.iter().map(|item| item.span())),
+            ),
             Expr::Lambda(_) => Span::empty(),
             Expr::MemberOf(member_of) => member_of.value.span().union(&member_of.array.span()),
             Expr::OracleMemberOf {
@@ -2659,6 +2667,7 @@ impl Spanned for FunctionArgExpr {
             }
             FunctionArgExpr::Wildcard => Span::empty(),
             FunctionArgExpr::Query(query) => query.span(),
+            FunctionArgExpr::OracleVectorKeyword(_) => Span::empty(),
         }
     }
 }

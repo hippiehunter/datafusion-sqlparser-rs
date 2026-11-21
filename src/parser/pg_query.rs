@@ -302,7 +302,9 @@ impl Parser<'_> {
         let mut indirection = Vec::new();
         loop {
             if self.consume_token(&BorrowedToken::Period) {
-                indirection.push(AccessExpr::Dot(Expr::Identifier(self.parse_identifier()?)));
+                let field = self.parse_identifier()?;
+                self.refuse_oracle_reserved_column_target(&field)?;
+                indirection.push(AccessExpr::Dot(Expr::Identifier(field)));
             } else if self.peek_token_ref().token == BorrowedToken::LBracket {
                 self.parse_multi_dim_subscript(&mut indirection)?;
             } else {

@@ -9710,3 +9710,202 @@ fn parse_load_library() {
     }
     assert!(pg().parse_sql_statements("LOAD plpgsql").is_err());
 }
+
+/// PostgreSQL's `INTERVAL(p) 'value'` is a literal of the type `INTERVAL(p)`:
+/// the precision stays in the tree for the type's input to apply (inv_D D-1),
+/// in every expression position, and the text reads back to the same tree.
+/// Without a precision the literal keeps its qualifier grammar.
+#[test]
+fn parse_interval_prefix_precision_literal() {
+    for p in 0..=7 {
+        let sql = format!("SELECT INTERVAL({p}) '1.23456789 second'");
+        let select = pg().verified_only_select(&sql);
+        assert_eq!(
+            expr_from_projection(only(&select.projection)),
+            &Expr::TypedString(TypedString {
+                data_type: DataType::Interval {
+                    fields: None,
+                    precision: Some(p),
+                },
+                value: Value::SingleQuotedString("1.23456789 second".to_string())
+                    .with_empty_span(),
+                uses_odbc_syntax: false,
+            }),
+            "{sql}"
+        );
+        assert_eq!(select.to_string(), sql);
+    }
+    let select = pg().verified_only_select("SELECT INTERVAL '1' DAY");
+    assert!(matches!(
+        expr_from_projection(only(&select.projection)),
+        Expr::Interval(_)
+    ));
+    for sql in [
+        "CREATE TABLE t (i INTERVAL DEFAULT INTERVAL(3) '1.5 second')",
+        "SELECT 1 FROM t WHERE i < INTERVAL(2) '1.555 second' + INTERVAL '1' DAY",
+        "SELECT f(INTERVAL(0) '2 days 1.5 second')",
+        "SELECT CASE WHEN true THEN INTERVAL(6) '1 second' END",
+    ] {
+        let statement = pg().verified_stmt(sql);
+        assert!(format!("{statement:?}").contains("precision: Some("), "{sql}");
+    }
+    // `interval` alone stays a column name.
+    pg().verified_stmt("SELECT interval FROM t");
+}
+
+/// The Trifox client forms reach the planner as they were written: `TOP n
+/// [SKIP m]` on the SELECT it qualifies, a set-operation branch included;
+/// `CONVERT(x, SQL_<type>)` with its ODBC type name and `CONVERT(x USING cs)`
+/// with its character set; and a `DATETIME` column type.
+#[test]
+fn parse_trifox_forms_are_represented_as_written() {
+    let select = pg().verified_only_select("SELECT TOP 5 SKIP 10 id FROM customers");
+    let top = select.top.as_deref().expect("TOP");
+    assert_eq!(top.quantity, Some(TopQuantity::Constant(5)));
+    assert_eq!(top.skip, Some(TopQuantity::Constant(10)));
+    let query = pg().verified_query("SELECT TOP 1 a FROM t UNION SELECT TOP 2 b FROM u");
+    let SetExpr::SetOperation { left, right, .. } = query.body.as_ref() else {
+        panic!("expected a set operation");
+    };
+    for (branch, quantity) in [(left, 1), (right, 2)] {
+        let SetExpr::Select(select) = branch.as_ref() else {
+            panic!("expected SELECT");
+        };
+        assert_eq!(
+            select.top.as_deref().and_then(|top| top.quantity.clone()),
+            Some(TopQuantity::Constant(quantity))
+        );
+    }
+    let select = pg().verified_only_select("SELECT CONVERT(x, SQL_INTEGER) FROM t");
+    let Expr::Convert {
+        data_type: Some(DataType::Custom(name, modifiers)),
+        charset: None,
+        ..
+    } = expr_from_projection(only(&select.projection))
+    else {
+        panic!("expected CONVERT to an ODBC type name");
+    };
+    assert!(name.to_string().eq_ignore_ascii_case("SQL_INTEGER"));
+    assert!(modifiers.is_empty());
+    let select = pg().verified_only_select("SELECT CONVERT(x USING utf8) FROM t");
+    assert!(matches!(
+        expr_from_projection(only(&select.projection)),
+        Expr::Convert { data_type: None, charset: Some(_), .. }
+    ));
+    let Statement::CreateTable(create) = pg().verified_stmt("CREATE TABLE t (d DATETIME)") else {
+        panic!("expected CREATE TABLE");
+    };
+    assert_eq!(create.columns[0].data_type, DataType::Datetime(None));
+}
+
+/// PostgreSQL binds INTERSECT tighter than UNION and EXCEPT. A tree the
+/// parser builds prints with the parentheses that keep its shape, and
+/// parentheses that only group a set operation leave no wrapper in the tree.
+#[test]
+fn parse_set_operation_precedence_and_grouping() {
+    let query = pg().verified_query("SELECT 1 UNION SELECT 2 INTERSECT SELECT 3");
+    assert_eq!(query.to_string(), "SELECT 1 UNION (SELECT 2 INTERSECT SELECT 3)");
+    let SetExpr::SetOperation { op, right, .. } = query.body.as_ref() else {
+        panic!("expected a set operation");
+    };
+    assert_eq!(*op, SetOperator::Union);
+    assert!(matches!(
+        right.as_ref(),
+        SetExpr::SetOperation { op: SetOperator::Intersect, .. }
+    ));
+    let query = pg().verified_query("(SELECT 1 UNION SELECT 2) INTERSECT SELECT 3");
+    assert_eq!(query.to_string(), "(SELECT 1 UNION SELECT 2) INTERSECT SELECT 3");
+    let SetExpr::SetOperation { op, left, .. } = query.body.as_ref() else {
+        panic!("expected a set operation");
+    };
+    assert_eq!(*op, SetOperator::Intersect);
+    assert!(matches!(
+        left.as_ref(),
+        SetExpr::SetOperation { op: SetOperator::Union, .. }
+    ));
+    for (sql, canonical) in [
+        ("SELECT 1 UNION (SELECT 2 UNION SELECT 3)", "SELECT 1 UNION (SELECT 2 UNION SELECT 3)"),
+        ("(SELECT 1 UNION SELECT 2) UNION SELECT 3", "SELECT 1 UNION SELECT 2 UNION SELECT 3"),
+        ("SELECT 1 INTERSECT SELECT 2 UNION SELECT 3", "SELECT 1 INTERSECT SELECT 2 UNION SELECT 3"),
+        ("((SELECT 1 EXCEPT SELECT 2))", "SELECT 1 EXCEPT SELECT 2"),
+        ("SELECT 1 UNION (SELECT 2 ORDER BY 1 LIMIT 1)", "SELECT 1 UNION (SELECT 2 ORDER BY 1 LIMIT 1)"),
+        ("(SELECT 1) UNION (SELECT 2)", "(SELECT 1) UNION (SELECT 2)"),
+    ] {
+        pg().one_statement_parses_to(sql, canonical);
+    }
+    // A view's text keeps the meaning of the tree it was printed from.
+    let Statement::CreateView(view) =
+        pg().verified_stmt("CREATE VIEW v AS SELECT 1 UNION SELECT 2 INTERSECT SELECT 3")
+    else {
+        panic!("expected CREATE VIEW");
+    };
+    assert_eq!(
+        view.query.to_string(),
+        "SELECT 1 UNION (SELECT 2 INTERSECT SELECT 3)"
+    );
+}
+
+/// The global transaction identifier of `PREPARE TRANSACTION`, `COMMIT
+/// PREPARED` and `ROLLBACK PREPARED` is a string constant (`Sconst`) in any of
+/// its spellings, newline-continued ones included; the statement prints it as
+/// a plain string literal. A number, a name, a parameter, a typed or bit
+/// string, NULL or an expression is a syntax error (PostgreSQL 18.6,
+/// astrm/ora/W0C3/12_pg_sconst P1-P21).
+#[test]
+fn parse_two_phase_commit_gid_is_a_string_constant() {
+    let prepare = PreparedTransactionAction::Prepare;
+    let commit = PreparedTransactionAction::Commit;
+    let rollback = PreparedTransactionAction::Rollback;
+    for (sql, action, gid) in [
+        ("PREPARE TRANSACTION 'w0c3-a'", prepare, "w0c3-a"),
+        ("COMMIT PREPARED 'w0c3-a'", commit, "w0c3-a"),
+        ("ROLLBACK PREPARED 'customer''s-order'", rollback, "customer's-order"),
+        (r"PREPARE TRANSACTION E'w0c3\'b'", prepare, "w0c3'b"),
+        (r"ROLLBACK PREPARED E'w0c3\'b'", rollback, "w0c3'b"),
+        ("PREPARE TRANSACTION $$w0c3-c$$", prepare, "w0c3-c"),
+        ("COMMIT PREPARED $tag$w0c3-c$tag$", commit, "w0c3-c"),
+        (r"PREPARE TRANSACTION U&'w0c3\002Dd'", prepare, "w0c3-d"),
+        ("PREPARE TRANSACTION U&'w0c3!002De' UESCAPE '!'", prepare, "w0c3-e"),
+        ("COMMIT PREPARED 'w0c3'\n'-x'", commit, "w0c3-x"),
+        ("COMMIT PREPARED ''", commit, ""),
+        (r"COMMIT PREPARED 'a\b'", commit, r"a\b"),
+    ] {
+        let canonical = format!("{action} '{}'", gid.replace('\'', "''"));
+        match pg().one_statement_parses_to(sql, &canonical) {
+            Statement::PreparedTransaction(statement) => {
+                assert_eq!(statement.action, action, "{sql}");
+                assert_eq!(statement.gid, gid, "{sql}");
+            }
+            other => panic!("{sql}: expected a two-phase command, got {other:?}"),
+        }
+    }
+    for sql in [
+        "COMMIT PREPARED 17",
+        "COMMIT PREPARED -1",
+        "PREPARE TRANSACTION 5",
+        "COMMIT PREPARED \"w0c3-a\"",
+        "ROLLBACK PREPARED w0c3",
+        "COMMIT PREPARED N'w0c3'",
+        "COMMIT PREPARED B'101'",
+        "COMMIT PREPARED X'1F'",
+        "COMMIT PREPARED text 'w0c3'",
+        "COMMIT PREPARED ('w0c3')",
+        "COMMIT PREPARED $1",
+        "COMMIT PREPARED NULL",
+        "ROLLBACK PREPARED TRUE",
+        "COMMIT PREPARED",
+    ] {
+        let error = pg().parse_sql_statements(sql).unwrap_err().to_string();
+        assert!(error.contains("Expected: a string constant"), "{sql}: {error}");
+    }
+    assert!(pg()
+        .parse_sql_statements("ROLLBACK PREPARED 'a' || 'b'")
+        .is_err());
+    // `PREPARE name AS ...` is no two-phase command.
+    assert!(matches!(
+        pg().parse_sql_statements("PREPARE transaction_plan AS SELECT 1")
+            .unwrap()
+            .as_slice(),
+        [Statement::Prepare { .. }]
+    ));
+}

@@ -463,6 +463,49 @@ fn select_into_placements_preserve_projection_and_targets() {
     );
 }
 
+/// PL/pgSQL takes INTO wherever the statement writes it, a set operation
+/// included (inv_L L-7). INTO written in a branch stays on that branch's
+/// SELECT; INTO written after the operation's ORDER BY or LIMIT is the INTO of
+/// its last SELECT, where it also lands when written just before ORDER BY, so
+/// the two spellings are one tree.
+#[test]
+fn select_into_in_a_set_operation_has_one_place() {
+    let body = |sql: &str| {
+        only_body_statement(&format!(
+            "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql \
+             AS $$ DECLARE x INT; BEGIN {sql}; END $$"
+        ))
+    };
+    let trailing = body("SELECT 1 UNION SELECT 2 ORDER BY 1 INTO x");
+    let before_order = body("SELECT 1 UNION SELECT 2 INTO x ORDER BY 1");
+    assert_eq!(trailing, before_order);
+    let Statement::Query(query) = &trailing else {
+        panic!("expected SELECT");
+    };
+    let SetExpr::SetOperation { left, right, .. } = query.body.as_ref() else {
+        panic!("expected a set operation");
+    };
+    let SetExpr::Select(last) = right.as_ref() else {
+        panic!("expected the last SELECT");
+    };
+    assert_eq!(last.into.as_ref().unwrap().name.to_string(), "x");
+    let SetExpr::Select(first) = left.as_ref() else {
+        panic!("expected the first SELECT");
+    };
+    assert!(first.into.is_none());
+    let first_branch = body("SELECT 1 INTO x UNION SELECT 2");
+    let Statement::Query(query) = &first_branch else {
+        panic!("expected SELECT");
+    };
+    let SetExpr::SetOperation { left, .. } = query.body.as_ref() else {
+        panic!("expected a set operation");
+    };
+    let SetExpr::Select(first) = left.as_ref() else {
+        panic!("expected the first SELECT");
+    };
+    assert_eq!(first.into.as_ref().unwrap().name.to_string(), "x");
+}
+
 // =============================================================================
 // GET DIAGNOSTICS
 // =============================================================================

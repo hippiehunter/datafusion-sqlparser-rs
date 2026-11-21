@@ -15,6 +15,10 @@
 // limitations under the License.
 
 use sqlparser::ast::{
+    HierarchicalPseudoColumn, ListQuantifier, OracleVectorKeyword, VectorDistanceMetric,
+    VectorDistanceOperator, VectorElementFormat, VectorUnconstrainedPosition, FunctionArg,
+    FunctionArgExpr as Arg,
+    ConnectBy, Query, SetOperator, SetQuantifier,
     Action, AlterColumnOperation, BinaryOperator, AlterTableOperation, AlternativeQuotedString, DataType, Expr,
     FunctionArgumentClause, FunctionArguments, GeneratedAs, GrantObjects, GraphPropertiesClause,
     Ident, IdentityColumnOption, IntervalFields, JsonOnBehavior, JsonPredicateMode,
@@ -196,23 +200,34 @@ fn oracle_default_on_null_column_default_parses_as_its_words() {
     );
 }
 
+/// A collection's `EXISTS` method is a qualified call in PL/SQL. SQL reserves
+/// the word and refuses it as a qualified name part (W0C3/04 F2: ORA-01747).
 #[test]
 fn oracle_collection_exists_method_is_a_qualified_call() {
-    let statement =
-        parse_one("SELECT CASE WHEN keys.EXISTS('c') THEN 'Y' ELSE 'N' END FROM dual");
-    let Statement::Query(query) = statement else {
-        panic!("expected query");
-    };
-    let SetExpr::Select(select) = query.body.as_ref() else {
-        panic!("expected SELECT");
-    };
-    let SelectItem::UnnamedExpr(Expr::Case { conditions, .. }) = &select.projection[0] else {
+    parse_one("BEGIN IF keys.EXISTS('c') THEN NULL; END IF; END;");
+    let expr = oracle_plsql_expr("CASE WHEN keys.EXISTS('c') THEN 'Y' ELSE 'N' END");
+    let Expr::Case { conditions, .. } = expr else {
         panic!("expected CASE expression");
     };
     assert!(matches!(
         &conditions[0].condition,
         Expr::Function(function) if function.name.to_string() == "KEYS.EXISTS"
     ));
+    let error = Parser::parse_sql(
+        &OracleDialect {},
+        "SELECT CASE WHEN keys.EXISTS('c') THEN 'Y' ELSE 'N' END FROM dual",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("ORA-01747: invalid column specification: \"EXISTS\""), "{error}");
+}
+
+/// A PL/SQL expression as a PL/SQL unit reads it.
+fn oracle_plsql_expr(sql: &str) -> Expr {
+    Parser::new(&OracleDialect {})
+        .try_with_sql(sql)
+        .and_then(|parser| parser.parse_plsql_expr())
+        .expect(sql)
 }
 
 #[test]
@@ -264,11 +279,25 @@ fn postgres_decode_does_not_acquire_oracle_argument_semantics() {
         .is_none());
 }
 
+/// Oracle's `op ANY | SOME | ALL (e1, ...)` with a parenthesized operand that
+/// is not a subquery is an expression list, however many elements it has: a
+/// one-element list whose element is an expression, a column or a bind is
+/// still a list (FACTS F-42 QL1: `3 = ANY (1+2)` and `3 > ALL (dummy_n)` are
+/// true). A subquery operand stays the subquery form.
 #[test]
 fn oracle_quantified_comparison_accepts_a_value_list() {
-    for (sql, all) in [
-        ("SELECT 1 FROM t WHERE v = ANY (1, 0)", false),
-        ("SELECT 1 FROM t WHERE v <> ALL (2, 3, 4)", true),
+    for (sql, quantifier, op, len) in [
+        ("SELECT 1 FROM t WHERE v = ANY (1, 0)", ListQuantifier::Any, BinaryOperator::Eq, 2),
+        ("SELECT 1 FROM t WHERE v <> ALL (2, 3, 4)", ListQuantifier::All, BinaryOperator::NotEq, 3),
+        ("SELECT 1 FROM t WHERE v = SOME (1, 3)", ListQuantifier::Some, BinaryOperator::Eq, 2),
+        ("SELECT 1 FROM t WHERE 3 = ANY (1 + 2)", ListQuantifier::Any, BinaryOperator::Eq, 1),
+        ("SELECT 1 FROM t WHERE 3 > ALL (dummy_n)", ListQuantifier::All, BinaryOperator::Gt, 1),
+        ("SELECT 1 FROM t WHERE 3 > ALL (:b)", ListQuantifier::All, BinaryOperator::Gt, 1),
+        ("SELECT 1 FROM t WHERE 3 > ALL (f(x))", ListQuantifier::All, BinaryOperator::Gt, 1),
+        ("SELECT 1 FROM t WHERE 2 > ALL (1, NULL)", ListQuantifier::All, BinaryOperator::Gt, 2),
+        ("SELECT 1 FROM t WHERE 3 = ANY ((SELECT 3 FROM dual), 4)", ListQuantifier::Any, BinaryOperator::Eq, 2),
+        ("SELECT 1 FROM t WHERE (1, 2) = ANY ((1, 2), (3, 4))", ListQuantifier::Any, BinaryOperator::Eq, 2),
+        ("SELECT 1 FROM t WHERE 1 = ANY (1 = 1)", ListQuantifier::Any, BinaryOperator::Eq, 1),
     ] {
         let Statement::Query(query) = parse_one(sql) else {
             panic!("expected query");
@@ -276,18 +305,36 @@ fn oracle_quantified_comparison_accepts_a_value_list() {
         let SetExpr::Select(select) = query.body.as_ref() else {
             panic!("expected SELECT");
         };
-        let right = match select.selection.as_deref() {
-            Some(Expr::AnyOp { right, .. }) if !all => right,
-            Some(Expr::AllOp { right, .. }) if all => right,
-            other => panic!("expected a quantified comparison, found {other:?}"),
+        let Some(Expr::QuantifiedList {
+            compare_op,
+            quantifier: parsed_quantifier,
+            list,
+            ..
+        }) = select.selection.as_deref()
+        else {
+            panic!("{sql}: expected a quantified list, found {:?}", select.selection);
         };
-        let Expr::Tuple(values) = right.as_ref() else {
-            panic!("expected the value list as a tuple, found {right:?}");
-        };
-        assert_eq!(values.len(), if all { 3 } else { 2 });
-        let rendered = query.to_string();
-        assert_eq!(parse_one(&rendered).to_string(), rendered);
+        assert_eq!(parsed_quantifier, &quantifier, "{sql}");
+        assert_eq!(compare_op, &op, "{sql}");
+        assert_eq!(list.len(), len, "{sql}");
+        let statement = Statement::Query(query.clone());
+        assert_eq!(parse_one(&statement.to_string()), statement, "{sql}");
     }
+    // A subquery operand is the subquery form, not a list.
+    let Statement::Query(query) =
+        parse_one("SELECT 1 FROM t WHERE v = ANY (SELECT w FROM u)")
+    else {
+        panic!("expected query");
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        panic!("expected SELECT");
+    };
+    assert!(matches!(
+        select.selection.as_deref(),
+        Some(Expr::AnyOp { right, .. }) if matches!(right.as_ref(), Expr::Subquery(_))
+    ));
+    // An empty list is no list (Oracle: ORA-00936).
+    assert!(Parser::parse_sql(&OracleDialect {}, "SELECT 1 FROM t WHERE v = ANY ()").is_err());
 }
 
 #[test]
@@ -4113,9 +4160,9 @@ fn oracle_vector_distance_operators_lex_without_geometric_types() {
     assert_eq!(
         operators,
         [
-            BinaryOperator::LtDashGt,
-            BinaryOperator::Spaceship,
-            BinaryOperator::Custom("<#>".to_string()),
+            BinaryOperator::VectorDistance(VectorDistanceOperator::Euclidean),
+            BinaryOperator::VectorDistance(VectorDistanceOperator::Cosine),
+            BinaryOperator::VectorDistance(VectorDistanceOperator::Dot),
         ]
     );
     // `<-` alone is not an operator: it stays less-than of a negation.
@@ -4200,29 +4247,1227 @@ fn oracle_session_administers_named_databases() {
     }
 }
 
-/// PL/SQL's `**` is the binary operator `**`, binding tighter than unary
-/// minus and `*`; a signed exponent and a chain of `**` are refused. Its
-/// rendering parses back to the same expression.
+/// PL/SQL's `**` is [`BinaryOperator::PlSqlExponent`] in a PL/SQL
+/// expression, binding tighter than unary minus and `*`; a signed exponent
+/// and a chain of `**` are refused (FACTS F-18 EX3-EX5). Its rendering parses
+/// back to the same expression. An SQL expression has no such operator
+/// (ORA-00936, EX1).
 #[test]
 fn oracle_exponent_operator() {
-    let expression = |sql: &str| {
+    let plsql = |sql: &str| {
+        Parser::new(&OracleDialect {})
+            .try_with_sql(sql)
+            .and_then(|parser| parser.parse_plsql_expr())
+    };
+    let sql = |sql: &str| {
         Parser::new(&OracleDialect {})
             .try_with_sql(sql)
             .and_then(|parser| parser.parse_expr())
     };
-    let rendered = |sql: &str| expression(sql).unwrap().to_string();
+    let rendered = |sql: &str| plsql(sql).unwrap().to_string();
     assert_eq!(rendered("-2**2"), "-2 ** 2");
     assert_eq!(rendered("2*3**2"), "2 * 3 ** 2");
     assert_eq!(rendered("2**3+1"), "2 ** 3 + 1");
     assert_eq!(rendered("(2**3)**2"), "(2 ** 3) ** 2");
-    for sql in ["-2**2", "2*3**2", "2**3+1", "(2**3)**2"] {
-        assert_eq!(expression(&rendered(sql)).unwrap(), expression(sql).unwrap());
+    for text in ["-2**2", "2*3**2", "2**3+1", "(2**3)**2", "2 ** n", "f(2 ** 3)"] {
+        assert_eq!(plsql(&rendered(text)).unwrap(), plsql(text).unwrap(), "{text}");
     }
     assert!(matches!(
-        expression("2**3").unwrap(),
-        Expr::BinaryOp { op: BinaryOperator::Custom(op), .. } if op == "**"
+        plsql("2**3").unwrap(),
+        Expr::BinaryOp { op: BinaryOperator::PlSqlExponent, .. }
     ));
-    assert!(expression("2**-1").is_err());
-    assert!(expression("2**3**2").is_err());
+    assert!(plsql("2**-1").is_err());
+    assert!(plsql("2**3**2").is_err());
     assert_eq!(rendered("2 * 3"), "2 * 3");
+    for text in ["2**3", "-2**2", "2*3**2", "f(2**3)"] {
+        let error = sql(text).unwrap_err().to_string();
+        assert!(error.contains("ORA-00936"), "{text}: {error}");
+    }
+    // A query inside a PL/SQL expression is SQL.
+    assert!(plsql("(SELECT 2**3 FROM dual)").is_err());
+    assert_eq!(sql("2 * 3").unwrap().to_string(), "2 * 3");
+}
+
+/// `**` is an operator of PL/SQL expressions only. Every SQL statement, the
+/// ones a PL/SQL unit embeds included, and every SQL expression a DDL
+/// statement holds refuses it (FACTS F-18 EX1, EX2, EX6, EX7; F-42 EXD1-EXD5;
+/// F-37 TR2); a PL/SQL declaration, parameter default and statement accepts
+/// it, also after an embedded SQL statement in the same block.
+#[test]
+fn oracle_exponent_is_plsql_only() {
+    let parse = |sql: &str| Parser::parse_sql(&OracleDialect {}, sql);
+    for refused in [
+        "SELECT 2**3 FROM dual",
+        "SELECT 1 FROM dual WHERE 8 = 2**3",
+        "SELECT 1 FROM dual ORDER BY 2**3",
+        "SELECT 1 FROM dual UNION SELECT 2**3 FROM dual",
+        "SELECT (SELECT 2**3 FROM dual) FROM dual",
+        "INSERT INTO t VALUES (2**3)",
+        "UPDATE t SET a = 2**3",
+        "DELETE FROM t WHERE a = 2**3",
+        "MERGE INTO t USING s ON (t.a = s.a) WHEN MATCHED THEN UPDATE SET t.b = 2**3",
+        "CREATE TABLE ex2 (a NUMBER DEFAULT 2**3)",
+        "CREATE TABLE ex3 (a NUMBER CHECK (a < 2**3))",
+        "CREATE VIEW v AS SELECT 2**3 x FROM dual",
+        "CREATE TRIGGER ex_t BEFORE INSERT ON ex FOR EACH ROW WHEN (new.a ** 2 > 1) BEGIN NULL; END;",
+        "BEGIN SELECT 2**3 INTO n FROM dual; END;",
+        "BEGIN SELECT COUNT(*) INTO c FROM dual WHERE 8 = 2**n; END;",
+        "DECLARE CURSOR c IS SELECT 2**3 x FROM dual; BEGIN NULL; END;",
+        "BEGIN INSERT INTO t VALUES (2**3); END;",
+        "BEGIN UPDATE t SET a = 2**n; END;",
+        "BEGIN DELETE FROM t WHERE a = 2**n; END;",
+        "BEGIN FOR r IN (SELECT 2**3 x FROM dual) LOOP NULL; END LOOP; END;",
+        "BEGIN OPEN c FOR SELECT 2**3 FROM dual; END;",
+        "WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 2; END; SELECT 2**3 FROM dual",
+    ] {
+        assert!(parse(refused).is_err(), "accepted: {refused}");
+    }
+    let error = parse("SELECT 2**3 FROM dual").unwrap_err().to_string();
+    assert!(error.contains("ORA-00936"), "{error}");
+    // `**` inside a string or a comment is no operator (EX2).
+    parse("SELECT '2**3' s /* a**b */ FROM dual").unwrap();
+    for accepted in [
+        "BEGIN n := 2**3; n := -2**2; n := 2*3**2; END;",
+        "DECLARE n NUMBER := 2**3; BEGIN NULL; END;",
+        "BEGIN IF 2**3 > 7 THEN NULL; END IF; END;",
+        "BEGIN SELECT 1 INTO n FROM dual; n := n ** 2; END;",
+        "BEGIN UPDATE t SET a = 1; n := 2 ** 3; END;",
+        "CREATE PROCEDURE exp_default(p NUMBER DEFAULT 2**3) AS BEGIN NULL; END;",
+        "CREATE FUNCTION sq(x NUMBER) RETURN NUMBER IS BEGIN RETURN x ** 2; END;",
+        "CREATE PACKAGE exp_pkg AS g NUMBER := 2**3; END exp_pkg;",
+        "CREATE TRIGGER ex_t BEFORE INSERT ON ex FOR EACH ROW BEGIN :new.a := 2**3; END;",
+        "WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 2**3; END; SELECT f FROM dual",
+    ] {
+        let statements = parse(accepted).unwrap_or_else(|error| panic!("{accepted}: {error}"));
+        assert!(
+            format!("{statements:?}").contains("PlSqlExponent"),
+            "{accepted}: {statements:?}"
+        );
+        let rendered = statements
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ");
+        assert_eq!(parse(&rendered).unwrap(), statements, "{accepted}");
+    }
+}
+
+/// A set-operation tree written as nested parentheses over its leaves'
+/// first select-list item, `[...]` marking a parenthesized query that keeps
+/// clauses of its own: the shape a dialect gave the text, independent of
+/// identifier case.
+fn set_shape(body: &SetExpr) -> String {
+    match body {
+        SetExpr::SetOperation {
+            op,
+            set_quantifier,
+            left,
+            right,
+        } => format!(
+            "({} {op}{} {})",
+            set_shape(left),
+            match set_quantifier {
+                SetQuantifier::None => String::new(),
+                quantifier => format!(" {quantifier}"),
+            },
+            set_shape(right)
+        ),
+        SetExpr::Query(query) => format!("[{}]", set_shape(&query.body)),
+        SetExpr::Select(select) => select.projection[0]
+            .to_string()
+            .split_whitespace()
+            .next()
+            .expect("a select-list item")
+            .to_string(),
+        other => panic!("unexpected set operand {other}"),
+    }
+}
+
+fn parse_query_in(dialect: &dyn sqlparser::dialect::Dialect, sql: &str) -> Query {
+    let mut statements = Parser::parse_sql(dialect, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    assert_eq!(statements.len(), 1, "{sql}");
+    match statements.pop() {
+        Some(Statement::Query(query)) => sqlparser::ast::AstBox::into_owned(query),
+        other => panic!("{sql}: expected a query, found {other:?}"),
+    }
+}
+
+/// Oracle evaluates UNION, UNION ALL, INTERSECT, MINUS and EXCEPT with one
+/// precedence, left to right, parentheses overriding (FACTS F-03 T1-T8); the
+/// SQL standard and PostgreSQL bind INTERSECT tighter. Each shape is printed
+/// with the parentheses it needs, so the text reads back to the same shape
+/// under both dialects (a stored view keeps its meaning whichever reads it).
+#[test]
+fn oracle_set_operators_share_one_precedence() {
+    let cases = [
+        // (#, text, Oracle shape, PostgreSQL shape when PostgreSQL has the operators)
+        (
+            "T1",
+            "select 1 x from dual union select 2 from dual intersect select 2 from dual",
+            "((1 UNION 2) INTERSECT 2)",
+            Some("(1 UNION (2 INTERSECT 2))"),
+        ),
+        (
+            "T2",
+            "select 1 x from dual union select 2 from dual intersect select 2 from dual union select 1 from dual intersect select 1 from dual order by 1",
+            "((((1 UNION 2) INTERSECT 2) UNION 1) INTERSECT 1)",
+            Some("((1 UNION (2 INTERSECT 2)) UNION (1 INTERSECT 1))"),
+        ),
+        (
+            "T2b",
+            "select 1 x from dual union select 2 from dual intersect (select 1 from dual union select 2 from dual) intersect (select 1 from dual union select 2 from dual) order by 1",
+            "(((1 UNION 2) INTERSECT (1 UNION 2)) INTERSECT (1 UNION 2))",
+            Some("(1 UNION ((2 INTERSECT (1 UNION 2)) INTERSECT (1 UNION 2)))"),
+        ),
+        (
+            "T3",
+            "select 1 x from dual union all select 2 from dual minus select 2 from dual intersect select 2 from dual",
+            "(((1 UNION ALL 2) MINUS 2) INTERSECT 2)",
+            None,
+        ),
+        (
+            "T3b",
+            "(select 1 x from dual union all select 2 from dual) minus (select 2 from dual intersect select 2 from dual)",
+            "((1 UNION ALL 2) MINUS (2 INTERSECT 2))",
+            None,
+        ),
+        (
+            "T4",
+            "select 1 x from dual union all select 2 from dual except select 2 from dual intersect select 2 from dual",
+            "(((1 UNION ALL 2) EXCEPT 2) INTERSECT 2)",
+            Some("((1 UNION ALL 2) EXCEPT (2 INTERSECT 2))"),
+        ),
+        (
+            "T5",
+            "select 1 x from dual union all select 2 from dual intersect all select 2 from dual",
+            "((1 UNION ALL 2) INTERSECT ALL 2)",
+            Some("(1 UNION ALL (2 INTERSECT ALL 2))"),
+        ),
+        (
+            "T6",
+            "select 1 x from dual union (select 2 from dual intersect select 3 from dual) order by 1",
+            "(1 UNION (2 INTERSECT 3))",
+            Some("(1 UNION (2 INTERSECT 3))"),
+        ),
+        (
+            "T7",
+            "select 1 x from dual union select 2 from dual intersect select 2 from dual intersect (select 1 from dual union select 2 from dual) order by 1",
+            "(((1 UNION 2) INTERSECT 2) INTERSECT (1 UNION 2))",
+            Some("(1 UNION ((2 INTERSECT 2) INTERSECT (1 UNION 2)))"),
+        ),
+        (
+            "T8",
+            "select 1 x from dual union all select 2 from dual minus select 3 from dual intersect select 1 from dual order by 1",
+            "(((1 UNION ALL 2) MINUS 3) INTERSECT 1)",
+            None,
+        ),
+    ];
+    for (id, sql, oracle_shape, postgres_shape) in cases {
+        let oracle = parse_query_in(&OracleDialect {}, sql);
+        assert_eq!(set_shape(&oracle.body), oracle_shape, "{id}");
+        let printed = oracle.to_string();
+        assert_eq!(parse_query_in(&OracleDialect {}, &printed), oracle, "{id}: {printed}");
+        if let Some(postgres_shape) = postgres_shape {
+            // The Oracle tree's text keeps the Oracle shape under PostgreSQL.
+            assert_eq!(
+                set_shape(&parse_query_in(&PostgreSqlDialect {}, &printed).body),
+                oracle_shape,
+                "{id}: {printed}"
+            );
+            let postgres = parse_query_in(&PostgreSqlDialect {}, sql);
+            assert_eq!(set_shape(&postgres.body), postgres_shape, "{id}");
+            let printed = postgres.to_string();
+            assert_eq!(parse_query_in(&PostgreSqlDialect {}, &printed), postgres, "{id}: {printed}");
+            // ... and the PostgreSQL tree's text keeps its shape under Oracle.
+            assert_eq!(
+                set_shape(&parse_query_in(&OracleDialect {}, &printed).body),
+                postgres_shape,
+                "{id}: {printed}"
+            );
+        }
+    }
+    // Parentheses around a bare set operation only group it; a parenthesized
+    // query with clauses of its own stays one.
+    for (sql, shape) in [
+        ("((select 1 from dual union select 2 from dual))", "(1 UNION 2)"),
+        ("(select 1 from dual union select 2 from dual) order by 1", "(1 UNION 2)"),
+        (
+            "select 1 from dual union (select 2 from dual union select 3 from dual order by 1)",
+            "(1 UNION [(2 UNION 3)])",
+        ),
+        ("select 1 from dual union (select 2 from dual)", "(1 UNION [2])"),
+        (
+            "select 1 from dual union (with c as (select 2 y from dual) select y from c union select 3 from dual)",
+            "(1 UNION [(y UNION 3)])",
+        ),
+    ] {
+        let oracle = parse_query_in(&OracleDialect {}, sql);
+        assert_eq!(set_shape(&oracle.body).to_lowercase(), shape.to_lowercase(), "{sql}");
+        assert_eq!(parse_query_in(&OracleDialect {}, &oracle.to_string()), oracle, "{sql}");
+    }
+}
+
+/// Every set-operation tree over up to four leaves, with every operator and
+/// quantifier at every node, prints to text that parses back to the same tree
+/// under Oracle's precedence and under PostgreSQL's (MINUS is Oracle's own).
+/// And every flat chain of four leaves parses, under each dialect, to the tree
+/// that dialect's precedence gives.
+#[test]
+fn set_operation_trees_round_trip_in_both_dialects() {
+    #[derive(Clone, Copy, Debug)]
+    struct Step {
+        op: SetOperator,
+        quantifier: SetQuantifier,
+    }
+    fn steps(minus: bool) -> Vec<Step> {
+        let mut operators = vec![SetOperator::Union, SetOperator::Except, SetOperator::Intersect];
+        if minus {
+            operators.push(SetOperator::Minus);
+        }
+        operators
+            .into_iter()
+            .flat_map(|op| {
+                [SetQuantifier::None, SetQuantifier::All]
+                    .into_iter()
+                    .map(move |quantifier| Step { op, quantifier })
+            })
+            .collect()
+    }
+    fn node(left: SetExpr, step: Step, right: SetExpr) -> SetExpr {
+        SetExpr::SetOperation {
+            op: step.op,
+            set_quantifier: step.quantifier,
+            left: sqlparser::ast::AstBox::new(left),
+            right: sqlparser::ast::AstBox::new(right),
+        }
+    }
+    fn trees(leaves: &[SetExpr], steps: &[Step]) -> Vec<SetExpr> {
+        if leaves.len() == 1 {
+            return vec![leaves[0].clone()];
+        }
+        let mut all = vec![];
+        for split in 1..leaves.len() {
+            let lefts = trees(&leaves[..split], steps);
+            let rights = trees(&leaves[split..], steps);
+            for left in &lefts {
+                for right in &rights {
+                    for step in steps {
+                        all.push(node(left.clone(), *step, right.clone()));
+                    }
+                }
+            }
+        }
+        all
+    }
+    /// The tree a flat chain gives under one precedence table.
+    fn reference(
+        leaves: &[SetExpr],
+        chain: &[Step],
+        position: &mut usize,
+        minimum: u8,
+        intersect_binds_tighter: bool,
+    ) -> SetExpr {
+        let precedence = |step: &Step| {
+            if intersect_binds_tighter && step.op == SetOperator::Intersect {
+                2
+            } else {
+                1
+            }
+        };
+        let mut left = leaves[*position].clone();
+        while *position < chain.len() && precedence(&chain[*position]) >= minimum {
+            let step = chain[*position];
+            *position += 1;
+            let right = reference(
+                leaves,
+                chain,
+                position,
+                precedence(&step) + 1,
+                intersect_binds_tighter,
+            );
+            left = node(left, step, right);
+        }
+        left
+    }
+    let dialects: [(&dyn sqlparser::dialect::Dialect, bool); 2] =
+        [(&OracleDialect {}, true), (&PostgreSqlDialect {}, false)];
+    for (dialect, minus) in dialects {
+        let intersect_binds_tighter = !dialect.is::<OracleDialect>();
+        let template = parse_query_in(dialect, "SELECT 0 FROM dual");
+        let leaf_text = |n: usize| format!("SELECT {n} FROM dual");
+        let leaves: Vec<SetExpr> = (1..=4)
+            .map(|n| parse_query_in(dialect, &leaf_text(n)).body.as_ref().clone())
+            .collect();
+        let steps = steps(minus);
+        for count in 1..=4 {
+            for tree in trees(&leaves[..count], &steps) {
+                let mut query = template.clone();
+                query.body = sqlparser::ast::AstBox::new(tree.clone());
+                let printed = query.to_string();
+                let reparsed = parse_query_in(dialect, &printed);
+                assert_eq!(reparsed.body.as_ref(), &tree, "{dialect:?}: {printed}");
+                // The same text under the other dialect has the same shape.
+                let other: &dyn sqlparser::dialect::Dialect = if dialect.is::<OracleDialect>() {
+                    &PostgreSqlDialect {}
+                } else {
+                    &OracleDialect {}
+                };
+                if !printed.contains(" MINUS") {
+                    assert_eq!(
+                        set_shape(&parse_query_in(other, &printed).body),
+                        set_shape(&tree),
+                        "{dialect:?} text under {other:?}: {printed}"
+                    );
+                }
+            }
+        }
+        // Flat chains of four leaves.
+        for a in &steps {
+            for b in &steps {
+                for c in &steps {
+                    let chain = [*a, *b, *c];
+                    let mut text = leaf_text(1);
+                    for (index, step) in chain.iter().enumerate() {
+                        text.push_str(&format!(" {}", step.op));
+                        if step.quantifier == SetQuantifier::All {
+                            text.push_str(" ALL");
+                        }
+                        text.push_str(&format!(" {}", leaf_text(index + 2)));
+                    }
+                    let expected =
+                        reference(&leaves, &chain, &mut 0, 1, intersect_binds_tighter);
+                    assert_eq!(
+                        parse_query_in(dialect, &text).body.as_ref(),
+                        &expected,
+                        "{dialect:?}: {text}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The first select-list item of a single-SELECT Oracle query, with its
+/// alias when it has one.
+fn first_select_item(sql: &str) -> (Expr, Option<Ident>) {
+    let query = parse_query_in(&OracleDialect {}, sql);
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        panic!("{sql}: expected SELECT");
+    };
+    match &select.projection[0] {
+        SelectItem::UnnamedExpr(expr) => (expr.clone(), None),
+        SelectItem::ExprWithAlias { expr, alias } => (expr.clone(), Some(alias.clone())),
+        other => panic!("{sql}: unexpected select item {other:?}"),
+    }
+}
+
+fn assert_oracle_round_trip(sql: &str) -> Statement {
+    let statement = parse_one(sql);
+    assert_eq!(parse_one(&statement.to_string()), statement, "{sql}");
+    statement
+}
+
+/// `CONNECT_BY_ROOT` is a prefix operator wherever an expression is read,
+/// binding as tightly as unary minus (FACTS F-02 C5; W0C/01 M3-M5d:
+/// `CONNECT_BY_ROOT id || nm` is `(CONNECT_BY_ROOT id) || nm`), with an
+/// alias written with or without `AS`. Oracle does not reserve the word: with
+/// no operand after it, it is a name.
+#[test]
+fn oracle_connect_by_root_is_a_prefix_operator() {
+    let hierarchy = "FROM s1_h START WITH pid IS NULL CONNECT BY PRIOR id = pid";
+    let (expr, alias) = first_select_item(&format!("SELECT CONNECT_BY_ROOT nm AS r {hierarchy}"));
+    assert!(matches!(&expr, Expr::ConnectByRoot { expr, .. } if matches!(expr.as_ref(), Expr::Identifier(_))));
+    assert_eq!(alias.map(|alias| alias.value), Some("R".to_string()));
+    let (expr, alias) = first_select_item(&format!("SELECT connect_by_root nm r {hierarchy}"));
+    assert!(matches!(expr, Expr::ConnectByRoot { .. }));
+    assert_eq!(alias.map(|alias| alias.value), Some("R".to_string()));
+    let (expr, _) = first_select_item(&format!("SELECT CONNECT_BY_ROOT id || nm {hierarchy}"));
+    assert!(
+        matches!(&expr, Expr::BinaryOp { left, op: BinaryOperator::StringConcat, .. }
+            if matches!(left.as_ref(), Expr::ConnectByRoot { .. })),
+        "{expr:?}"
+    );
+    let (expr, _) = first_select_item(&format!("SELECT CONNECT_BY_ROOT id + id {hierarchy}"));
+    assert!(
+        matches!(&expr, Expr::BinaryOp { left, op: BinaryOperator::Plus, .. }
+            if matches!(left.as_ref(), Expr::ConnectByRoot { .. })),
+        "{expr:?}"
+    );
+    let (expr, _) = first_select_item(&format!("SELECT CONNECT_BY_ROOT (nm) {hierarchy}"));
+    assert!(matches!(&expr, Expr::ConnectByRoot { expr, .. } if matches!(expr.as_ref(), Expr::Nested(_))));
+    let (expr, _) = first_select_item(&format!("SELECT UPPER(CONNECT_BY_ROOT nm) {hierarchy}"));
+    assert!(format!("{expr:?}").contains("ConnectByRoot"), "{expr:?}");
+    let (expr, _) = first_select_item(&format!("SELECT CONNECT_BY_ROOT t.nm {hierarchy}"));
+    assert!(matches!(&expr, Expr::ConnectByRoot { expr, .. } if matches!(expr.as_ref(), Expr::CompoundIdentifier(_))));
+    for sql in [
+        format!("SELECT id, CONNECT_BY_ROOT nm AS r {hierarchy} ORDER BY id"),
+        format!("SELECT id {hierarchy} AND 1 = 1 ORDER BY CONNECT_BY_ROOT nm, id"),
+        format!("SELECT id FROM s1_h WHERE CONNECT_BY_ROOT nm = 'a' AND id > 1 START WITH pid IS NULL CONNECT BY PRIOR id = pid"),
+        format!("SELECT CASE WHEN CONNECT_BY_ROOT nm = 'a' THEN 1 END {hierarchy}"),
+        format!("SELECT * FROM (SELECT CONNECT_BY_ROOT nm AS r {hierarchy}) WHERE r = 'a'"),
+        format!("SELECT CONNECT_BY_ROOT \"nm\" {hierarchy}"),
+    ] {
+        let statement = assert_oracle_round_trip(&sql);
+        assert!(format!("{statement:?}").contains("ConnectByRoot"), "{sql}");
+    }
+    // Not reserved: a name where no operand follows.
+    for sql in [
+        "SELECT 7 connect_by_root FROM dual",
+        "SELECT connect_by_root FROM t",
+        "SELECT connect_by_root, x FROM t",
+        "SELECT x FROM t WHERE connect_by_root = 1",
+        "SELECT x FROM t ORDER BY connect_by_root DESC",
+    ] {
+        let statement = assert_oracle_round_trip(sql);
+        assert!(!format!("{statement:?}").contains("ConnectByRoot"), "{sql}");
+    }
+    // Its span covers the operator.
+    let sql = "SELECT CONNECT_BY_ROOT nm FROM t";
+    let (expr, _) = first_select_item(sql);
+    let span = sqlparser::ast::Spanned::span(&expr);
+    assert_eq!((span.start.column, span.end.column), (8, 26), "{span:?}");
+}
+
+/// `PRIOR` is Oracle's reserved operator in the select list, `WHERE` and
+/// `ORDER BY` as well as `CONNECT BY` (W0C/01 M1, M2, M2b), binding as
+/// tightly as unary minus (W0C/02 Q4, Q5: `PRIOR (nm) || 'x'` concatenates
+/// after `PRIOR`; `PRIOR id + 10` adds after it).
+#[test]
+fn oracle_prior_is_a_prefix_operator_everywhere() {
+    let hierarchy = "FROM s1_h START WITH pid IS NULL CONNECT BY PRIOR id = pid";
+    let (expr, alias) = first_select_item(&format!("SELECT PRIOR nm p {hierarchy}"));
+    assert!(matches!(expr, Expr::Prior(_)));
+    assert_eq!(alias.map(|alias| alias.value), Some("P".to_string()));
+    let (expr, _) = first_select_item(&format!("SELECT PRIOR (nm) || 'x' {hierarchy}"));
+    assert!(
+        matches!(&expr, Expr::BinaryOp { left, op: BinaryOperator::StringConcat, .. }
+            if matches!(left.as_ref(), Expr::Prior(_))),
+        "{expr:?}"
+    );
+    let (expr, _) = first_select_item(&format!("SELECT PRIOR id + 10 {hierarchy}"));
+    assert!(
+        matches!(&expr, Expr::BinaryOp { left, op: BinaryOperator::Plus, .. }
+            if matches!(left.as_ref(), Expr::Prior(_))),
+        "{expr:?}"
+    );
+    for sql in [
+        "SELECT id FROM s1_h WHERE PRIOR nm = 'a' START WITH pid IS NULL CONNECT BY PRIOR id = pid",
+        "SELECT id FROM s1_h START WITH pid IS NULL CONNECT BY PRIOR id = pid ORDER BY PRIOR id NULLS FIRST, id",
+        "SELECT id FROM s1_h START WITH pid IS NULL CONNECT BY id = PRIOR id + 0 AND PRIOR grp = grp",
+    ] {
+        let statement = assert_oracle_round_trip(sql);
+        assert!(format!("{statement:?}").contains("Prior("), "{sql}");
+    }
+    // A collection's PRIOR method is a call, not the operator.
+    let statement = assert_oracle_round_trip("BEGIN i := coll.PRIOR(i); END;");
+    assert!(!format!("{statement:?}").contains("Prior("), "{statement:?}");
+}
+
+/// Unquoted, unqualified `LEVEL`, `CONNECT_BY_ISLEAF` and `CONNECT_BY_ISCYCLE`
+/// are the pseudocolumns even where a column of the name is in scope (W0C/01
+/// M8, M8g); quoted or qualified they are names (W0C/01 M8f, W0C/02 Q1, Q3).
+#[test]
+fn oracle_hierarchical_pseudocolumns_are_typed() {
+    for (sql, expected) in [
+        ("SELECT LEVEL FROM dual CONNECT BY LEVEL <= 2", HierarchicalPseudoColumn::Level),
+        ("SELECT level * 2 x FROM dual CONNECT BY level <= 4", HierarchicalPseudoColumn::Level),
+        (
+            "SELECT CONNECT_BY_ISLEAF l FROM s1_t START WITH pid IS NULL CONNECT BY PRIOR id = pid",
+            HierarchicalPseudoColumn::ConnectByIsLeaf,
+        ),
+        (
+            "SELECT connect_by_iscycle FROM s1_cyc START WITH id = 1 CONNECT BY NOCYCLE PRIOR id = parent_id",
+            HierarchicalPseudoColumn::ConnectByIsCycle,
+        ),
+    ] {
+        let (expr, _) = first_select_item(sql);
+        let found = match &expr {
+            Expr::HierarchicalPseudoColumn { pseudocolumn, .. } => *pseudocolumn,
+            Expr::BinaryOp { left, .. } => match left.as_ref() {
+                Expr::HierarchicalPseudoColumn { pseudocolumn, .. } => *pseudocolumn,
+                other => panic!("{sql}: {other:?}"),
+            },
+            other => panic!("{sql}: {other:?}"),
+        };
+        assert_eq!(found, expected, "{sql}");
+        assert_oracle_round_trip(sql);
+    }
+    // `CONNECT BY LEVEL <= n` reads the pseudocolumn too.
+    let statement = assert_oracle_round_trip("SELECT 1 FROM dual CONNECT BY LEVEL <= 3");
+    let Statement::Query(query) = &statement else {
+        panic!("expected query");
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        panic!("expected select");
+    };
+    let relationships = &select.connect_by.as_deref().expect("CONNECT BY").relationships;
+    assert!(matches!(
+        &relationships[0],
+        Expr::BinaryOp { left, .. } if matches!(
+            left.as_ref(),
+            Expr::HierarchicalPseudoColumn { pseudocolumn: HierarchicalPseudoColumn::Level, .. }
+        )
+    ));
+    for sql in [
+        "SELECT \"LEVEL\" FROM (SELECT 7 \"LEVEL\" FROM dual)",
+        "SELECT t.connect_by_isleaf FROM (SELECT 7 connect_by_isleaf FROM dual) t",
+        "SELECT \"CONNECT_BY_ISLEAF\" FROM t",
+    ] {
+        let statement = assert_oracle_round_trip(sql);
+        assert!(!format!("{statement:?}").contains("HierarchicalPseudoColumn"), "{sql}");
+    }
+    // The pseudocolumn's span is its word.
+    let (expr, _) = first_select_item("SELECT LEVEL FROM dual CONNECT BY LEVEL <= 2");
+    let span = sqlparser::ast::Spanned::span(&expr);
+    assert_eq!((span.start.column, span.end.column), (8, 13), "{span:?}");
+}
+
+/// The rest of the hierarchical query is structured: `NOCYCLE`, `ORDER
+/// SIBLINGS BY`, `SYS_CONNECT_BY_PATH` as an ordinary call, and `START WITH`
+/// written before or after `CONNECT BY` (the order is not part of the tree;
+/// the printer writes `START WITH` first, which Oracle accepts).
+#[test]
+fn oracle_hierarchical_clauses_round_trip() {
+    for sql in [
+        "SELECT grp, MAX(SYS_CONNECT_BY_PATH(nm, ',')) p FROM s1_h START WITH seq = 1 CONNECT BY PRIOR grp = grp AND PRIOR seq + 1 = seq GROUP BY grp ORDER BY grp",
+        "SELECT id, LEVEL, CONNECT_BY_ISCYCLE c FROM s1_h START WITH id = 1 CONNECT BY NOCYCLE PRIOR id = pid ORDER BY LEVEL, id",
+        "SELECT id FROM s1_h START WITH pid IS NULL CONNECT BY PRIOR id = pid ORDER SIBLINGS BY nm DESC",
+        "SELECT h.id, LEVEL FROM s1_h h JOIN (SELECT 1 k FROM dual) d ON 1 = d.k START WITH h.pid IS NULL CONNECT BY PRIOR h.id = h.pid ORDER BY h.id",
+        "SELECT id FROM s1_t START WITH id = (SELECT MIN(id) FROM s1_t) CONNECT BY PRIOR id = pid ORDER BY id",
+        "SELECT COUNT(*) FROM s1_t WHERE ROWNUM <= 2 START WITH pid IS NULL CONNECT BY PRIOR id = pid",
+    ] {
+        assert_oracle_round_trip(sql);
+    }
+    let before = parse_one("SELECT id FROM s1_h START WITH pid IS NULL CONNECT BY NOCYCLE PRIOR id = pid");
+    let after = parse_one("SELECT id FROM s1_h CONNECT BY NOCYCLE PRIOR id = pid START WITH pid IS NULL");
+    assert_eq!(before, after);
+    let Statement::Query(query) = &after else {
+        panic!("expected query");
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        panic!("expected select");
+    };
+    let ConnectBy { condition, nocycle, relationships } =
+        select.connect_by.as_deref().expect("CONNECT BY");
+    assert!(*nocycle);
+    assert!(condition.is_some());
+    assert!(matches!(&relationships[0], Expr::BinaryOp { left, .. } if matches!(left.as_ref(), Expr::Prior(_))));
+}
+
+/// Oracle's vector distance operators are typed by their metric (FACTS F-21)
+/// and bind looser than `+`, `*` and `||` and tighter than the comparisons
+/// (W0C/03 V2-V5, V8, V9); a chain associates to the left.
+#[test]
+fn oracle_vector_distance_operators_are_typed() {
+    let operator_of = |expr: &Expr| match expr {
+        Expr::BinaryOp {
+            op: BinaryOperator::VectorDistance(operator),
+            ..
+        } => Some(*operator),
+        _ => None,
+    };
+    for (sql, operator) in [
+        ("SELECT v <-> q FROM t", VectorDistanceOperator::Euclidean),
+        ("SELECT v <=> q FROM t", VectorDistanceOperator::Cosine),
+        ("SELECT v <#> q FROM t", VectorDistanceOperator::Dot),
+    ] {
+        let (expr, _) = first_select_item(sql);
+        assert_eq!(operator_of(&expr), Some(operator), "{sql}");
+        assert_oracle_round_trip(sql);
+    }
+    assert_eq!(VectorDistanceOperator::Euclidean.metric(), VectorDistanceMetric::Euclidean);
+    assert_eq!(VectorDistanceOperator::Cosine.metric(), VectorDistanceMetric::Cosine);
+    assert_eq!(VectorDistanceOperator::Dot.metric(), VectorDistanceMetric::Dot);
+
+    // `a <-> b + 1`, `a <-> b * 2`, `a <-> b || 'x'`: the arithmetic binds first.
+    for sql in [
+        "SELECT a <-> b + 1 FROM t",
+        "SELECT a <-> b * 2 FROM t",
+        "SELECT a <-> b || 'x' FROM t",
+    ] {
+        let (expr, _) = first_select_item(sql);
+        assert!(
+            matches!(&expr, Expr::BinaryOp { op: BinaryOperator::VectorDistance(_), right, .. }
+                if matches!(right.as_ref(), Expr::BinaryOp { .. })),
+            "{sql}: {expr:?}"
+        );
+        assert_oracle_round_trip(sql);
+    }
+    for sql in ["SELECT 1 + a <-> b FROM t", "SELECT - a <-> b FROM t"] {
+        let (expr, _) = first_select_item(sql);
+        assert!(
+            matches!(&expr, Expr::BinaryOp { op: BinaryOperator::VectorDistance(_), left, .. }
+                if matches!(left.as_ref(), Expr::BinaryOp { .. } | Expr::UnaryOp { .. })),
+            "{sql}: {expr:?}"
+        );
+        assert_oracle_round_trip(sql);
+    }
+    // The comparisons bind last, on either side.
+    for sql in [
+        "SELECT 1 FROM t WHERE a <-> b = 5",
+        "SELECT 1 FROM t WHERE 5 = a <=> b",
+        "SELECT 1 FROM t WHERE 5 > a <#> b",
+    ] {
+        let Statement::Query(query) = assert_oracle_round_trip(sql) else {
+            panic!("expected query");
+        };
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            panic!("expected select");
+        };
+        let Some(Expr::BinaryOp { left, op, right }) = select.selection.as_deref() else {
+            panic!("{sql}: expected a comparison");
+        };
+        assert!(matches!(op, BinaryOperator::Eq | BinaryOperator::Gt), "{sql}");
+        assert!(operator_of(left).is_some() || operator_of(right).is_some(), "{sql}");
+    }
+    let (expr, _) = first_select_item("SELECT a <-> b <-> c FROM t");
+    assert!(
+        matches!(&expr, Expr::BinaryOp { op: BinaryOperator::VectorDistance(_), left, .. }
+            if operator_of(left).is_some()),
+        "{expr:?}"
+    );
+    assert_oracle_round_trip(
+        "SELECT id FROM items ORDER BY embedding <=> :q FETCH APPROX FIRST 5 ROWS ONLY",
+    );
+    // PostgreSQL keeps its own operators (pgvector's are catalog operators).
+    let statement = Parser::parse_sql(&PostgreSqlDialect {}, "SELECT v <-> q FROM t").unwrap();
+    assert!(!format!("{statement:?}").contains("VectorDistance"));
+}
+
+fn oracle_call_arguments(sql: &str) -> Vec<Arg> {
+    let (expr, _) = first_select_item(sql);
+    let Expr::Function(function) = expr else {
+        panic!("{sql}: expected a call, found {expr:?}");
+    };
+    let FunctionArguments::List(list) = function.args else {
+        panic!("{sql}: expected an argument list");
+    };
+    list.args
+        .into_iter()
+        .map(|argument| match argument {
+            FunctionArg::Unnamed(argument) => argument,
+            other => panic!("{sql}: unexpected argument {other:?}"),
+        })
+        .collect()
+}
+
+/// `TO_VECTOR` / `VECTOR` take the dimension count as a number or `*`, and
+/// the element format and storage as keywords; `VECTOR_DISTANCE` takes its
+/// metric as a keyword. A keyword is a keyword even where a column of that
+/// name is in scope; a quoted name, a string or an expression in its place is
+/// refused (W0C/03 K1-K16).
+#[test]
+fn oracle_vector_function_keywords_are_typed() {
+    let keyword = |keyword| Arg::OracleVectorKeyword(keyword);
+    for (sql, expected) in [
+        (
+            "SELECT TO_VECTOR('[1,2]', 2, FLOAT32) FROM dual",
+            vec![None, None, Some(keyword(OracleVectorKeyword::ElementFormat(VectorElementFormat::Float32)))],
+        ),
+        (
+            "SELECT to_vector('[1,2]', 2, float32) FROM (SELECT 'INT8' float32 FROM dual)",
+            vec![None, None, Some(keyword(OracleVectorKeyword::ElementFormat(VectorElementFormat::Float32)))],
+        ),
+        (
+            "SELECT TO_VECTOR('[1,2]', *, *) FROM dual",
+            vec![
+                None,
+                Some(keyword(OracleVectorKeyword::Unconstrained(VectorUnconstrainedPosition::DimensionCount))),
+                Some(keyword(OracleVectorKeyword::Unconstrained(VectorUnconstrainedPosition::ElementFormat))),
+            ],
+        ),
+        (
+            "SELECT VECTOR('[1,2]', 2, FLOAT64, DENSE) FROM dual",
+            vec![
+                None,
+                None,
+                Some(keyword(OracleVectorKeyword::ElementFormat(VectorElementFormat::Float64))),
+                Some(keyword(OracleVectorKeyword::Storage(VectorFormat::Dense))),
+            ],
+        ),
+        (
+            "SELECT TO_VECTOR('[2,[0],[1.5]]', 2, INT8, SPARSE) FROM dual",
+            vec![
+                None,
+                None,
+                Some(keyword(OracleVectorKeyword::ElementFormat(VectorElementFormat::Int8))),
+                Some(keyword(OracleVectorKeyword::Storage(VectorFormat::Sparse))),
+            ],
+        ),
+        (
+            "SELECT TO_VECTOR('[1,2,3,4,5,6,7,8]', 8, BINARY) FROM dual",
+            vec![None, None, Some(keyword(OracleVectorKeyword::ElementFormat(VectorElementFormat::Binary)))],
+        ),
+        ("SELECT TO_VECTOR('[1,2]') FROM dual", vec![None]),
+        (
+            "SELECT TO_VECTOR(:v, *, FLOAT32) FROM dual",
+            vec![
+                None,
+                Some(keyword(OracleVectorKeyword::Unconstrained(VectorUnconstrainedPosition::DimensionCount))),
+                Some(keyword(OracleVectorKeyword::ElementFormat(VectorElementFormat::Float32))),
+            ],
+        ),
+        (
+            "SELECT VECTOR_DISTANCE(a, b, EUCLIDEAN) FROM t",
+            vec![None, None, Some(keyword(OracleVectorKeyword::Metric(VectorDistanceMetric::Euclidean)))],
+        ),
+        (
+            "SELECT vector_distance(a, b, euclidean) FROM (SELECT 'COSINE' euclidean FROM dual)",
+            vec![None, None, Some(keyword(OracleVectorKeyword::Metric(VectorDistanceMetric::Euclidean)))],
+        ),
+        ("SELECT VECTOR_DISTANCE(a, b) FROM t", vec![None, None]),
+    ] {
+        let arguments = oracle_call_arguments(sql);
+        assert_eq!(arguments.len(), expected.len(), "{sql}: {arguments:?}");
+        for (argument, expected) in arguments.iter().zip(&expected) {
+            match expected {
+                Some(expected) => assert_eq!(argument, expected, "{sql}"),
+                None => assert!(matches!(argument, Arg::Expr(_)), "{sql}: {argument:?}"),
+            }
+        }
+        assert_oracle_round_trip(sql);
+    }
+    for metric in [
+        "COSINE",
+        "DOT",
+        "EUCLIDEAN",
+        "EUCLIDEAN_SQUARED",
+        "L2_SQUARED",
+        "MANHATTAN",
+        "HAMMING",
+        "JACCARD",
+    ] {
+        let sql = format!("SELECT VECTOR_DISTANCE(a, b, {metric}) FROM t");
+        let arguments = oracle_call_arguments(&sql);
+        assert_eq!(arguments[2].to_string(), metric, "{sql}");
+        assert_oracle_round_trip(&sql);
+    }
+    for refused in [
+        "SELECT TO_VECTOR('[1,2]', 2, \"FLOAT32\") FROM dual",
+        "SELECT TO_VECTOR('[1,2]', 2, 'FLOAT32') FROM dual",
+        "SELECT TO_VECTOR('[1,2]', 1+1, FLOAT32) FROM dual",
+        "SELECT TO_VECTOR('[1,2]', d, FLOAT32) FROM (SELECT 2 d FROM dual)",
+        "SELECT TO_VECTOR('[1,2]', 2, FLOAT16) FROM dual",
+        "SELECT TO_VECTOR('[1,2]', 2, FLOAT32, *) FROM dual",
+        "SELECT TO_VECTOR('[1,2]', 2, FLOAT32, DENSE, 1) FROM dual",
+        "SELECT VECTOR_DISTANCE(a, b, 'EUCLIDEAN') FROM t",
+        "SELECT VECTOR_DISTANCE(a, b, \"EUCLIDEAN\") FROM t",
+        "SELECT VECTOR_DISTANCE(a) FROM t",
+    ] {
+        assert!(Parser::parse_sql(&OracleDialect {}, refused).is_err(), "accepted: {refused}");
+    }
+    // The keyword grammar belongs to the unquoted, unqualified built-in and
+    // to Oracle: a schema function or PostgreSQL reads expressions.
+    for sql in [
+        "SELECT app.to_vector('[1,2]', 2, float32) FROM dual",
+        "SELECT \"TO_VECTOR\"('[1,2]', 2, float32) FROM dual",
+    ] {
+        let statement = assert_oracle_round_trip(sql);
+        assert!(!format!("{statement:?}").contains("OracleVectorKeyword"), "{sql}");
+    }
+    let statement =
+        Parser::parse_sql(&PostgreSqlDialect {}, "SELECT to_vector('[1,2]', 2, float32)").unwrap();
+    assert!(!format!("{statement:?}").contains("OracleVectorKeyword"));
+}
+
+/// `*` as the dimension count or the element format of `TO_VECTOR` /
+/// `VECTOR` leaves that property unconstrained (W0C/03 K2, K10). It is a
+/// keyword of its position, not the `*` of `COUNT(*)`, and the position is
+/// part of it: the same token means a different property in each.
+#[test]
+fn oracle_vector_star_is_typed_by_position() {
+    let dimensions = Arg::OracleVectorKeyword(OracleVectorKeyword::Unconstrained(
+        VectorUnconstrainedPosition::DimensionCount,
+    ));
+    let format = Arg::OracleVectorKeyword(OracleVectorKeyword::Unconstrained(
+        VectorUnconstrainedPosition::ElementFormat,
+    ));
+    let float32 = Arg::OracleVectorKeyword(OracleVectorKeyword::ElementFormat(
+        VectorElementFormat::Float32,
+    ));
+    let dense = Arg::OracleVectorKeyword(OracleVectorKeyword::Storage(VectorFormat::Dense));
+    for (sql, expected) in [
+        ("SELECT TO_VECTOR('[1,2]', *, *) FROM dual", vec![dimensions.clone(), format.clone()]),
+        ("SELECT to_vector('[1,2]', 2, *) FROM dual", vec![format.clone()]),
+        ("SELECT TO_VECTOR('[1,2]', *, FLOAT32) FROM dual", vec![dimensions.clone(), float32]),
+        (
+            "SELECT VECTOR('[1,2]', *, *, DENSE) FROM dual",
+            vec![dimensions.clone(), format.clone(), dense],
+        ),
+        ("SELECT vector(:v, *) FROM dual", vec![dimensions.clone()]),
+    ] {
+        let arguments = oracle_call_arguments(sql);
+        assert!(matches!(arguments[0], Arg::Expr(_)), "{sql}: {arguments:?}");
+        let keywords: Vec<Arg> = arguments
+            .into_iter()
+            .skip(1)
+            .filter(|argument| !matches!(argument, Arg::Expr(_)))
+            .collect();
+        assert_eq!(keywords, expected, "{sql}");
+        assert_oracle_round_trip(sql);
+    }
+    assert_eq!(dimensions.to_string(), "*");
+    assert_eq!(format.to_string(), "*");
+    // Nested in another call and a predicate, the keyword is still typed.
+    let statement = assert_oracle_round_trip(
+        "SELECT id FROM t WHERE VECTOR_DISTANCE(TO_VECTOR(v, *, *), TO_VECTOR('[1,2]', *, FLOAT64)) < 1",
+    );
+    let debug = format!("{statement:?}");
+    assert_eq!(debug.matches("DimensionCount").count(), 2, "{debug}");
+    assert_eq!(debug.matches("Unconstrained(ElementFormat)").count(), 1, "{debug}");
+    assert!(!debug.contains("Wildcard"), "{debug}");
+    // The aggregate's `*`, a schema function's and a quoted name's arguments
+    // are wildcards: the keyword belongs to the unquoted, unqualified built-in.
+    assert_eq!(oracle_call_arguments("SELECT COUNT(*) FROM dual"), vec![Arg::Wildcard]);
+    for sql in [
+        "SELECT app.to_vector('[1,2]', *, *) FROM dual",
+        "SELECT \"TO_VECTOR\"('[1,2]', *, *) FROM dual",
+    ] {
+        let statement = assert_oracle_round_trip(sql);
+        let debug = format!("{statement:?}");
+        assert!(!debug.contains("OracleVectorKeyword"), "{sql}: {debug}");
+        assert!(debug.contains("Wildcard"), "{sql}: {debug}");
+    }
+    // `*` has no meaning in the storage position.
+    assert!(Parser::parse_sql(
+        &OracleDialect {},
+        "SELECT TO_VECTOR('[1,2]', *, *, *) FROM dual"
+    )
+    .is_err());
+}
+
+/// Oracle has no SUBSTRING and no `FROM` / `FOR` argument syntax: `SUBSTR`
+/// and `SUBSTRING` are plain calls of whatever function the name resolves to
+/// (W0C/02 U1-U4); a qualified `DBMS_LOB.SUBSTR` is a packaged call (U5, U6).
+#[test]
+fn oracle_substr_and_substring_are_plain_calls() {
+    for (sql, name) in [
+        ("SELECT SUBSTR('abc', 2) FROM dual", "SUBSTR"),
+        ("SELECT substr('abc', 2, 1) FROM dual", "SUBSTR"),
+        ("SELECT SUBSTRING('abc', 1, 2) FROM dual", "SUBSTRING"),
+        ("SELECT DBMS_LOB.SUBSTR(c, 2, 3) FROM t", "DBMS_LOB.SUBSTR"),
+        ("SELECT SYS.DBMS_LOB.SUBSTR(c, 2, 3) FROM t", "SYS.DBMS_LOB.SUBSTR"),
+    ] {
+        let statement = assert_oracle_round_trip(sql);
+        let debug = format!("{statement:?}");
+        assert!(!debug.contains("Substring {"), "{sql}: {debug}");
+        assert!(statement.to_string().contains(&format!("{name}(")), "{sql}: {statement}");
+    }
+    let (expr, _) = first_select_item("SELECT SUBSTR('abc', 2) + 0 FROM dual");
+    assert!(
+        matches!(&expr, Expr::BinaryOp { left, .. } if matches!(left.as_ref(), Expr::Function(_))),
+        "{expr:?}"
+    );
+    for refused in [
+        "SELECT SUBSTRING('abc' FROM 1 FOR 2) FROM dual",
+        "SELECT SUBSTR('abc' FROM 2) FROM dual",
+    ] {
+        assert!(Parser::parse_sql(&OracleDialect {}, refused).is_err(), "accepted: {refused}");
+    }
+    // A column named SUBSTR is a column.
+    let (expr, _) = first_select_item("SELECT substr FROM (SELECT 5 substr FROM dual)");
+    assert!(matches!(expr, Expr::Identifier(_)), "{expr:?}");
+    // PostgreSQL keeps its SUBSTRING syntax.
+    let statement = Parser::parse_sql(
+        &PostgreSqlDialect {},
+        "SELECT SUBSTRING('abc' FROM 1 FOR 2)",
+    )
+    .unwrap();
+    assert!(format!("{statement:?}").contains("Substring {"));
+}
+
+/// Oracle's built-ins written without parentheses (`SYSDATE`, `SYSTIMESTAMP`,
+/// `SESSIONTIMEZONE`, `DBTIMEZONE`, `USER`, `UID`) are calls and its
+/// floating-point constants are literals when written unquoted and
+/// unqualified, even where a column of the name is in scope; quoted or
+/// qualified they are names (FACTS F-13 S1a, S2, S3, S4, K1-K3; W0C/02
+/// R1-R7, R14-R17).
+#[test]
+fn oracle_reserved_values_are_typed() {
+    for (sql, name) in [
+        ("SELECT sysdate - sysdate z FROM s2_sd s", "SYSDATE"),
+        ("SELECT SYSTIMESTAMP FROM (SELECT 1 systimestamp FROM dual)", "SYSTIMESTAMP"),
+        ("SELECT sessiontimezone FROM (SELECT 'col' sessiontimezone FROM dual)", "SESSIONTIMEZONE"),
+        ("SELECT DBTIMEZONE FROM dual", "DBTIMEZONE"),
+        ("SELECT user FROM (SELECT 'X' \"USER\" FROM dual)", "USER"),
+        ("SELECT UID FROM dual", "UID"),
+    ] {
+        let (expr, _) = first_select_item(sql);
+        let function = match &expr {
+            Expr::Function(function) => function,
+            Expr::BinaryOp { left, .. } => match left.as_ref() {
+                Expr::Function(function) => function,
+                other => panic!("{sql}: {other:?}"),
+            },
+            other => panic!("{sql}: {other:?}"),
+        };
+        assert!(matches!(function.args, FunctionArguments::None), "{sql}");
+        assert_eq!(function.name.to_string(), name, "{sql}");
+        assert_oracle_round_trip(sql);
+    }
+    for (sql, value) in [
+        ("SELECT binary_float_nan FROM k", Value::OracleBinaryFloat("NaN".to_string())),
+        ("SELECT BINARY_FLOAT_INFINITY FROM dual", Value::OracleBinaryFloat("Infinity".to_string())),
+        (
+            "SELECT binary_double_nan FROM (SELECT 1 binary_double_nan FROM dual)",
+            Value::OracleBinaryDouble("NaN".to_string()),
+        ),
+        ("SELECT BINARY_DOUBLE_INFINITY FROM dual", Value::OracleBinaryDouble("Infinity".to_string())),
+    ] {
+        let (expr, _) = first_select_item(sql);
+        assert!(matches!(&expr, Expr::Value(v) if v.value == value), "{sql}: {expr:?}");
+        let statement = assert_oracle_round_trip(sql);
+        assert!(statement.to_string().contains("BINARY_"), "{statement}");
+    }
+    assert_eq!(Value::OracleBinaryDouble("NaN".to_string()).to_string(), "BINARY_DOUBLE_NAN");
+    assert_eq!(Value::OracleBinaryFloat("Infinity".to_string()).to_string(), "BINARY_FLOAT_INFINITY");
+    assert_eq!(Value::OracleBinaryDouble("6.022".to_string()).to_string(), "6.022d");
+    // Quoted or qualified: names.
+    for sql in [
+        "SELECT s.\"SYSDATE\" q FROM s2_sd s",
+        "SELECT t.binary_double_nan FROM (SELECT 1 binary_double_nan FROM dual) t",
+        "SELECT k.binary_float_nan FROM k",
+        "SELECT t.systimestamp FROM (SELECT 1 systimestamp FROM dual) t",
+        "SELECT t.sessiontimezone FROM (SELECT 'col' sessiontimezone FROM dual) t",
+        "SELECT \"USER\" FROM t",
+    ] {
+        let (expr, _) = first_select_item(sql);
+        assert!(
+            matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)),
+            "{sql}: {expr:?}"
+        );
+    }
+    // A PL/SQL expression reads them the same way.
+    let statements =
+        Parser::parse_sql(&OracleDialect {}, "BEGIN d := SYSDATE; u := USER; END;").unwrap();
+    assert!(!format!("{statements:?}").contains("Identifier(Ident { value: \"SYSDATE\""));
+}
+
+/// The words Oracle AI Database 23ai reserves: `V$RESERVED_WORDS` rows with
+/// `RESERVED` or `RES_SEMI` set (astrm/ora/W0C3/00_reserved).
+const ORACLE_RESERVED_WORDS: [&str; 109] = [
+    "ACCESS", "ADD", "ALL", "ALTER", "AND", "ANY", "AS", "ASC", "AUDIT", "BETWEEN", "BY", "CHAR",
+    "CHECK", "CLUSTER", "COLUMN", "COMMENT", "COMPRESS", "CONNECT", "CREATE", "CURRENT", "DATE",
+    "DECIMAL", "DEFAULT", "DELETE", "DESC", "DISTINCT", "DROP", "ELSE", "EXCEPT", "EXCLUSIVE",
+    "EXISTS", "FILE", "FLOAT", "FOR", "FROM", "GRANT", "GROUP", "HAVING", "IDENTIFIED",
+    "IMMEDIATE", "IN", "INCREMENT", "INDEX", "INITIAL", "INSERT", "INTEGER", "INTERSECT", "INTO",
+    "IS", "LEVEL", "LIKE", "LOCK", "LONG", "MAXEXTENTS", "MINUS", "MLSLABEL", "MODE", "MODIFY",
+    "NOAUDIT", "NOCOMPRESS", "NOT", "NOWAIT", "NULL", "NUMBER", "OF", "OFFLINE", "ON", "ONLINE",
+    "OPTION", "OR", "ORDER", "PCTFREE", "PRIOR", "PUBLIC", "RAW", "RENAME", "RESOURCE", "REVOKE",
+    "ROW", "ROWID", "ROWNUM", "ROWS", "SELECT", "SESSION", "SET", "SHARE", "SIZE", "SMALLINT",
+    "START", "SUCCESSFUL", "SYNONYM", "SYSDATE", "TABLE", "THEN", "TO", "TRIGGER", "UID", "UNION",
+    "UNIQUE", "UPDATE", "USER", "VALIDATE", "VALUES", "VARCHAR", "VARCHAR2", "VIEW", "WHENEVER",
+    "WHERE", "WITH",
+];
+
+fn assert_oracle_refuses(sql: &str, expected: &str) {
+    let error = Parser::parse_sql(&OracleDialect {}, sql)
+        .expect_err(sql)
+        .to_string();
+    assert!(error.contains(expected), "{sql}: {error}");
+}
+
+fn reserved_identifier(word: &str) -> String {
+    format!("ORA-03050: invalid identifier: \"{word}\" is a reserved word")
+}
+
+fn reserved_column_specification(word: &str) -> String {
+    format!("ORA-01747: invalid column specification: \"{word}\"")
+}
+
+/// Every reserved word, in every letter case, refused as a qualified name
+/// part after the first wherever SQL reads one: the select list, WHERE,
+/// ORDER BY, a derived table, a CTE (ORA-03050), or a call (ORA-01747);
+/// `ROWID` reads the pseudocolumn. A write target refuses `ROWID` too, and an
+/// UPDATE target refuses the word unqualified as well. Quoted, each is a
+/// name (W0C3/01, 02 P15, 04, 05).
+#[test]
+fn oracle_reserved_words_are_no_qualified_name_parts() {
+    for word in ORACLE_RESERVED_WORDS {
+        let lower = word.to_ascii_lowercase();
+        let mixed = format!("{}{}", &word[..1], &lower[1..]);
+        for spelling in [word.to_string(), lower, mixed] {
+            let writes = [
+                format!("UPDATE t SET t.{spelling} = 1"),
+                format!("UPDATE t SET {spelling} = 1"),
+                format!("UPDATE t x SET (x.c, x.{spelling}) = (SELECT 1, 2 FROM dual)"),
+                format!("INSERT INTO t (t.{spelling}) VALUES (1)"),
+                format!("MERGE INTO t USING s ON (t.k = s.k) WHEN MATCHED THEN UPDATE SET t.{spelling} = 1"),
+            ];
+            for sql in &writes {
+                assert_oracle_refuses(sql, &reserved_identifier(word));
+            }
+            if word == "ROWID" {
+                for sql in [
+                    format!("SELECT t.{spelling} FROM t"),
+                    format!("SELECT c FROM t WHERE t.{spelling} IS NOT NULL"),
+                ] {
+                    assert_oracle_round_trip(&sql);
+                }
+                continue;
+            }
+            let reads = [
+                format!("SELECT t.{spelling} FROM t"),
+                format!("SELECT c FROM t WHERE t.{spelling} = 1"),
+                format!("SELECT c FROM t ORDER BY t.{spelling}"),
+                format!("SELECT * FROM (SELECT x.y.{spelling} FROM t x) q"),
+                format!("WITH q AS (SELECT t.{spelling} v FROM t) SELECT v FROM q"),
+                format!("SELECT 1 FROM dual UNION ALL SELECT t.{spelling} FROM t"),
+            ];
+            for sql in &reads {
+                assert_oracle_refuses(sql, &reserved_identifier(word));
+            }
+            assert_oracle_refuses(
+                &format!("SELECT s.{spelling}(1) FROM dual"),
+                &reserved_column_specification(word),
+            );
+        }
+        for sql in [
+            format!("SELECT t.\"{word}\" FROM t"),
+            format!("SELECT c FROM t WHERE x.y.\"{word}\" = 1"),
+            format!("UPDATE t SET t.\"{word}\" = 1, \"{word}\" = 2"),
+            format!("INSERT INTO t (t.\"{word}\") VALUES (1)"),
+        ] {
+            assert_oracle_round_trip(&sql);
+        }
+    }
+}
+
+/// The measured positions of a reserved word in a qualified name (FACTS
+/// S1b, A26; W0C/02 Q2, R5, R6; W0C3/02-10).
+#[test]
+fn oracle_reserved_qualified_name_part_positions() {
+    for (sql, word) in [
+        ("SELECT s.sysdate FROM s2_sd s", "SYSDATE"),
+        ("SELECT t.ROWNUM FROM s1_rn t WHERE id = 1", "ROWNUM"),
+        ("SELECT t.level FROM (SELECT 7 \"LEVEL\" FROM dual) t", "LEVEL"),
+        ("SELECT t.user FROM (SELECT 'col' \"USER\" FROM dual) t", "USER"),
+        ("SELECT t.uid FROM (SELECT 7 \"UID\" FROM dual) t", "UID"),
+        ("SELECT w0c3_u.w0c3_t.sysdate FROM w0c3_t", "SYSDATE"),
+        ("SELECT w0c3_u.sysdate.c FROM \"SYSDATE\"", "SYSDATE"),
+        ("SELECT c FROM w0c3_t t WHERE t.sysdate = 1", "SYSDATE"),
+        ("SELECT c FROM w0c3_t t ORDER BY t.uid", "UID"),
+        ("SELECT t . SysDate FROM w0c3_t t", "SYSDATE"),
+        ("SELECT sys.standard.user FROM dual", "USER"),
+        ("SELECT COUNT(*) FROM w0c3_t t GROUP BY t.level", "LEVEL"),
+        ("CREATE INDEX w0c3_i ON w0c3_t (w0c3_t.sysdate)", "SYSDATE"),
+        ("SELECT t.c.sysdate FROM w0c3_t t", "SYSDATE"),
+        ("DELETE FROM w0c3_t t WHERE t.user = 1", "USER"),
+        (
+            "MERGE INTO w0c3_t t USING dual d ON (t.uid = 3) WHEN MATCHED THEN UPDATE SET t.c = 1",
+            "UID",
+        ),
+        ("SELECT t.select FROM w0c3_t t", "SELECT"),
+        ("SELECT t.from FROM w0c3_t t", "FROM"),
+        ("SELECT \"T\".sysdate FROM w0c3_t \"T\"", "SYSDATE"),
+        ("ALTER TABLE w0c3_t ADD CONSTRAINT w0c3_ck CHECK (w0c3_t.sysdate > 0)", "SYSDATE"),
+        ("CREATE VIEW w0c3_v AS SELECT t.comment FROM w0c3_t t", "COMMENT"),
+        ("SELECT dbms_lob.session FROM dual", "SESSION"),
+        ("SELECT system.user.f(1) FROM dual", "USER"),
+        ("SELECT * FROM (SELECT s.sysdate AS v FROM s2_sd s) w0e_wrap", "SYSDATE"),
+        ("WITH w0e_cte AS (SELECT s.sysdate AS v FROM s2_sd s) SELECT * FROM w0e_cte", "SYSDATE"),
+        ("SELECT s.sysdate AS v FROM s2_sd s MINUS SELECT s.sysdate AS v FROM s2_sd s", "SYSDATE"),
+        (
+            "CREATE TABLE w0c3_sink AS SELECT * FROM (SELECT s.sysdate AS v FROM s2_sd s) w0e_src WHERE 1 = 0",
+            "SYSDATE",
+        ),
+        (
+            "CREATE OR REPLACE TRIGGER w0c3_tr9c BEFORE INSERT ON w0c3_t9 FOR EACH ROW \
+             WHEN (new.user > 0) BEGIN NULL; END;",
+            "USER",
+        ),
+        // Write targets, ROWID included, in a PL/SQL unit as well.
+        ("INSERT INTO w0c3_t (w0c3_t.sysdate) VALUES (10)", "SYSDATE"),
+        ("INSERT INTO w0c3_t3 (system.w0c3_t3.sysdate) VALUES (1)", "SYSDATE"),
+        ("INSERT INTO w0c3_t3 (w0c3_t3.rowid) VALUES (1)", "ROWID"),
+        ("UPDATE w0c3_t t SET t.sysdate = 1", "SYSDATE"),
+        ("UPDATE w0c3_t SET sysdate = 1", "SYSDATE"),
+        ("UPDATE w0c3_t SET level = 1", "LEVEL"),
+        ("UPDATE w0c3_t3 t SET (t.sysdate, t.c) = (SELECT 1, 2 FROM dual)", "SYSDATE"),
+        ("UPDATE w0c3_t3 t SET (sysdate) = (SELECT 1 FROM dual)", "SYSDATE"),
+        ("UPDATE w0c3_t3 t SET t.rowid = 1", "ROWID"),
+        ("UPDATE w0c3_t3 SET rowid = 1", "ROWID"),
+        ("UPDATE w0c3_t3 SET select = 1", "SELECT"),
+        ("UPDATE w0c3_t3 SET system.w0c3_t3.sysdate = 1", "SYSDATE"),
+        ("UPDATE \"USER\" SET user.c = 1", "USER"),
+        (
+            "MERGE INTO w0c3_t t USING dual d ON (t.c = 9) WHEN MATCHED THEN UPDATE SET t.sysdate = 1",
+            "SYSDATE",
+        ),
+        (
+            "MERGE INTO \"USER\" t USING dual d ON (1 = 1) WHEN MATCHED THEN UPDATE SET level = 1",
+            "LEVEL",
+        ),
+        ("BEGIN UPDATE w0c3_t10 t SET t.user = 1; END;", "USER"),
+        ("BEGIN UPDATE w0c3_t10 SET level = 1; END;", "LEVEL"),
+        ("BEGIN INSERT INTO w0c3_t10 (w0c3_t10.user) VALUES (1); END;", "USER"),
+    ] {
+        assert_oracle_refuses(sql, &reserved_identifier(word));
+    }
+    for (sql, word) in [
+        ("SELECT system.user(1) FROM dual", "USER"),
+        ("SELECT x.exists(1) FROM dual x", "EXISTS"),
+        ("SELECT x.prior(1) FROM dual x", "PRIOR"),
+        ("SELECT system.level() FROM dual", "LEVEL"),
+        ("SELECT system.select(1) FROM dual", "SELECT"),
+        ("SELECT x.delete(1) FROM dual x", "DELETE"),
+        ("SELECT w0c3_u.sysdate(1) FROM dual", "SYSDATE"),
+        ("SELECT t.c FROM w0c3_t2 t, w0c3_t2 u WHERE t.sysdate(+) = u.c", "SYSDATE"),
+        ("SELECT t.c FROM w0c3_t2 t, w0c3_t2 u WHERE t.sysdate (+) = u.c", "SYSDATE"),
+    ] {
+        assert_oracle_refuses(sql, &reserved_column_specification(word));
+    }
+    // Names Oracle reads (P3c, P4d, P14, P15, P19, M7-M10, T2, T4, F8, F11).
+    for sql in [
+        "SELECT t.\"USER\", t.\"UID\", t.\"LEVEL\", t.\"SYSDATE\", t.\"SELECT\" FROM w0c3_t t",
+        "SELECT t.systimestamp, t.sessiontimezone FROM (SELECT 1 systimestamp, 2 sessiontimezone FROM dual) t",
+        "SELECT COUNT(t.rowid) FROM w0c3_t t",
+        "SELECT \"SYSDATE\".c FROM \"SYSDATE\"",
+        "SELECT c FROM w0c3_u.\"SYSDATE\"",
+        "SELECT t.\"ROWNUM\" FROM w0c3_t t",
+        "SELECT t.c FROM t WHERE t.systimestamp = 2 AND t.sessiontimezone = 3 AND t.dbtimezone = 4 \
+         AND t.connect_by_isleaf = 5 AND t.nextval = 6 AND t.type = 7 AND t.name = 8",
+        "SELECT w0c3_s.nextval FROM dual",
+        "INSERT INTO w0c3_t (w0c3_t.c, w0c3_t.\"SYSDATE\") VALUES (1, 2)",
+        "UPDATE \"USER\" SET \"USER\".c = 1",
+        "INSERT INTO \"USER\" (\"USER\".c) VALUES (1)",
+        "SELECT t.c FROM w0c3_t2 t, w0c3_t2 u WHERE t.\"SYSDATE\"(+) = u.c",
+        "SELECT system.substr('abc', 2) FROM dual",
+    ] {
+        assert_oracle_round_trip(sql);
+    }
+    let (expr, _) = first_select_item("SELECT t.\"LEVEL\" FROM w0c3_t t");
+    assert!(matches!(expr, Expr::CompoundIdentifier(_)), "{expr:?}");
+    // PL/SQL reserves its own words: a record field named SYSDATE, LEVEL,
+    // USER, UID or ROWNUM is read and written in PL/SQL (W0C3/03 L1, L2, L5),
+    // and so is one an embedded SQL statement names, which PL/SQL resolves
+    // before SQL reads the statement (W0C3/09 E1-E3). Whether such a
+    // reference names a PL/SQL variable or a column of a table the statement
+    // reads (W0C3/10 W4, W6: ORA-03050) is decided once its names are
+    // resolved.
+    for sql in [
+        "DECLARE r w0c3_t%ROWTYPE; v NUMBER; BEGIN r.sysdate := 11; v := r.sysdate; END;",
+        "DECLARE r w0c3_t%ROWTYPE; v NUMBER; BEGIN r.level := 1; r.user := 2; r.uid := 3; \
+         r.rownum := 4; v := r.level + r.user + r.uid + r.rownum; END;",
+        "DECLARE r w0c3_t%ROWTYPE; BEGIN r.level := 1; IF r.level = 1 THEN NULL; END IF; END;",
+        "CREATE OR REPLACE TRIGGER w0c3_tr9 AFTER INSERT ON w0c3_t9 FOR EACH ROW \
+         BEGIN INSERT INTO w0c3_log9 VALUES (:new.user); END;",
+        "CREATE OR REPLACE TRIGGER w0c3_tr9b BEFORE INSERT ON w0c3_t9 FOR EACH ROW \
+         BEGIN :new.c := :new.level; END;",
+        "DECLARE r w0c3_t9%ROWTYPE; v NUMBER; BEGIN r.level := 5; SELECT r.level INTO v FROM dual; END;",
+        "BEGIN i := coll.PRIOR(i); n := dbms_lob.session; END;",
+    ] {
+        parse_one(sql);
+    }
+    assert!(matches!(
+        oracle_plsql_expr("r.level + r.user"),
+        Expr::BinaryOp { .. }
+    ));
+    // PostgreSQL reads these words as names.
+    for sql in [
+        "SELECT t.level, t.sysdate, t.uid, t.rownum FROM t",
+        "UPDATE t SET level = 1, sysdate = 2",
+    ] {
+        Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
 }

@@ -381,13 +381,23 @@ impl Parser<'_> {
     }
 
     /// Parse the tail of a two-phase commit command, the `PREPARE` /
-    /// `PREPARED` keyword having been consumed.
+    /// `PREPARED` keyword having been consumed: the global transaction
+    /// identifier, a string constant (PostgreSQL's `Sconst`) written as
+    /// `'gid'`, `E'gid'`, `U&'gid'` (with or without `UESCAPE`) or `$$gid$$`.
+    /// A number, a name, a parameter or an expression is a syntax error.
     pub(super) fn parse_prepared_transaction(
         &self,
         token: AttachedToken,
         action: PreparedTransactionAction,
     ) -> Result<Statement, ParserError> {
-        let gid = self.parse_value()?.value;
+        let next_token = self.next_token();
+        let gid = match next_token.token {
+            BorrowedToken::SingleQuotedString(gid) => gid.into_owned(),
+            BorrowedToken::EscapedStringLiteral(gid)
+            | BorrowedToken::UnicodeStringLiteral(gid) => gid,
+            BorrowedToken::DollarQuotedString(gid) => gid.value,
+            _ => return self.expected("a string constant", next_token),
+        };
         Ok(PreparedTransactionStatement { token, action, gid }.into())
     }
 }

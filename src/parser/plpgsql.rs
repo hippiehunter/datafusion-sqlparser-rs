@@ -65,10 +65,15 @@ impl Parser<'_> {
         &self,
         body: &mut SetExpr,
     ) -> Result<(), ParserError> {
-        if let SetExpr::Select(select) = body {
-            self.parse_procedural_select_into(&mut select.into)?;
+        match body {
+            SetExpr::Select(select) => self.parse_procedural_select_into(&mut select.into),
+            // PL/pgSQL takes INTO wherever the statement writes it. After a
+            // set operation's ORDER BY or LIMIT it is the INTO of the
+            // operation's last SELECT, where it lands when written just
+            // before them, so the target has one place in the tree.
+            SetExpr::SetOperation { right, .. } => self.parse_procedural_query_into(right),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Parse a statement introduced by a PL/pgSQL `<<label>>`.

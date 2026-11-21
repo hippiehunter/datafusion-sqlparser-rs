@@ -95,7 +95,7 @@ pub use self::dml::{
     OracleMultiTableInsertBranch, OracleMultiTableInsertMode, OracleMultiTableInsertTarget,
     OracleRejectLimit, OverridingKind, ReturningClause, Update,
 };
-pub use self::operator::{BinaryOperator, UnaryOperator};
+pub use self::operator::{BinaryOperator, UnaryOperator, VectorDistanceOperator};
 pub use self::pg_query::{
     ColumnTarget, ConflictIndexElement, ConflictInference, GroupBySetQuantifier, ReturningRowAlias,
     ReturningRowVersion, TableFunctionColumnDef, TableFunctionItem, XmlRootStandalone,
@@ -152,7 +152,7 @@ pub use self::trigger::{
 pub use self::value::{
     escape_double_quote_string, escape_quoted_string, AlternativeQuotedString, DateTimeField,
     DollarQuotedString, JsonPredicateType, JsonPredicateUniqueKeyConstraint, NormalizationForm,
-    TrimWhereField, Value, ValueWithSpan,
+    TrimWhereField, Value, ValueWithSpan, ORACLE_FLOAT_INFINITY, ORACLE_FLOAT_NAN,
 };
 
 use crate::ast::helpers::key_value_options::KeyValueOptions;
@@ -788,6 +788,70 @@ impl fmt::Display for QuantifiedPredicateKind {
             QuantifiedPredicateKind::All => write!(f, "ALL"),
             QuantifiedPredicateKind::Any => write!(f, "ANY"),
         }
+    }
+}
+
+/// The quantifier of an Oracle quantified comparison with an expression
+/// list ([`Expr::QuantifiedList`]).
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum ListQuantifier {
+    /// `ANY`: some comparison is true.
+    Any,
+    /// `SOME`, a synonym of `ANY`.
+    Some,
+    /// `ALL`: every comparison is true.
+    All,
+}
+
+impl fmt::Display for ListQuantifier {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            ListQuantifier::Any => "ANY",
+            ListQuantifier::Some => "SOME",
+            ListQuantifier::All => "ALL",
+        })
+    }
+}
+
+/// An Oracle hierarchical-query pseudocolumn
+/// ([`Expr::HierarchicalPseudoColumn`]).
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum HierarchicalPseudoColumn {
+    /// `LEVEL`: the row's depth, 1 for a root.
+    Level,
+    /// `CONNECT_BY_ISLEAF`: 1 when the row has no child, else 0.
+    ConnectByIsLeaf,
+    /// `CONNECT_BY_ISCYCLE`: 1 when the row has a child that is also its
+    /// ancestor, else 0 (`CONNECT BY NOCYCLE` only).
+    ConnectByIsCycle,
+}
+
+impl HierarchicalPseudoColumn {
+    /// The pseudocolumn an unquoted word names, compared case-insensitively.
+    pub fn from_word(word: &str) -> Option<Self> {
+        if word.eq_ignore_ascii_case("LEVEL") {
+            Some(Self::Level)
+        } else if word.eq_ignore_ascii_case("CONNECT_BY_ISLEAF") {
+            Some(Self::ConnectByIsLeaf)
+        } else if word.eq_ignore_ascii_case("CONNECT_BY_ISCYCLE") {
+            Some(Self::ConnectByIsCycle)
+        } else {
+            None
+        }
+    }
+}
+
+impl fmt::Display for HierarchicalPseudoColumn {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            HierarchicalPseudoColumn::Level => "LEVEL",
+            HierarchicalPseudoColumn::ConnectByIsLeaf => "CONNECT_BY_ISLEAF",
+            HierarchicalPseudoColumn::ConnectByIsCycle => "CONNECT_BY_ISCYCLE",
+        })
     }
 }
 
@@ -1547,8 +1611,37 @@ pub enum Expr {
     /// ```
     ///
     OuterJoin(Box<Expr>),
-    /// A reference to the prior level in a CONNECT BY clause.
+    /// `PRIOR expr`: the operand evaluated on the parent row of a
+    /// hierarchical query. Oracle accepts it in the select list, `WHERE`
+    /// and `ORDER BY` as well as in `CONNECT BY`.
     Prior(Box<Expr>),
+    /// Oracle's `CONNECT_BY_ROOT expr`: the operand evaluated on the root row
+    /// of the current row's hierarchy. It binds as tightly as `PRIOR`
+    /// (`CONNECT_BY_ROOT a || b` is `(CONNECT_BY_ROOT a) || b`) and may carry
+    /// an alias like any select-list expression.
+    ConnectByRoot {
+        expr: Box<Expr>,
+        /// The `CONNECT_BY_ROOT` keyword, so the expression's span covers it.
+        operator_token: AttachedToken,
+    },
+    /// An Oracle hierarchical-query pseudocolumn written unquoted and
+    /// unqualified: `LEVEL`, `CONNECT_BY_ISLEAF` or `CONNECT_BY_ISCYCLE`.
+    /// It is the pseudocolumn even where a column of that name is in scope;
+    /// a quoted or qualified spelling is an ordinary identifier.
+    HierarchicalPseudoColumn {
+        pseudocolumn: HierarchicalPseudoColumn,
+        token: AttachedToken,
+    },
+    /// Oracle's quantified comparison with an expression list:
+    /// `expr op ANY | SOME | ALL (e1, e2, ...)`. The list has at least one
+    /// element, and one element is still a list (`3 = ANY (1 + 2)`); a
+    /// subquery operand is [`Expr::AnyOp`] / [`Expr::AllOp`] instead.
+    QuantifiedList {
+        left: Box<Expr>,
+        compare_op: BinaryOperator,
+        quantifier: ListQuantifier,
+        list: Vec<Expr>,
+    },
     /// A lambda function.
     ///
     /// Syntax:
@@ -2635,6 +2728,18 @@ impl fmt::Display for Expr {
                 write!(f, "{expr} (+)")
             }
             Expr::Prior(expr) => write!(f, "PRIOR {expr}"),
+            Expr::ConnectByRoot { expr, .. } => write!(f, "CONNECT_BY_ROOT {expr}"),
+            Expr::HierarchicalPseudoColumn { pseudocolumn, .. } => write!(f, "{pseudocolumn}"),
+            Expr::QuantifiedList {
+                left,
+                compare_op,
+                quantifier,
+                list,
+            } => write!(
+                f,
+                "{left} {compare_op} {quantifier} ({})",
+                display_comma_separated(list)
+            ),
             Expr::Lambda(lambda) => write!(f, "{lambda}"),
             Expr::MemberOf(member_of) => write!(f, "{member_of}"),
             Expr::OracleMemberOf {
@@ -14535,6 +14640,10 @@ pub enum FunctionArgExpr {
     /// A query written without enclosing parentheses, as accepted by
     /// `JSON_ARRAY(SELECT ...)`.
     Query(Box<Query>),
+    /// A keyword in a keyword position of Oracle's `TO_VECTOR`, `VECTOR`
+    /// and `VECTOR_DISTANCE` arguments. It is a keyword even where a column
+    /// of the same name is in scope.
+    OracleVectorKeyword(OracleVectorKeyword),
 }
 
 impl From<Expr> for FunctionArgExpr {
@@ -14554,6 +14663,7 @@ impl fmt::Display for FunctionArgExpr {
             FunctionArgExpr::QualifiedWildcard(prefix) => write!(f, "{prefix}.*"),
             FunctionArgExpr::Wildcard => f.write_str("*"),
             FunctionArgExpr::Query(query) => write!(f, "{query}"),
+            FunctionArgExpr::OracleVectorKeyword(keyword) => write!(f, "{keyword}"),
         }
     }
 }
@@ -18477,6 +18587,104 @@ impl Display for VectorFormat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self { Self::Dense => "DENSE", Self::Sparse => "SPARSE" })
     }
+}
+
+/// The element format of an Oracle vector, as `TO_VECTOR` and `VECTOR`
+/// take it.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum VectorElementFormat {
+    Int8,
+    Float32,
+    Float64,
+    Binary,
+}
+
+impl Display for VectorElementFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Int8 => "INT8",
+            Self::Float32 => "FLOAT32",
+            Self::Float64 => "FLOAT64",
+            Self::Binary => "BINARY",
+        })
+    }
+}
+
+/// An Oracle `VECTOR_DISTANCE` metric.
+///
+/// <https://docs.oracle.com/en/database/oracle/oracle-database/23/sqlrf/vector_distance.html>
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum VectorDistanceMetric {
+    Cosine,
+    Dot,
+    Euclidean,
+    EuclideanSquared,
+    /// `L2_SQUARED`, Oracle's other spelling of `EUCLIDEAN_SQUARED`.
+    L2Squared,
+    Manhattan,
+    Hamming,
+    Jaccard,
+}
+
+impl Display for VectorDistanceMetric {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Cosine => "COSINE",
+            Self::Dot => "DOT",
+            Self::Euclidean => "EUCLIDEAN",
+            Self::EuclideanSquared => "EUCLIDEAN_SQUARED",
+            Self::L2Squared => "L2_SQUARED",
+            Self::Manhattan => "MANHATTAN",
+            Self::Hamming => "HAMMING",
+            Self::Jaccard => "JACCARD",
+        })
+    }
+}
+
+/// A keyword argument of Oracle's vector functions
+/// ([`FunctionArgExpr::OracleVectorKeyword`]):
+///
+/// - `TO_VECTOR(expr [, dimensions [, element format [, storage]]])` and the
+///   `VECTOR(...)` constructor take the element format and the storage as
+///   keywords; the dimension count is a number or `*`, and `*` in the
+///   dimension count or element format position leaves it unconstrained
+///   ([`OracleVectorKeyword::Unconstrained`]);
+/// - `VECTOR_DISTANCE(expr, expr [, metric])` takes the metric as a keyword.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum OracleVectorKeyword {
+    ElementFormat(VectorElementFormat),
+    Storage(VectorFormat),
+    Metric(VectorDistanceMetric),
+    /// `*`: any dimension count or any element format, by the position it
+    /// is written in.
+    Unconstrained(VectorUnconstrainedPosition),
+}
+
+impl Display for OracleVectorKeyword {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ElementFormat(format) => write!(f, "{format}"),
+            Self::Storage(storage) => write!(f, "{storage}"),
+            Self::Metric(metric) => write!(f, "{metric}"),
+            Self::Unconstrained(_) => f.write_str("*"),
+        }
+    }
+}
+
+/// The argument of `TO_VECTOR` / `VECTOR` an `*`
+/// ([`OracleVectorKeyword::Unconstrained`]) is written as.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum VectorUnconstrainedPosition {
+    DimensionCount,
+    ElementFormat,
 }
 
 /// PostgreSQL JSON function RETURNING clause

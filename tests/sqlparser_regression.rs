@@ -17,7 +17,7 @@
 
 #![warn(clippy::all)]
 
-use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::dialect::{Dialect, OracleDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
 
 macro_rules! tpch_tests {
@@ -60,4 +60,42 @@ tpch_tests! {
     tpch_20: 20,
     tpch_21: 21,
     tpch_22: 22,
+}
+
+/// Display fidelity over the TPC-H corpus: each query's printed text parses
+/// back to the same tree under PostgreSQL, and under Oracle for the queries
+/// Oracle's grammar reads.
+#[test]
+fn tpch_queries_round_trip_in_postgres_and_oracle() {
+    let dialects: [&dyn Dialect; 2] = [&PostgreSqlDialect {}, &OracleDialect {}];
+    let mut failures = vec![];
+    for (index, sql) in QUERIES.iter().enumerate() {
+        for dialect in dialects {
+            let Ok(statements) = Parser::parse_sql(dialect, sql) else {
+                assert!(
+                    !dialect.is::<PostgreSqlDialect>(),
+                    "TPC-H {} does not parse under PostgreSQL",
+                    index + 1
+                );
+                continue;
+            };
+            let printed = statements
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ");
+            match Parser::parse_sql(dialect, &printed) {
+                Ok(reparsed) if reparsed == statements => {}
+                Ok(_) => failures.push(format!(
+                    "TPC-H {} under {dialect:?}: printing changed the tree\n  {printed}",
+                    index + 1
+                )),
+                Err(error) => failures.push(format!(
+                    "TPC-H {} under {dialect:?}: printed text does not parse: {error}\n  {printed}",
+                    index + 1
+                )),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }

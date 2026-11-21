@@ -23,7 +23,7 @@
 //! Reference: <https://www.postgresql.org/docs/18/functions-json.html>
 
 #[cfg(not(feature = "std"))]
-use alloc::{vec, vec::Vec};
+use alloc::{format, vec, vec::Vec};
 
 use super::{Parser, ParserError};
 use crate::{
@@ -32,9 +32,10 @@ use crate::{
         FunctionArg, FunctionArgExpr, Ident,
         FunctionArgumentClause, FunctionArgumentList, JsonEncoding, JsonFormatClause,
         JsonFormattedExpr, JsonOnBehavior, JsonQueryWrapper, JsonQuotesBehavior, JsonQuotesClause,
-        JsonReturningClause, JsonScalarNullPolicy, ObjectName, SqlJsonTable, SqlJsonTableColumn,
-        SqlJsonTableExistsColumn, SqlJsonTableNestedColumn, SqlJsonTableRegularColumn, TableFactor,
-        Value, VectorFormat,
+        JsonReturningClause, JsonScalarNullPolicy, ObjectName, OracleVectorKeyword, SqlJsonTable,
+        SqlJsonTableColumn, SqlJsonTableExistsColumn, SqlJsonTableNestedColumn,
+        SqlJsonTableRegularColumn, TableFactor, Value, VectorDistanceMetric, VectorElementFormat,
+        VectorFormat, VectorUnconstrainedPosition,
     },
     dialect::OracleDialect,
     keywords::Keyword,
@@ -53,6 +54,24 @@ const ORACLE_CONVERSION_ERROR_FUNCTIONS: &[&str] = &[
     "TO_DSINTERVAL",
     "TO_YMINTERVAL",
 ];
+
+/// An Oracle vector function whose arguments after the first include
+/// keywords ([`Parser::parse_oracle_vector_function_arguments`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OracleVectorFunction {
+    /// `TO_VECTOR`, or the `VECTOR` constructor.
+    Constructor,
+    /// `VECTOR_DISTANCE`.
+    Distance,
+}
+
+/// Whether `name` names one of Oracle's vector functions with keyword
+/// arguments: `TO_VECTOR`, the `VECTOR` constructor or `VECTOR_DISTANCE`.
+pub(super) fn is_oracle_vector_function_name(name: &str) -> bool {
+    ["TO_VECTOR", "VECTOR", "VECTOR_DISTANCE"]
+        .iter()
+        .any(|function| name.eq_ignore_ascii_case(function))
+}
 
 /// Oracle functions whose first argument is `<expr> AS <data type>`.
 const ORACLE_TYPED_ARGUMENT_FUNCTIONS: &[&str] = &["VALIDATE_CONVERSION", "XMLCAST"];
@@ -224,6 +243,168 @@ impl Parser<'_> {
             clauses,
             close_paren_token: AttachedToken::from(close_paren),
         })
+    }
+
+    /// The Oracle vector function an unquoted, unqualified name calls, whose
+    /// arguments after the first are keywords or type specifications rather
+    /// than expressions.
+    pub(super) fn oracle_vector_function(&self, name: &ObjectName) -> Option<OracleVectorFunction> {
+        if !self.dialect.is::<OracleDialect>() {
+            return None;
+        }
+        let [part] = name.0.as_slice() else {
+            return None;
+        };
+        let ident = part.as_ident()?;
+        if ident.quote_style.is_some() || !is_oracle_vector_function_name(&ident.value) {
+            return None;
+        }
+        if ident.value.eq_ignore_ascii_case("VECTOR_DISTANCE") {
+            Some(OracleVectorFunction::Distance)
+        } else {
+            Some(OracleVectorFunction::Constructor)
+        }
+    }
+
+    /// The arguments of `TO_VECTOR` / `VECTOR` and of `VECTOR_DISTANCE`, after
+    /// the opening parenthesis:
+    ///
+    /// - `TO_VECTOR(expr [, dimensions [, element format [, storage]]])`: the
+    ///   dimension count is an unsigned integer or `*`, the element format
+    ///   `INT8`, `FLOAT32`, `FLOAT64`, `BINARY` or `*`, the storage `DENSE` or
+    ///   `SPARSE`;
+    /// - `VECTOR_DISTANCE(expr, expr [, metric])`.
+    ///
+    /// The keywords are keywords wherever they are written unquoted, even
+    /// where a column of the same name is in scope; a quoted name, a string
+    /// or an expression in a keyword position is refused as Oracle refuses it.
+    pub(super) fn parse_oracle_vector_function_arguments(
+        &self,
+        function: OracleVectorFunction,
+    ) -> Result<FunctionArgumentList, ParserError> {
+        let mut args = vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(self.parse_expr()?))];
+        match function {
+            OracleVectorFunction::Constructor => {
+                if self.consume_token(&BorrowedToken::Comma) {
+                    args.push(FunctionArg::Unnamed(self.parse_oracle_vector_dimension_count()?));
+                    if self.consume_token(&BorrowedToken::Comma) {
+                        args.push(FunctionArg::Unnamed(
+                            self.parse_oracle_vector_element_format()?,
+                        ));
+                        if self.consume_token(&BorrowedToken::Comma) {
+                            args.push(FunctionArg::Unnamed(self.parse_oracle_vector_storage()?));
+                        }
+                    }
+                }
+            }
+            OracleVectorFunction::Distance => {
+                self.expect_token(&BorrowedToken::Comma)?;
+                args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(self.parse_expr()?)));
+                if self.consume_token(&BorrowedToken::Comma) {
+                    args.push(FunctionArg::Unnamed(self.parse_oracle_vector_metric()?));
+                }
+            }
+        }
+        let close_paren = self.expect_token(&BorrowedToken::RParen)?;
+        Ok(FunctionArgumentList {
+            duplicate_treatment: None,
+            args,
+            clauses: vec![],
+            close_paren_token: AttachedToken::from(close_paren),
+        })
+    }
+
+    fn parse_oracle_vector_dimension_count(&self) -> Result<FunctionArgExpr, ParserError> {
+        if self.consume_token(&BorrowedToken::Mul) {
+            return Ok(FunctionArgExpr::OracleVectorKeyword(
+                OracleVectorKeyword::Unconstrained(VectorUnconstrainedPosition::DimensionCount),
+            ));
+        }
+        if matches!(self.peek_token_ref().token, BorrowedToken::Number(_, _)) {
+            return Ok(FunctionArgExpr::Expr(Expr::Value(self.parse_number_value()?)));
+        }
+        Err(ParserError::ParserError(format!(
+            "ORA-51800: Invalid syntax for VECTOR type specification{}",
+            self.peek_token_ref().span.start
+        )))
+    }
+
+    fn parse_oracle_vector_element_format(&self) -> Result<FunctionArgExpr, ParserError> {
+        if self.consume_token(&BorrowedToken::Mul) {
+            return Ok(FunctionArgExpr::OracleVectorKeyword(
+                OracleVectorKeyword::Unconstrained(VectorUnconstrainedPosition::ElementFormat),
+            ));
+        }
+        let format = self.parse_oracle_vector_keyword(|word| match word {
+            "INT8" => Some(VectorElementFormat::Int8),
+            "FLOAT32" => Some(VectorElementFormat::Float32),
+            "FLOAT64" => Some(VectorElementFormat::Float64),
+            "BINARY" => Some(VectorElementFormat::Binary),
+            _ => None,
+        });
+        match format {
+            Some(format) => Ok(FunctionArgExpr::OracleVectorKeyword(
+                OracleVectorKeyword::ElementFormat(format),
+            )),
+            None => Err(ParserError::ParserError(format!(
+                "ORA-51802: Invalid VECTOR type specification. Invalid dimension format{}",
+                self.peek_token_ref().span.start
+            ))),
+        }
+    }
+
+    fn parse_oracle_vector_storage(&self) -> Result<FunctionArgExpr, ParserError> {
+        let storage = self.parse_oracle_vector_keyword(|word| match word {
+            "DENSE" => Some(VectorFormat::Dense),
+            "SPARSE" => Some(VectorFormat::Sparse),
+            _ => None,
+        });
+        match storage {
+            Some(storage) => Ok(FunctionArgExpr::OracleVectorKeyword(
+                OracleVectorKeyword::Storage(storage),
+            )),
+            None => Err(ParserError::ParserError(format!(
+                "ORA-51802: Invalid VECTOR type specification{}",
+                self.peek_token_ref().span.start
+            ))),
+        }
+    }
+
+    fn parse_oracle_vector_metric(&self) -> Result<FunctionArgExpr, ParserError> {
+        let metric = self.parse_oracle_vector_keyword(|word| match word {
+            "COSINE" => Some(VectorDistanceMetric::Cosine),
+            "DOT" => Some(VectorDistanceMetric::Dot),
+            "EUCLIDEAN" => Some(VectorDistanceMetric::Euclidean),
+            "EUCLIDEAN_SQUARED" => Some(VectorDistanceMetric::EuclideanSquared),
+            "L2_SQUARED" => Some(VectorDistanceMetric::L2Squared),
+            "MANHATTAN" => Some(VectorDistanceMetric::Manhattan),
+            "HAMMING" => Some(VectorDistanceMetric::Hamming),
+            "JACCARD" => Some(VectorDistanceMetric::Jaccard),
+            _ => None,
+        });
+        match metric {
+            Some(metric) => Ok(FunctionArgExpr::OracleVectorKeyword(
+                OracleVectorKeyword::Metric(metric),
+            )),
+            None => Err(ParserError::ParserError(format!(
+                "ORA-00909: invalid number of arguments{}",
+                self.peek_token_ref().span.start
+            ))),
+        }
+    }
+
+    /// Consume the next token when it is an unquoted word `keyword` reads,
+    /// upper-cased, as one of its keywords.
+    fn parse_oracle_vector_keyword<T>(&self, keyword: impl Fn(&str) -> Option<T>) -> Option<T> {
+        let BorrowedToken::Word(word) = &self.peek_token_ref().token else {
+            return None;
+        };
+        if word.quote_style.is_some() {
+            return None;
+        }
+        let keyword = keyword(word.value.to_ascii_uppercase().as_str())?;
+        self.advance_token();
+        Some(keyword)
     }
 
     pub(super) fn is_oracle_special_function(&self, name: &ObjectName) -> bool {

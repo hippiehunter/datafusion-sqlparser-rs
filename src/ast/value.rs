@@ -125,9 +125,13 @@ pub enum Value {
     // Value::Number This might help if you your tests pass locally
     // but fail on CI with the `--all-features` flag enabled
     Number(BigDecimal, bool),
-    /// Oracle binary single-precision floating-point literal (`1.25f`).
+    /// Oracle binary single-precision floating-point literal (`1.25f`), or
+    /// the constant `BINARY_FLOAT_NAN` (`"NaN"`) or `BINARY_FLOAT_INFINITY`
+    /// (`"Infinity"`).
     OracleBinaryFloat(String),
-    /// Oracle binary double-precision floating-point literal (`6.022d`).
+    /// Oracle binary double-precision floating-point literal (`6.022d`), or
+    /// the constant `BINARY_DOUBLE_NAN` (`"NaN"`) or `BINARY_DOUBLE_INFINITY`
+    /// (`"Infinity"`).
     OracleBinaryDouble(String),
     /// 'string value'
     SingleQuotedString(String),
@@ -200,12 +204,30 @@ impl fmt::Display for ValueWithSpan {
     }
 }
 
+/// The text of [`Value::OracleBinaryFloat`] and [`Value::OracleBinaryDouble`]
+/// for Oracle's not-a-number constants, `BINARY_FLOAT_NAN` and
+/// `BINARY_DOUBLE_NAN`.
+pub const ORACLE_FLOAT_NAN: &str = "NaN";
+
+/// The text of [`Value::OracleBinaryFloat`] and [`Value::OracleBinaryDouble`]
+/// for Oracle's infinity constants, `BINARY_FLOAT_INFINITY` and
+/// `BINARY_DOUBLE_INFINITY`.
+pub const ORACLE_FLOAT_INFINITY: &str = "Infinity";
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Value::Number(v, l) => write!(f, "{}{long}", v, long = if *l { "L" } else { "" }),
-            Value::OracleBinaryFloat(v) => write!(f, "{v}f"),
-            Value::OracleBinaryDouble(v) => write!(f, "{v}d"),
+            Value::OracleBinaryFloat(v) => match v.as_str() {
+                ORACLE_FLOAT_NAN => f.write_str("BINARY_FLOAT_NAN"),
+                ORACLE_FLOAT_INFINITY => f.write_str("BINARY_FLOAT_INFINITY"),
+                _ => write!(f, "{v}f"),
+            },
+            Value::OracleBinaryDouble(v) => match v.as_str() {
+                ORACLE_FLOAT_NAN => f.write_str("BINARY_DOUBLE_NAN"),
+                ORACLE_FLOAT_INFINITY => f.write_str("BINARY_DOUBLE_INFINITY"),
+                _ => write!(f, "{v}d"),
+            },
             Value::DoubleQuotedString(v) => write!(f, "\"{}\"", escape_double_quote_string(v)),
             Value::SingleQuotedString(v) => write!(f, "'{}'", escape_single_quote_string(v)),
             Value::DollarQuotedString(v) => write!(f, "{v}"),

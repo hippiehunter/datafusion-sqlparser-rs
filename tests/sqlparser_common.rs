@@ -7753,6 +7753,54 @@ fn parse_union_except_intersect_minus() {
     dialects.verified_stmt("SELECT 1 MINUS DISTINCT SELECT 1");
 }
 
+/// A set operation prints the parentheses its shape needs under both the
+/// standard precedence (INTERSECT first) and Oracle's (one precedence, left
+/// to right), and parentheses that only group a set operation leave no
+/// wrapper in the tree.
+#[test]
+fn set_operation_display_parenthesizes_its_shape() {
+    for (sql, canonical) in [
+        (
+            "SELECT 1 UNION SELECT 2 INTERSECT SELECT 3",
+            "SELECT 1 UNION (SELECT 2 INTERSECT SELECT 3)",
+        ),
+        (
+            "(SELECT 1 UNION SELECT 2) INTERSECT SELECT 3",
+            "(SELECT 1 UNION SELECT 2) INTERSECT SELECT 3",
+        ),
+        (
+            "(SELECT 1 EXCEPT SELECT 2) INTERSECT ALL SELECT 3",
+            "(SELECT 1 EXCEPT SELECT 2) INTERSECT ALL SELECT 3",
+        ),
+        (
+            "SELECT 1 EXCEPT SELECT 2 UNION SELECT 3",
+            "SELECT 1 EXCEPT SELECT 2 UNION SELECT 3",
+        ),
+        (
+            "SELECT 1 EXCEPT (SELECT 2 UNION SELECT 3)",
+            "SELECT 1 EXCEPT (SELECT 2 UNION SELECT 3)",
+        ),
+        (
+            "(SELECT 1 UNION ALL SELECT 2) UNION SELECT 3",
+            "SELECT 1 UNION ALL SELECT 2 UNION SELECT 3",
+        ),
+        (
+            "SELECT 1 INTERSECT SELECT 2 INTERSECT SELECT 3",
+            "SELECT 1 INTERSECT SELECT 2 INTERSECT SELECT 3",
+        ),
+        (
+            "SELECT 1 INTERSECT (SELECT 2 INTERSECT SELECT 3)",
+            "SELECT 1 INTERSECT (SELECT 2 INTERSECT SELECT 3)",
+        ),
+        (
+            "(SELECT * FROM new EXCEPT SELECT * FROM old) UNION ALL (SELECT * FROM old EXCEPT SELECT * FROM new) ORDER BY 1",
+            "SELECT * FROM new EXCEPT SELECT * FROM old UNION ALL (SELECT * FROM old EXCEPT SELECT * FROM new) ORDER BY 1",
+        ),
+    ] {
+        one_statement_parses_to(sql, canonical);
+    }
+}
+
 #[test]
 fn parse_values() {
     verified_stmt("SELECT * FROM (VALUES (1), (2), (3))");

@@ -14,18 +14,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::ast::{AstBox, BinaryOperator, Expr};
+use crate::ast::{AstBox, BinaryOperator, Expr, VectorDistanceOperator};
 use crate::dialect::Dialect;
 use crate::dialect::Precedence;
 use crate::keywords::{self, Keyword};
 use crate::parser::{Parser, ParserError};
-use crate::tokenizer::{BorrowedToken, Word};
+use crate::tokenizer::{BorrowedToken, Location, Word};
 
 #[cfg(not(feature = "std"))]
-use alloc::{
-    borrow::ToOwned,
-    string::{String, ToString},
-};
+use alloc::{borrow::ToOwned, format, string::String};
 
 /// A dialect for Oracle AI Database.
 /// Oracle grammar extensions are represented directly in the parser and AST.
@@ -135,7 +132,13 @@ impl Dialect for OracleDialect {
 
     fn get_next_precedence(&self, parser: &Parser) -> Option<Result<u8, ParserError>> {
         if exponent_follows(parser) {
+            if !parser.in_plsql_expression() {
+                return Some(Err(sql_exponent_error(parser)));
+            }
             return Some(Ok(EXPONENT_PRECEDENCE));
+        }
+        if vector_distance_operator(&parser.peek_token_ref().token).is_some() {
+            return Some(Ok(self.prec_value(Precedence::Pipe)));
         }
         match (
             &parser.peek_token_ref().token,
@@ -167,29 +170,41 @@ impl Dialect for OracleDialect {
         }
     }
 
-    /// PL/SQL's exponentiation `a ** b`, the binary operator `**`
-    /// ([`BinaryOperator::Custom`]). It binds tighter than unary minus and
-    /// `*` (`-2**2` is `-4`, `2*3**2` is `18`), takes no signed exponent
-    /// (`2**-1`) and does not chain (`2**3**2`). SQL has no such operator:
-    /// a statement's planner refuses it.
+    /// Two infix operators of Oracle's own:
+    ///
+    /// - PL/SQL's exponentiation `a ** b` ([`BinaryOperator::PlSqlExponent`]),
+    ///   read only in a PL/SQL expression. It binds tighter than unary minus
+    ///   and `*` (`-2**2` is `-4`, `2*3**2` is `18`), takes no signed exponent
+    ///   (`2**-1`) and does not chain (`2**3**2`). An SQL expression, even
+    ///   one inside a PL/SQL unit, has no such operator: ORA-00936.
+    /// - the vector distance operators `<->`, `<=>` and `<#>`
+    ///   ([`BinaryOperator::VectorDistance`]): `VECTOR_DISTANCE` with the
+    ///   metric EUCLIDEAN, COSINE or DOT. They bind looser than `+`, `*` and
+    ///   `||` and tighter than the comparisons.
     fn parse_infix(
         &self,
         parser: &Parser,
         expr: &Expr,
         precedence: u8,
     ) -> Option<Result<Expr, ParserError>> {
-        if !exponent_follows(parser) {
-            return None;
+        if exponent_follows(parser) {
+            if !parser.in_plsql_expression() {
+                return Some(Err(sql_exponent_error(parser)));
+            }
+            return Some(parse_exponent(parser, expr, precedence));
         }
-        Some(parse_exponent(parser, expr, precedence))
+        let operator = vector_distance_operator(&parser.peek_token_ref().token)?;
+        parser.advance_token();
+        Some(parser.parse_subexpr(precedence).map(|right| Expr::BinaryOp {
+            left: AstBox::new(expr.clone()),
+            op: BinaryOperator::VectorDistance(operator),
+            right: AstBox::new(right),
+        }))
     }
 }
 
 /// The precedence of `**`, above unary minus and `*` and below `::`.
 const EXPONENT_PRECEDENCE: u8 = 45;
-
-/// PL/SQL's exponentiation operator.
-pub const EXPONENT_OPERATOR: &str = "**";
 
 /// Whether the next two tokens are `*` `*` written as one `**`.
 fn exponent_follows(parser: &Parser) -> bool {
@@ -198,6 +213,81 @@ fn exponent_follows(parser: &Parser) -> bool {
     first.token == BorrowedToken::Mul
         && second.token == BorrowedToken::Mul
         && first.span.end == second.span.start
+}
+
+/// `**` in an SQL expression: Oracle reads no operator there and reports the
+/// operand it is missing.
+fn sql_exponent_error(parser: &Parser) -> ParserError {
+    ParserError::ParserError(format!(
+        "ORA-00936: missing expression{}",
+        parser.peek_nth_token_ref(1).span.start
+    ))
+}
+
+/// The words Oracle's SQL reserves: the rows of `V$RESERVED_WORDS` marked
+/// `RESERVED` or `RES_SEMI` (Oracle AI Database 23ai), in byte order. Written
+/// unquoted, none of them names a column, an attribute or a package member
+/// (W0C3/01: every one of them qualified, `t.word`, is ORA-03050, except
+/// `ROWID`, which reads the pseudocolumn).
+const RESERVED_WORDS: [&str; 109] = [
+    "ACCESS", "ADD", "ALL", "ALTER", "AND", "ANY", "AS", "ASC", "AUDIT", "BETWEEN", "BY", "CHAR",
+    "CHECK", "CLUSTER", "COLUMN", "COMMENT", "COMPRESS", "CONNECT", "CREATE", "CURRENT", "DATE",
+    "DECIMAL", "DEFAULT", "DELETE", "DESC", "DISTINCT", "DROP", "ELSE", "EXCEPT", "EXCLUSIVE",
+    "EXISTS", "FILE", "FLOAT", "FOR", "FROM", "GRANT", "GROUP", "HAVING", "IDENTIFIED",
+    "IMMEDIATE", "IN", "INCREMENT", "INDEX", "INITIAL", "INSERT", "INTEGER", "INTERSECT", "INTO",
+    "IS", "LEVEL", "LIKE", "LOCK", "LONG", "MAXEXTENTS", "MINUS", "MLSLABEL", "MODE", "MODIFY",
+    "NOAUDIT", "NOCOMPRESS", "NOT", "NOWAIT", "NULL", "NUMBER", "OF", "OFFLINE", "ON", "ONLINE",
+    "OPTION", "OR", "ORDER", "PCTFREE", "PRIOR", "PUBLIC", "RAW", "RENAME", "RESOURCE", "REVOKE",
+    "ROW", "ROWID", "ROWNUM", "ROWS", "SELECT", "SESSION", "SET", "SHARE", "SIZE", "SMALLINT",
+    "START", "SUCCESSFUL", "SYNONYM", "SYSDATE", "TABLE", "THEN", "TO", "TRIGGER", "UID", "UNION",
+    "UNIQUE", "UPDATE", "USER", "VALIDATE", "VALUES", "VARCHAR", "VARCHAR2", "VIEW", "WHENEVER",
+    "WHERE", "WITH",
+];
+
+/// Whether a name part spelled `value` and quoted with `quote_style` is one
+/// of Oracle's [`RESERVED_WORDS`]: written unquoted, in any letter case.
+pub(crate) fn is_oracle_reserved_word(value: &str, quote_style: Option<char>) -> bool {
+    quote_style.is_none()
+        && RESERVED_WORDS
+            .binary_search_by(|reserved| {
+                reserved
+                    .bytes()
+                    .cmp(value.bytes().map(|byte| byte.to_ascii_uppercase()))
+            })
+            .is_ok()
+}
+
+/// A reserved word written where Oracle reads a column, attribute or member
+/// name: ORA-03050, naming the word as Oracle folds it.
+pub(crate) fn oracle_reserved_identifier_error(value: &str, location: Location) -> ParserError {
+    ParserError::ParserError(format!(
+        "ORA-03050: invalid identifier: \"{}\" is a reserved word{location}",
+        value.to_ascii_uppercase()
+    ))
+}
+
+/// A reserved word written as a qualified name part that a parenthesis
+/// follows (`s.user(1)`, `t.sysdate(+)`): ORA-01747.
+pub(crate) fn oracle_reserved_column_specification_error(
+    value: &str,
+    location: Location,
+) -> ParserError {
+    ParserError::ParserError(format!(
+        "ORA-01747: invalid column specification: \"{}\"{location}",
+        value.to_ascii_uppercase()
+    ))
+}
+
+/// The vector distance operator a token spells.
+fn vector_distance_operator(token: &BorrowedToken) -> Option<VectorDistanceOperator> {
+    match token {
+        BorrowedToken::TwoWayArrow => Some(VectorDistanceOperator::Euclidean),
+        BorrowedToken::Spaceship => Some(VectorDistanceOperator::Cosine),
+        BorrowedToken::CustomBinaryOperator(operator) if operator == "<#>" => {
+            Some(VectorDistanceOperator::Dot)
+        }
+        _ => None,
+    }
 }
 
 fn parse_exponent(parser: &Parser, base: &Expr, precedence: u8) -> Result<Expr, ParserError> {
@@ -218,7 +308,7 @@ fn parse_exponent(parser: &Parser, base: &Expr, precedence: u8) -> Result<Expr, 
     }
     Ok(Expr::BinaryOp {
         left: AstBox::new(base.clone()),
-        op: BinaryOperator::Custom(EXPONENT_OPERATOR.to_string()),
+        op: BinaryOperator::PlSqlExponent,
         right: AstBox::new(exponent),
     })
 }

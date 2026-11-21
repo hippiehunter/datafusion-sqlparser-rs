@@ -104,10 +104,14 @@ pub enum SetExpr {
         select: Box<Select>,
         model: OracleModelClause,
     },
-    /// Parenthesized SELECT subquery, which may include more set operations
-    /// in its body and an optional ORDER BY / LIMIT.
+    /// Parenthesized query. A parenthesized set operation with no clauses of
+    /// its own (no `WITH`, `ORDER BY`, `LIMIT`, `FETCH`, locking or `FOR`
+    /// clause) is not one: the parentheses only group it, and it is the
+    /// [`SetExpr::SetOperation`] itself.
     Query(Box<Query>),
-    /// UNION/EXCEPT/INTERSECT of two queries
+    /// UNION/EXCEPT/INTERSECT/MINUS of two queries. Under the Oracle dialect
+    /// every set operator binds equally and associates to the left; under
+    /// the others `INTERSECT` binds tighter than the rest.
     SetOperation {
         op: SetOperator,
         set_quantifier: SetQuantifier,
@@ -154,7 +158,11 @@ impl fmt::Display for SetExpr {
                 op,
                 set_quantifier,
             } => {
-                left.fmt(f)?;
+                SetOperand {
+                    operand: left,
+                    parenthesized: left_set_operand_needs_parentheses(op, left),
+                }
+                .fmt(f)?;
                 SpaceOrNewline.fmt(f)?;
                 op.fmt(f)?;
                 match set_quantifier {
@@ -169,11 +177,58 @@ impl fmt::Display for SetExpr {
                     SetQuantifier::None => {}
                 }
                 SpaceOrNewline.fmt(f)?;
-                right.fmt(f)?;
-                Ok(())
+                SetOperand {
+                    operand: right,
+                    parenthesized: matches!(right.as_ref(), SetExpr::SetOperation { .. }),
+                }
+                .fmt(f)
             }
         }
     }
+}
+
+/// One operand of a set operation as it is printed.
+///
+/// The parser reads `( <set operation> )` with no query clauses of its own
+/// back into the bare set operation, so the parentheses that group set
+/// operations belong to the tree's shape and the printer writes them. The
+/// text must read back to the same tree both where every set operator binds
+/// equally and associates to the left (Oracle) and where `INTERSECT` binds
+/// tighter than `UNION`, `EXCEPT` and `MINUS` (the SQL standard, PostgreSQL):
+///
+/// - a right operand that is a set operation is always parenthesized, since
+///   neither reading nests a set operation on the right without them;
+/// - a left operand that is a set operation is parenthesized when it is a
+///   `UNION`, `EXCEPT` or `MINUS` under `INTERSECT`, the one case where the
+///   standard precedence would otherwise bind the `INTERSECT` first.
+struct SetOperand<'a> {
+    operand: &'a SetExpr,
+    parenthesized: bool,
+}
+
+impl fmt::Display for SetOperand<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if self.parenthesized {
+            f.write_str("(")?;
+            self.operand.fmt(f)?;
+            f.write_str(")")
+        } else {
+            self.operand.fmt(f)
+        }
+    }
+}
+
+fn left_set_operand_needs_parentheses(parent: &SetOperator, left: &SetExpr) -> bool {
+    matches!(
+        (parent, left),
+        (
+            SetOperator::Intersect,
+            SetExpr::SetOperation {
+                op: SetOperator::Union | SetOperator::Except | SetOperator::Minus,
+                ..
+            }
+        )
+    )
 }
 
 /// The core clauses of an Oracle SQL `MODEL` query.

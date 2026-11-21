@@ -29,7 +29,11 @@ use log::debug;
 
 pub use self::mssql::MsSqlDialect;
 pub use self::mysql::MySqlDialect;
-pub use self::oracle::{OracleDialect, EXPONENT_OPERATOR};
+pub use self::oracle::OracleDialect;
+pub(crate) use self::oracle::{
+    is_oracle_reserved_word, oracle_reserved_column_specification_error,
+    oracle_reserved_identifier_error,
+};
 pub use self::postgresql::PostgreSqlDialect;
 use crate::ast::{ColumnOption, Expr, GranteesType, Ident, ObjectNamePart, Statement};
 pub use crate::keywords;
@@ -351,9 +355,10 @@ pub trait Dialect: Debug + Any {
         false
     }
 
-    /// Returns true if the dialect accepts a parenthesised list of values as
-    /// the right side of a quantified comparison, e.g. `x = ANY (1, 2)`. The
-    /// list is parsed as an [`Expr::Tuple`].
+    /// Returns true if the dialect reads a parenthesised operand of a
+    /// quantified comparison that is not a subquery as an expression list,
+    /// e.g. `x = ANY (1, 2)` and `x = ANY (y + 1)`: an
+    /// [`Expr::QuantifiedList`], however many elements it has.
     fn supports_quantified_comparison_list(&self) -> bool {
         false
     }

@@ -468,11 +468,7 @@ fn two_phase_commit_commands_carry_the_gid() {
         match verified_to(sql, sql) {
             Statement::PreparedTransaction(statement) => {
                 assert_eq!(action, statement.action, "{sql}");
-                assert_eq!(
-                    Value::SingleQuotedString("gid".to_owned()),
-                    statement.gid,
-                    "{sql}"
-                );
+                assert_eq!("gid", statement.gid, "{sql}");
             }
             other => panic!("expected a two-phase command for {sql}, got {other:?}"),
         }

@@ -61,9 +61,31 @@ mod sql_json;
 mod table_ddl;
 
 use pg_query::table_function_call;
+use sql_json::is_oracle_vector_function_name;
 
 fn box_into_inner<T>(value: Box<T>) -> T {
     Box::into_inner(value)
+}
+
+/// The parenthesized operand of `op ANY | SOME | ALL (...)`.
+enum QuantifiedOperand {
+    /// A subquery, or under dialects without quantified lists any one
+    /// expression.
+    Expr(Expr),
+    /// An expression list ([`Dialect::supports_quantified_comparison_list`]).
+    List(Vec<Expr>),
+}
+
+/// Whether a parenthesized query is a set operation the parentheses only
+/// group: it has no clause of its own that the parentheses would scope.
+fn query_only_groups_set_operation(query: &Query) -> bool {
+    query.with.is_none()
+        && query.order_by.is_none()
+        && query.limit_clause.is_none()
+        && query.fetch.is_none()
+        && query.locks.is_empty()
+        && query.for_clause.is_none()
+        && matches!(query.body.as_ref(), SetExpr::SetOperation { .. })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -357,6 +379,26 @@ impl Drop for ProceduralBodyGuard<'_> {
     fn drop(&mut self) {
         self.depth.set(self.previous);
     }
+}
+
+/// RAII guard restoring the expression grammar (PL/SQL or SQL) that was in
+/// force before a PL/SQL unit or an SQL statement began.
+struct ExpressionGrammarGuard<'a> {
+    plsql: &'a Cell<bool>,
+    previous: bool,
+}
+
+impl Drop for ExpressionGrammarGuard<'_> {
+    fn drop(&mut self) {
+        self.plsql.set(self.previous);
+    }
+}
+
+/// RAII guard of a PL/SQL unit: PL/SQL's expression grammar and the unit
+/// depth, both restored when the unit ends.
+struct PlSqlUnitGuard<'a> {
+    _grammar: ExpressionGrammarGuard<'a>,
+    _unit: ProceduralBodyGuard<'a>,
 }
 
 #[cfg(feature = "std")]
@@ -686,6 +728,15 @@ pub struct Parser<'a> {
     procedural_body_depth: Cell<usize>,
     /// BEGIN/DECLARE procedural blocks, excluding SQL-language BEGIN ATOMIC.
     plpgsql_block_depth: Cell<usize>,
+    /// Whether expressions are read with PL/SQL's expression grammar rather
+    /// than SQL's. PL/SQL declarations, parameter defaults and statements set
+    /// it; every SQL statement and query, including one embedded in PL/SQL,
+    /// clears it for its own extent. Only PL/SQL has the operator `**`.
+    plsql_expressions: Cell<bool>,
+    /// PL/SQL units being read, the SQL statements they embed included: a
+    /// reference there may name a PL/SQL variable, which PL/SQL resolves
+    /// before SQL reads the statement.
+    plsql_unit_depth: Cell<usize>,
 }
 
 impl<'a> Parser<'a> {
@@ -719,6 +770,8 @@ impl<'a> Parser<'a> {
             detailed_errors: Cell::new(true),
             procedural_body_depth: Cell::new(0),
             plpgsql_block_depth: Cell::new(0),
+            plsql_expressions: Cell::new(false),
+            plsql_unit_depth: Cell::new(0),
         }
     }
 
@@ -749,6 +802,77 @@ impl<'a> Parser<'a> {
 
     fn in_procedural_body(&self) -> bool {
         self.procedural_body_depth.get() != 0
+    }
+
+    fn set_expression_grammar(&self, plsql: bool) -> ExpressionGrammarGuard<'_> {
+        ExpressionGrammarGuard {
+            plsql: &self.plsql_expressions,
+            previous: self.plsql_expressions.replace(plsql),
+        }
+    }
+
+    /// Read expressions with PL/SQL's grammar until the guard drops: a PL/SQL
+    /// unit's declarations, parameter defaults and statements. The SQL
+    /// statements they embed stay inside the unit
+    /// ([`Parser::reads_oracle_sql_references`]).
+    fn enter_plsql_expressions(&self) -> PlSqlUnitGuard<'_> {
+        let previous = self.plsql_unit_depth.get();
+        self.plsql_unit_depth.set(previous.saturating_add(1));
+        PlSqlUnitGuard {
+            _grammar: self.set_expression_grammar(true),
+            _unit: ProceduralBodyGuard {
+                depth: &self.plsql_unit_depth,
+                previous,
+            },
+        }
+    }
+
+    /// Whether a qualified reference read here is Oracle SQL's own, whose
+    /// parts after the first may not be an unquoted reserved word
+    /// ([`is_oracle_reserved_word`]). Inside a PL/SQL unit, an embedded SQL
+    /// statement's `r.level` or `:new.user` may name a PL/SQL record field,
+    /// which PL/SQL resolves before SQL reads the statement and which Oracle
+    /// accepts; whether it does is known only once its names are resolved.
+    fn reads_oracle_sql_references(&self) -> bool {
+        self.dialect.is::<OracleDialect>() && self.plsql_unit_depth.get() == 0
+    }
+
+    /// Refuse, under Oracle, an unquoted reserved word naming a column a
+    /// statement writes (ORA-03050): any part of an UPDATE or MERGE SET
+    /// target and a qualified part of an INSERT column. Such a name is always
+    /// a column of the written table, in a statement a PL/SQL unit embeds as
+    /// well.
+    fn refuse_oracle_reserved_column_target(&self, ident: &Ident) -> Result<(), ParserError> {
+        if self.dialect.is::<OracleDialect>()
+            && is_oracle_reserved_word(&ident.value, ident.quote_style)
+        {
+            return Err(oracle_reserved_identifier_error(
+                &ident.value,
+                ident.span.start,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Read expressions with SQL's grammar until the guard drops: an SQL
+    /// statement or query, wherever it is written.
+    fn enter_sql_expressions(&self) -> ExpressionGrammarGuard<'_> {
+        self.set_expression_grammar(false)
+    }
+
+    /// Whether the expression being read is a PL/SQL expression rather than
+    /// an SQL one. PL/SQL's exponentiation `**` exists only here.
+    pub fn in_plsql_expression(&self) -> bool {
+        self.plsql_expressions.get()
+    }
+
+    /// Parse one PL/SQL expression, as a PL/SQL unit reads its declarations'
+    /// defaults, its parameters' defaults and its statements' operands. It
+    /// differs from [`Parser::parse_expr`], an SQL expression, in admitting
+    /// the operator `**`; a query inside it is still SQL.
+    pub fn parse_plsql_expr(&self) -> Result<Expr, ParserError> {
+        let _plsql = self.enter_plsql_expressions();
+        self.parse_expr()
     }
 
     /// Check if the current token is a typo of the expected keyword.
@@ -5594,6 +5718,11 @@ impl<'a> Parser<'a> {
         w: &Word,
         w_span: Span,
     ) -> Result<Option<Expr>, ParserError> {
+        if self.dialect.is::<OracleDialect>() {
+            if let Some(expr) = self.maybe_parse_oracle_word_expression(w, w_span) {
+                return Ok(Some(expr));
+            }
+        }
         match w.keyword {
             Keyword::TRUE | Keyword::FALSE if self.features.supports_boolean_literals => {
                 self.prev_token();
@@ -5729,7 +5858,10 @@ impl<'a> Parser<'a> {
             Keyword::POSITION if self.peek_token_ref().token == BorrowedToken::LParen => Ok(Some(
                 self.parse_position_expr(self.word_to_ident(w.clone(), w_span))?,
             )),
-            Keyword::SUBSTR | Keyword::SUBSTRING => {
+            // Oracle has neither SUBSTRING nor the `FROM` / `FOR` argument
+            // syntax: `SUBSTR (...)` and `SUBSTRING (...)` are plain calls of
+            // whatever function the name resolves to.
+            Keyword::SUBSTR | Keyword::SUBSTRING if !self.dialect.is::<OracleDialect>() => {
                 self.prev_token();
                 Ok(Some(self.parse_substring()?))
             }
@@ -5830,9 +5962,31 @@ impl<'a> Parser<'a> {
                 let struct_expr = self.parse_struct_literal()?;
                 Ok(Some(struct_expr))
             }
-            Keyword::PRIOR if matches!(self.state.get(), ParserState::ConnectBy) => {
-                let expr = self.parse_subexpr(self.dialect.prec_value(Precedence::PlusMinus))?;
+            // Oracle reserves PRIOR and admits it wherever a hierarchical
+            // query reads an expression; elsewhere it is the operator only in
+            // a CONNECT BY condition. Like unary minus it takes the operand
+            // that binds tighter than every binary operator: `PRIOR a || b`
+            // is `(PRIOR a) || b`.
+            Keyword::PRIOR
+                if matches!(self.state.get(), ParserState::ConnectBy)
+                    || self.dialect.is::<OracleDialect>() =>
+            {
+                let expr =
+                    self.parse_subexpr(self.dialect.prec_value(Precedence::UnaryPlusMinus))?;
                 Ok(Some(Expr::Prior(Box::new(expr))))
+            }
+            // Oracle does not reserve CONNECT_BY_ROOT: it is the operator only
+            // when an operand follows (`SELECT 7 connect_by_root FROM dual`
+            // names a column).
+            Keyword::CONNECT_BY_ROOT
+                if self.dialect.is::<OracleDialect>() && self.peek_connect_by_root_operand() =>
+            {
+                let expr =
+                    self.parse_subexpr(self.dialect.prec_value(Precedence::UnaryPlusMinus))?;
+                Ok(Some(Expr::ConnectByRoot {
+                    expr: Box::new(expr),
+                    operator_token: AttachedToken(w_span, None),
+                }))
             }
             Keyword::PERIOD if self.peek_token() == BorrowedToken::LParen => {
                 Ok(Some(self.parse_period_constructor()?))
@@ -5910,6 +6064,115 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// An Oracle word that is an expression by itself when it is written
+    /// unquoted and unqualified (it is not followed by `.` or `(`):
+    ///
+    /// - the hierarchical pseudocolumns `LEVEL`, `CONNECT_BY_ISLEAF` and
+    ///   `CONNECT_BY_ISCYCLE`;
+    /// - the built-in functions written without parentheses `SYSDATE`,
+    ///   `SYSTIMESTAMP`, `SESSIONTIMEZONE`, `DBTIMEZONE`, `USER` and `UID`;
+    /// - the constants `BINARY_FLOAT_NAN`, `BINARY_FLOAT_INFINITY`,
+    ///   `BINARY_DOUBLE_NAN` and `BINARY_DOUBLE_INFINITY`.
+    ///
+    /// Each is what Oracle reads even where a column of the same name is in
+    /// scope; a quoted or qualified name (`"LEVEL"`, `t.sysdate`) is the
+    /// column. The word itself has been consumed.
+    fn maybe_parse_oracle_word_expression(&self, w: &Word, w_span: Span) -> Option<Expr> {
+        if w.quote_style.is_some()
+            || matches!(
+                self.peek_token_ref().token,
+                BorrowedToken::Period | BorrowedToken::LParen
+            )
+        {
+            return None;
+        }
+        if let Some(pseudocolumn) = HierarchicalPseudoColumn::from_word(&w.value) {
+            return Some(Expr::HierarchicalPseudoColumn {
+                pseudocolumn,
+                token: AttachedToken(w_span, None),
+            });
+        }
+        const NILADIC_FUNCTIONS: [&str; 6] = [
+            "SYSDATE",
+            "SYSTIMESTAMP",
+            "SESSIONTIMEZONE",
+            "DBTIMEZONE",
+            "USER",
+            "UID",
+        ];
+        if NILADIC_FUNCTIONS
+            .iter()
+            .any(|name| w.value.eq_ignore_ascii_case(name))
+        {
+            return Some(Expr::Function(Function {
+                name: ObjectName::from(vec![self.word_to_ident(w.clone(), w_span)]),
+                uses_odbc_syntax: false,
+                parameters: FunctionArguments::None,
+                args: FunctionArguments::None,
+                filter: None,
+                nth_value_order: None,
+                null_treatment: None,
+                over: None,
+                within_group: vec![],
+            }));
+        }
+        let constant = if w.value.eq_ignore_ascii_case("BINARY_FLOAT_NAN") {
+            Value::OracleBinaryFloat(ORACLE_FLOAT_NAN.to_string())
+        } else if w.value.eq_ignore_ascii_case("BINARY_FLOAT_INFINITY") {
+            Value::OracleBinaryFloat(ORACLE_FLOAT_INFINITY.to_string())
+        } else if w.value.eq_ignore_ascii_case("BINARY_DOUBLE_NAN") {
+            Value::OracleBinaryDouble(ORACLE_FLOAT_NAN.to_string())
+        } else if w.value.eq_ignore_ascii_case("BINARY_DOUBLE_INFINITY") {
+            Value::OracleBinaryDouble(ORACLE_FLOAT_INFINITY.to_string())
+        } else {
+            return None;
+        };
+        Some(Expr::Value(constant.with_span(w_span)))
+    }
+
+    /// Whether the token after the word `CONNECT_BY_ROOT` begins its operand,
+    /// making the word the operator rather than a name: Oracle does not
+    /// reserve it, so `SELECT connect_by_root FROM t` reads a column.
+    fn peek_connect_by_root_operand(&self) -> bool {
+        match &self.peek_token_ref().token {
+            BorrowedToken::Word(word) => {
+                word.quote_style.is_some()
+                    || !(keywords::RESERVED_FOR_COLUMN_ALIAS.contains(&word.keyword)
+                        || matches!(
+                            word.keyword,
+                            Keyword::AS
+                                | Keyword::ASC
+                                | Keyword::DESC
+                                | Keyword::NULLS
+                                | Keyword::AND
+                                | Keyword::OR
+                                | Keyword::IS
+                                | Keyword::IN
+                                | Keyword::NOT
+                                | Keyword::LIKE
+                                | Keyword::BETWEEN
+                                | Keyword::THEN
+                                | Keyword::ELSE
+                                | Keyword::WHEN
+                                | Keyword::CONNECT
+                                | Keyword::START
+                                | Keyword::FOR
+                                | Keyword::ON
+                                | Keyword::ESCAPE
+                                | Keyword::COLLATE
+                                | Keyword::MEMBER
+                        ))
+            }
+            BorrowedToken::LParen
+            | BorrowedToken::Number(_, _)
+            | BorrowedToken::SingleQuotedString(_)
+            | BorrowedToken::NationalStringLiteral(_)
+            | BorrowedToken::Placeholder(_)
+            | BorrowedToken::Colon => true,
+            _ => false,
+        }
+    }
+
     /// The prefix operator `op`, whose token is at `span`, applied to the
     /// operand after it, read at `precedence`. [`Self::parse_prefix`] is on
     /// the stack once for every level of expression nesting, so the
@@ -5984,8 +6247,18 @@ impl<'a> Parser<'a> {
         let loc = self.peek_token_ref().span.start;
         let opt_expr = self.maybe_parse(|parser| {
             match parser.parse_data_type()? {
-                DataType::Interval { .. } if parser.next_token_can_begin_interval_literal() => {
-                    parser.parse_interval()
+                DataType::Interval {
+                    fields: None,
+                    precision: None,
+                } if parser.next_token_can_begin_interval_literal() => parser.parse_interval(),
+                // PostgreSQL's `INTERVAL(p) 'value'`: a literal of the type
+                // with its modifier, which the type's input applies.
+                data_type @ DataType::Interval { .. } if parser.peek_string_literal() => {
+                    Ok(Expr::TypedString(TypedString {
+                        data_type,
+                        value: parser.parse_value()?,
+                        uses_odbc_syntax: false,
+                    }))
                 }
                 // In dialects where INTERVAL only begins a literal before a
                 // value token, back out so the word resolves as an ordinary
@@ -6277,16 +6550,36 @@ impl<'a> Parser<'a> {
                         chain.push(AccessExpr::Dot(expr));
                         self.advance_token(); // The consumed string
                     }
+                    // Oracle's SQL reserves its reserved words as names:
+                    // `t.sysdate`, `s.t.level` and `pkg.user` are ORA-03050
+                    // and `s.user(1)` and `t.sysdate(+)` ORA-01747, while
+                    // `t.rowid` reads the pseudocolumn (W0C3/01, 02, 04).
+                    BorrowedToken::Word(word)
+                        if word.keyword != Keyword::ROWID
+                            && self.reads_oracle_sql_references()
+                            && is_oracle_reserved_word(&word.value, word.quote_style) =>
+                    {
+                        let location = next_token.span.start;
+                        return Err(
+                            if self.peek_nth_token_ref(1).token == BorrowedToken::LParen {
+                                oracle_reserved_column_specification_error(&word.value, location)
+                            } else {
+                                oracle_reserved_identifier_error(&word.value, location)
+                            },
+                        );
+                    }
                     // A qualified name calls these functions plainly: the
                     // special argument syntax of `SUBSTRING (x FROM y)` and
                     // its kin, and the subquery operand of `EXISTS (...)`,
                     // belong to the unqualified keyword, as in PostgreSQL's
                     // grammar (`pg_catalog.substr('abc', 2)`) and Oracle's
-                    // collection methods (`keys.EXISTS('k')`).
+                    // collection methods (`keys.EXISTS('k')`, `keys.PRIOR(i)`,
+                    // where PRIOR is no operator), and so do the keyword
+                    // arguments of Oracle's unqualified vector functions.
                     BorrowedToken::Word(word)
                         if Self::is_all_ident(&root, &chain)
                             && self.peek_nth_token_ref(1).token == BorrowedToken::LParen
-                            && matches!(
+                            && (matches!(
                                 word.keyword,
                                 Keyword::SUBSTR
                                     | Keyword::SUBSTRING
@@ -6294,12 +6587,17 @@ impl<'a> Parser<'a> {
                                     | Keyword::POSITION
                                     | Keyword::OVERLAY
                                     | Keyword::EXISTS
-                            ) =>
+                                    | Keyword::PRIOR
+                            ) || (self.dialect.is::<OracleDialect>()
+                                && word.quote_style.is_none()
+                                && is_oracle_vector_function_name(&word.value))) =>
                     {
                         let name =
                             ObjectName::from(vec![self.word_to_ident(word.clone(), next_token.span)]);
                         self.advance_token();
-                        chain.push(AccessExpr::Dot(Expr::Function(self.parse_function_call(name)?)));
+                        chain.push(AccessExpr::Dot(Expr::Function(
+                            self.parse_qualified_function_call(name)?,
+                        )));
                     }
                     BorrowedToken::Word(word)
                         if self.dialect.is::<OracleDialect>()
@@ -6661,6 +6959,20 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_function_call(&self, name: ObjectName) -> Result<Function, ParserError> {
+        self.parse_function_call_with_qualifier(name, false)
+    }
+
+    /// A call whose `name` is the last part of a qualified name: the special
+    /// argument grammar of an unqualified built-in does not apply to it.
+    fn parse_qualified_function_call(&self, name: ObjectName) -> Result<Function, ParserError> {
+        self.parse_function_call_with_qualifier(name, true)
+    }
+
+    fn parse_function_call_with_qualifier(
+        &self,
+        name: ObjectName,
+        qualified: bool,
+    ) -> Result<Function, ParserError> {
         self.expect_token(&BorrowedToken::LParen)?;
 
         // The parentheses end a column definition's restricted expression:
@@ -6670,7 +6982,9 @@ impl<'a> Parser<'a> {
             state => state,
         };
         let args = self.with_state(state, |parser| {
-            if parser.dialect.is::<OracleDialect>() && parser.is_oracle_special_function(&name) {
+            if let Some(function) = parser.oracle_vector_function(&name).filter(|_| !qualified) {
+                parser.parse_oracle_vector_function_arguments(function)
+            } else if parser.dialect.is::<OracleDialect>() && parser.is_oracle_special_function(&name) {
                 parser.parse_oracle_special_function_arguments(&name)
             } else if parser.is_oracle_json_transform(&name) {
                 parser.parse_oracle_json_transform_arguments()
@@ -7893,6 +8207,18 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Whether the next token is a string literal.
+    fn peek_string_literal(&self) -> bool {
+        matches!(
+            self.peek_token_ref().token,
+            BorrowedToken::SingleQuotedString(_)
+                | BorrowedToken::EscapedStringLiteral(_)
+                | BorrowedToken::NationalStringLiteral(_)
+                | BorrowedToken::UnicodeStringLiteral(_)
+                | BorrowedToken::DollarQuotedString(_)
+        )
+    }
+
     /// Whether the next token can begin an interval literal's value in a
     /// dialect where `INTERVAL` is otherwise an ordinary identifier
     /// (PostgreSQL admits an unquoted column named `interval`). A quoted
@@ -8398,25 +8724,22 @@ impl<'a> Parser<'a> {
                 self.parse_one_of_keywords(&[Keyword::ANY, Keyword::ALL, Keyword::SOME])
             {
                 self.expect_token(&BorrowedToken::LParen)?;
-                let right = if self.peek_sub_query() {
+                let operand = if self.peek_sub_query() {
                     // We have a subquery ahead (SELECT\WITH ...) need to rewind and
                     // use the parenthesis for parsing the subquery as an expression.
                     self.prev_token(); // LParen
-                    self.parse_subexpr(precedence)?
+                    QuantifiedOperand::Expr(self.parse_subexpr(precedence)?)
+                } else if self.dialect.supports_quantified_comparison_list() {
+                    // Any other parenthesized operand is an expression list,
+                    // one element long or more.
+                    let list = self.parse_comma_separated(Parser::parse_expr)?;
+                    self.expect_token(&BorrowedToken::RParen)?;
+                    QuantifiedOperand::List(list)
                 } else {
                     // Non-subquery expression
                     let right = self.parse_subexpr(precedence)?;
-                    let right = if self.dialect.supports_quantified_comparison_list()
-                        && self.consume_token(&BorrowedToken::Comma)
-                    {
-                        let mut values = vec![right];
-                        values.extend(self.parse_comma_separated(Parser::parse_expr)?);
-                        Expr::Tuple(values)
-                    } else {
-                        right
-                    };
                     self.expect_token(&BorrowedToken::RParen)?;
-                    right
+                    QuantifiedOperand::Expr(right)
                 };
 
                 // PostgreSQL accepts any symbolic operator before ANY/ALL (`<@`, `@>`, `&&`,
@@ -8459,19 +8782,28 @@ impl<'a> Parser<'a> {
                     );
                 };
 
-                Ok(match keyword {
-                    Keyword::ALL => Expr::AllOp {
+                Ok(match (keyword, operand) {
+                    (keyword, QuantifiedOperand::List(list)) => Expr::QuantifiedList {
+                        left: Box::new(expr),
+                        compare_op: op,
+                        quantifier: match keyword {
+                            Keyword::ALL => ListQuantifier::All,
+                            Keyword::SOME => ListQuantifier::Some,
+                            _ => ListQuantifier::Any,
+                        },
+                        list,
+                    },
+                    (Keyword::ALL, QuantifiedOperand::Expr(right)) => Expr::AllOp {
                         left: Box::new(expr),
                         compare_op: op,
                         right: Box::new(right),
                     },
-                    Keyword::ANY | Keyword::SOME => Expr::AnyOp {
+                    (keyword, QuantifiedOperand::Expr(right)) => Expr::AnyOp {
                         left: Box::new(expr),
                         compare_op: op,
                         right: Box::new(right),
                         is_some: keyword == Keyword::SOME,
                     },
-                    _ => unreachable!(),
                 })
             } else {
                 Ok(Expr::BinaryOp {
@@ -10829,6 +11161,7 @@ impl<'a> Parser<'a> {
 
     /// Parse a single SQL/PSM variable declaration
     fn parse_sql_psm_declaration(&self) -> Result<PlSqlDeclaration, ParserError> {
+        let _plsql = self.enter_plsql_expressions();
         if self.dialect.is::<OracleDialect>() {
             let routine_kind = if self.parse_keyword(Keyword::PROCEDURE) {
                 Some(OraclePlSqlRoutineKind::Procedure)
@@ -11423,6 +11756,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_oracle_compound_trigger_body(&self) -> Result<OracleTriggerBody, ParserError> {
+        let _plsql = self.enter_plsql_expressions();
         let mut declarations = vec![];
         while !self.peek_keyword(Keyword::BEFORE)
             && !self.peek_keyword(Keyword::AFTER)
@@ -11509,6 +11843,7 @@ impl<'a> Parser<'a> {
         allow_declaration: bool,
         constructor: bool,
     ) -> Result<OraclePlSqlRoutine, ParserError> {
+        let _plsql = self.enter_plsql_expressions();
         let name = self.parse_object_name(false)?;
         let has_parameter_list = self.consume_token(&BorrowedToken::LParen);
         let parameters = if has_parameter_list {
@@ -11908,6 +12243,7 @@ impl<'a> Parser<'a> {
     /// Parse a full SQL/PSM block structure
     fn parse_sql_psm_block(&self) -> Result<BeginEndStatements, ParserError> {
         let _procedural = self.enter_procedural_body();
+        let _plsql = self.enter_plsql_expressions();
         let previous = self.plpgsql_block_depth.get();
         self.plpgsql_block_depth.set(previous.saturating_add(1));
         let _plpgsql = ProceduralBodyGuard {
@@ -21731,6 +22067,7 @@ impl<'a> Parser<'a> {
 
     pub fn parse_delete(&self, delete_token: TokenWithSpan) -> Result<Statement, ParserError> {
         let _guard = self.enter_context(ParseContext::DeleteStatement);
+        let _sql = self.enter_sql_expressions();
         let hints = self.parse_leading_optimizer_hints();
         let (tables, with_from_keyword) = if !self.parse_keyword(Keyword::FROM) {
             let tables = self.parse_comma_separated(|p| p.parse_object_name(false))?;
@@ -21902,6 +22239,7 @@ impl<'a> Parser<'a> {
     #[cfg_attr(feature = "recursive-protection", recursive::recursive)]
     pub fn parse_query(&self) -> Result<Box<Query>, ParserError> {
         let _guard = self.recursion_counter.try_decrease()?;
+        let _sql = self.enter_sql_expressions();
         let with = if self.parse_keyword(Keyword::WITH) {
             let with_token = self.get_current_token().clone();
             let recursive = self.parse_keyword(Keyword::RECURSIVE);
@@ -22295,7 +22633,13 @@ impl<'a> Parser<'a> {
             // CTEs are not allowed here, but the parser currently accepts them
             let subquery = self.parse_query()?;
             self.expect_token(&BorrowedToken::RParen)?;
-            SetExpr::Query(subquery)
+            // Parentheses around a bare set operation only group it: the
+            // grouping is the tree's shape, which the printer writes back.
+            if query_only_groups_set_operation(&subquery) {
+                box_into_inner(box_into_inner(subquery).body)
+            } else {
+                SetExpr::Query(subquery)
+            }
         } else if self.parse_keyword(Keyword::VALUES) {
             let is_mysql = dialect_of!(self is MySqlDialect);
             SetExpr::Values(self.parse_values(is_mysql, false)?)
@@ -22683,6 +23027,10 @@ impl<'a> Parser<'a> {
             // The query can be optionally followed by a set operator:
             let op = self.parse_set_operator(&self.peek_token().token);
             let next_precedence = match op {
+                // Oracle gives every set operator the same binding power and
+                // evaluates them left to right: `a UNION b INTERSECT c` is
+                // `(a UNION b) INTERSECT c`.
+                Some(_) if self.dialect.is::<OracleDialect>() => 10,
                 // UNION and EXCEPT have the same binding power and evaluate left-to-right
                 Some(SetOperator::Union) | Some(SetOperator::Except) | Some(SetOperator::Minus) => {
                     10
@@ -26714,6 +27062,7 @@ impl<'a> Parser<'a> {
     /// Parse an INSERT statement
     pub fn parse_insert(&self, insert_token: TokenWithSpan) -> Result<Statement, ParserError> {
         let _guard = self.enter_context(ParseContext::InsertStatement);
+        let _sql = self.enter_sql_expressions();
         let hints = self.parse_leading_optimizer_hints();
         if self.dialect.is::<OracleDialect>()
             && (self.peek_keyword(Keyword::ALL) || self.peek_keyword(Keyword::FIRST))
@@ -27000,6 +27349,7 @@ impl<'a> Parser<'a> {
 
     pub fn parse_update(&self, update_token: TokenWithSpan) -> Result<Statement, ParserError> {
         let _guard = self.enter_context(ParseContext::UpdateStatement);
+        let _sql = self.enter_sql_expressions();
         let hints = self.parse_leading_optimizer_hints();
         let table = self.parse_table_and_joins()?;
         let for_portion_of = if self.parse_keywords(&[Keyword::FOR, Keyword::PORTION, Keyword::OF])
@@ -27155,13 +27505,22 @@ impl<'a> Parser<'a> {
     /// Parse the left-hand side of an assignment, used in an UPDATE statement
     pub fn parse_assignment_target(&self) -> Result<AssignmentTarget, ParserError> {
         if self.consume_token(&BorrowedToken::LParen) {
-            let columns = self.parse_comma_separated(|p| p.parse_object_name(false))?;
+            let columns = self.parse_comma_separated(Parser::parse_assignment_column)?;
             self.expect_token(&BorrowedToken::RParen)?;
             Ok(AssignmentTarget::Tuple(columns))
         } else {
-            let column = self.parse_object_name(false)?;
+            let column = self.parse_assignment_column()?;
             Ok(AssignmentTarget::ColumnName(column))
         }
+    }
+
+    /// One column an assignment writes, possibly qualified.
+    fn parse_assignment_column(&self) -> Result<ObjectName, ParserError> {
+        let column = self.parse_object_name(false)?;
+        for ident in column.0.iter().filter_map(ObjectNamePart::as_ident) {
+            self.refuse_oracle_reserved_column_target(ident)?;
+        }
+        Ok(column)
     }
 
     pub fn parse_function_args(&self) -> Result<FunctionArg, ParserError> {
@@ -29373,6 +29732,7 @@ impl<'a> Parser<'a> {
     }
 
     pub fn parse_merge(&self) -> Result<Statement, ParserError> {
+        let _sql = self.enter_sql_expressions();
         let merge_token = self.attached_token_from_current();
         let hints = self.parse_leading_optimizer_hints();
         let into = self.parse_keyword(Keyword::INTO);

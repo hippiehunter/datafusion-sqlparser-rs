@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "visitor")]
 use sqlparser_derive::{Visit, VisitMut};
 
-use super::display_separated;
+use super::{display_separated, VectorDistanceMetric};
 
 /// Unary operators
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
@@ -350,6 +350,49 @@ pub enum BinaryOperator {
     PeriodImmediatelyPrecedes,
     /// SQL:2016 Period predicate: `period IMMEDIATELY SUCCEEDS period`
     PeriodImmediatelySucceeds,
+    /// PL/SQL's exponentiation `a ** b`, an operator of PL/SQL expressions
+    /// only: the parser refuses it in an SQL expression.
+    PlSqlExponent,
+    /// Oracle's vector distance operators `<->`, `<=>` and `<#>`, each
+    /// `VECTOR_DISTANCE` with a fixed metric.
+    VectorDistance(VectorDistanceOperator),
+}
+
+/// An Oracle vector distance operator and the `VECTOR_DISTANCE` metric it
+/// computes.
+///
+/// <https://docs.oracle.com/en/database/oracle/oracle-database/23/vecse/vector-distance-operators.html>
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum VectorDistanceOperator {
+    /// `<->`, the metric EUCLIDEAN.
+    Euclidean,
+    /// `<=>`, the metric COSINE.
+    Cosine,
+    /// `<#>`, the metric DOT (the negated dot product).
+    Dot,
+}
+
+impl VectorDistanceOperator {
+    /// The `VECTOR_DISTANCE` metric the operator computes.
+    pub fn metric(self) -> VectorDistanceMetric {
+        match self {
+            VectorDistanceOperator::Euclidean => VectorDistanceMetric::Euclidean,
+            VectorDistanceOperator::Cosine => VectorDistanceMetric::Cosine,
+            VectorDistanceOperator::Dot => VectorDistanceMetric::Dot,
+        }
+    }
+}
+
+impl fmt::Display for VectorDistanceOperator {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            VectorDistanceOperator::Euclidean => "<->",
+            VectorDistanceOperator::Cosine => "<=>",
+            VectorDistanceOperator::Dot => "<#>",
+        })
+    }
 }
 
 impl fmt::Display for BinaryOperator {
@@ -433,6 +476,8 @@ impl fmt::Display for BinaryOperator {
             BinaryOperator::PeriodSucceeds => f.write_str("SUCCEEDS"),
             BinaryOperator::PeriodImmediatelyPrecedes => f.write_str("IMMEDIATELY PRECEDES"),
             BinaryOperator::PeriodImmediatelySucceeds => f.write_str("IMMEDIATELY SUCCEEDS"),
+            BinaryOperator::PlSqlExponent => f.write_str("**"),
+            BinaryOperator::VectorDistance(operator) => write!(f, "{operator}"),
         }
     }
 }

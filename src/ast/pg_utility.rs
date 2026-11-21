@@ -18,6 +18,7 @@
 //! AST nodes for the PostgreSQL utility and transaction statements:
 //! `VACUUM`, `ANALYZE`, `LOCK`, `TABLE`, and the two-phase commit commands.
 
+use super::value::escape_single_quote_string;
 use super::*;
 
 /// A PostgreSQL `relation_expr`: a table reference that controls whether the
@@ -249,6 +250,10 @@ impl fmt::Display for PreparedTransactionAction {
 /// COMMIT PREPARED 'gid'
 /// ROLLBACK PREPARED 'gid'
 /// ```
+///
+/// The global transaction identifier is a string constant, in any of its
+/// spellings (`'gid'`, `E'gid'`, `U&'gid'`, `$$gid$$`); it prints as a plain
+/// string literal.
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
@@ -256,13 +261,18 @@ pub struct PreparedTransactionStatement {
     #[cfg_attr(feature = "visitor", visit(with = "visit_token"))]
     pub token: AttachedToken,
     pub action: PreparedTransactionAction,
-    /// The global transaction identifier; PostgreSQL requires a string literal.
-    pub gid: Value,
+    /// The global transaction identifier: the text of the string constant.
+    pub gid: String,
 }
 
 impl fmt::Display for PreparedTransactionStatement {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{} {}", self.action, self.gid)
+        write!(
+            f,
+            "{} '{}'",
+            self.action,
+            escape_single_quote_string(&self.gid)
+        )
     }
 }
 
