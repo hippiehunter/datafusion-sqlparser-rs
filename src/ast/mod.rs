@@ -4346,6 +4346,16 @@ pub struct OraclePlSqlCallSpecParameter {
 pub struct OracleCreatePlSqlRoutine {
     #[cfg_attr(feature = "visitor", visit(with = "visit_token"))]
     pub create_token: AttachedToken,
+    /// The unit keyword as written (`FUNCTION`, `PROCEDURE`): where the
+    /// unit's source, as Oracle's dictionary shows it, starts.
+    pub unit_token: AttachedToken,
+    /// The `IF` of `IF NOT EXISTS`, when written.
+    pub if_token: Option<AttachedToken>,
+    /// The `;` that ends the unit: the unit's own text runs through it, as
+    /// Oracle's dictionary keeps it. An empty token when no `;` follows the
+    /// unit (the end of the input). Like every token, it takes no part in
+    /// the node's equality: the unit is the same with or without it.
+    pub terminator_token: AttachedToken,
     pub or_replace: bool,
     pub editionable: Option<bool>,
     pub if_not_exists: bool,
@@ -4358,6 +4368,16 @@ pub struct OracleCreatePlSqlRoutine {
 pub struct OracleCreatePackage {
     #[cfg_attr(feature = "visitor", visit(with = "visit_token"))]
     pub create_token: AttachedToken,
+    /// The `PACKAGE` keyword as written: where the unit's source, as
+    /// Oracle's dictionary shows it, starts (`Package Body p ...`).
+    pub unit_token: AttachedToken,
+    /// The `IF` of `IF NOT EXISTS`, when written.
+    pub if_token: Option<AttachedToken>,
+    /// The `;` that ends the unit: the unit's own text runs through it, as
+    /// Oracle's dictionary keeps it. An empty token when no `;` follows the
+    /// unit (the end of the input). Like every token, it takes no part in
+    /// the node's equality: the unit is the same with or without it.
+    pub terminator_token: AttachedToken,
     pub or_replace: bool,
     pub editionable: Option<bool>,
     pub is_body: bool,
@@ -4450,6 +4470,16 @@ pub struct OracleDropPlSqlUnit {
 pub struct OracleCreateTrigger {
     #[cfg_attr(feature = "visitor", visit(with = "visit_token"))]
     pub create_token: AttachedToken,
+    /// The `TRIGGER` keyword as written: where the unit's source, as
+    /// Oracle's dictionary shows it, starts.
+    pub unit_token: AttachedToken,
+    /// The `IF` of `IF NOT EXISTS`, when written.
+    pub if_token: Option<AttachedToken>,
+    /// The `;` that ends the unit: the unit's own text runs through it, as
+    /// Oracle's dictionary keeps it. An empty token when no `;` follows the
+    /// unit (the end of the input). Like every token, it takes no part in
+    /// the node's equality: the unit is the same with or without it.
+    pub terminator_token: AttachedToken,
     pub or_replace: bool,
     pub editionable: Option<bool>,
     pub if_not_exists: bool,
@@ -4601,6 +4631,16 @@ pub enum OracleCompoundTriggerTiming {
 pub struct OracleCreateType {
     #[cfg_attr(feature = "visitor", visit(with = "visit_token"))]
     pub create_token: AttachedToken,
+    /// The `TYPE` keyword as written: where the unit's source, as Oracle's
+    /// dictionary shows it, starts (`TYPE BODY t ...`).
+    pub unit_token: AttachedToken,
+    /// The `IF` of `IF NOT EXISTS`, when written.
+    pub if_token: Option<AttachedToken>,
+    /// The `;` that ends the unit: the unit's own text runs through it, as
+    /// Oracle's dictionary keeps it. An empty token when no `;` follows the
+    /// unit (the end of the input). Like every token, it takes no part in
+    /// the node's equality: the unit is the same with or without it.
+    pub terminator_token: AttachedToken,
     pub or_replace: bool,
     pub editionable: Option<bool>,
     pub is_body: bool,

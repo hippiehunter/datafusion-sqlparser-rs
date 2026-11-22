@@ -23,7 +23,7 @@
 mod test_utils;
 
 use helpers::attached_token::AttachedToken;
-use sqlparser::tokenizer::Span;
+use sqlparser::tokenizer::{Location, Span};
 use test_utils::*;
 
 use sqlparser::ast::AstBox as Box;
@@ -1653,7 +1653,7 @@ fn parse_alter_table_alter_column_add_generated() {
         "ALTER TABLE t ALTER COLUMN id ADD GENERATED ( INCREMENT 1 MINVALUE 1 )",
     );
     assert_eq!(
-        ParserError::ParserError("Expected: AS, found: (".to_string()),
+        ParserError::unlocated("Expected: AS, found: (".to_string()),
         res.unwrap_err()
     );
 
@@ -1661,14 +1661,14 @@ fn parse_alter_table_alter_column_add_generated() {
         "ALTER TABLE t ALTER COLUMN id ADD GENERATED AS IDENTITY ( INCREMENT )",
     );
     assert_eq!(
-        ParserError::ParserError("Expected: a value, found: )".to_string()),
+        ParserError::unlocated("Expected: a value, found: )".to_string()),
         res.unwrap_err()
     );
 
     let res =
         pg().parse_sql_statements("ALTER TABLE t ALTER COLUMN id ADD GENERATED AS IDENTITY (");
     assert_eq!(
-        ParserError::ParserError("Expected: ), found: EOF".to_string()),
+        ParserError::unlocated("Expected: ), found: EOF".to_string()),
         res.unwrap_err()
     );
 }
@@ -1785,13 +1785,13 @@ fn parse_alter_table_owner_to() {
 
     let res = pg().parse_sql_statements("ALTER TABLE tab OWNER TO CREATE FOO");
     assert_eq!(
-        ParserError::ParserError("Expected: end of statement, found: FOO".to_string()),
+        ParserError::unlocated("Expected: end of statement, found: FOO".to_string()),
         res.unwrap_err()
     );
 
     let res = pg().parse_sql_statements("ALTER TABLE tab OWNER TO 4");
     assert_eq!(
-        ParserError::ParserError("Expected: CURRENT_USER, CURRENT_ROLE, SESSION_USER or identifier after OWNER TO. sql parser error: Expected: identifier, found: 4".to_string()),
+        ParserError::unlocated("Expected: CURRENT_USER, CURRENT_ROLE, SESSION_USER or identifier after OWNER TO. sql parser error: Expected: identifier, found: 4".to_string()),
         res.unwrap_err()
     );
 }
@@ -2107,7 +2107,7 @@ fn parse_copy_from() {
 fn parse_copy_from_error() {
     let res = pg().parse_sql_statements("COPY (SELECT 42 AS a, 'hello' AS b) FROM 'query.csv'");
     assert_eq!(
-        ParserError::ParserError("COPY ... FROM does not support query as a source".to_string()),
+        ParserError::unlocated("COPY ... FROM does not support query as a source".to_string()),
         res.unwrap_err()
     );
 }
@@ -2437,21 +2437,21 @@ fn parse_set() {
 
     assert_eq!(
         pg_and_generic().parse_sql_statements("SET"),
-        Err(ParserError::ParserError(
+        Err(ParserError::unlocated(
             "Expected: identifier, found: EOF".to_string()
         )),
     );
 
     assert_eq!(
         pg_and_generic().parse_sql_statements("SET a b"),
-        Err(ParserError::ParserError(
+        Err(ParserError::unlocated(
             "Expected: equals sign or TO, found: b".to_string()
         )),
     );
 
     assert_eq!(
         pg_and_generic().parse_sql_statements("SET a ="),
-        Err(ParserError::ParserError(
+        Err(ParserError::unlocated(
             "Expected: variable value, found: EOF".to_string()
         )),
     );
@@ -5844,7 +5844,7 @@ fn alter_system_set_refuses_from_current() {
     ] {
         assert_eq!(
             pg().parse_sql_statements(sql).unwrap_err(),
-            ParserError::ParserError("Expected: TO or =, found: FROM".to_string()),
+            ParserError::unlocated("Expected: TO or =, found: FROM".to_string()),
             "{sql}"
         );
     }
@@ -6268,13 +6268,13 @@ fn parse_drop_procedure() {
 
     let res = pg().parse_sql_statements("DROP PROCEDURE testproc DROP");
     assert_eq!(
-        ParserError::ParserError("Expected: end of statement, found: DROP".to_string()),
+        ParserError::unlocated("Expected: end of statement, found: DROP".to_string()),
         res.unwrap_err()
     );
 
     let res = pg().parse_sql_statements("DROP PROCEDURE testproc SET NULL");
     assert_eq!(
-        ParserError::ParserError("Expected: end of statement, found: SET".to_string()),
+        ParserError::unlocated("Expected: end of statement, found: SET".to_string()),
         res.unwrap_err()
     );
 }
@@ -6934,7 +6934,7 @@ fn parse_create_table_rejects_conflicting_placement_options_in_either_order() {
     ] {
         assert_eq!(
             pg().parse_sql_statements(sql),
-            Err(ParserError::ParserError(
+            Err(ParserError::unlocated(
                 CREATE_TABLE_PLACEMENT_CONFLICT_MESSAGE.to_string()
             )),
             "wrong placement conflict diagnostic for {sql:?}"
@@ -9964,7 +9964,7 @@ fn parse_interval_prefix_precision_refuses_everything_but_iconst_and_sconst() {
             let SetExpr::Select(select) = query.body.as_ref() else {
                 panic!("{sql}: expected SELECT");
             };
-            let expr = match &select.selection {
+            let expr = match select.selection.as_deref() {
                 Some(Expr::BinaryOp { left, .. }) => left.as_ref(),
                 _ => expr_from_projection(only(&select.projection)),
             };
@@ -10045,6 +10045,43 @@ fn parse_interval_prefix_precision_refuses_everything_but_iconst_and_sconst() {
         assert_pg_syntax_error(sql, Some(near));
     }
     pg().one_statement_parses_to("SELECT '1'::INTERVAL(0x3)", "SELECT '1'::INTERVAL(3)");
+}
+
+/// A refusal PostgreSQL's grammar raises deep inside a statement is the
+/// statement's error, at the token it names, however the statement nests
+/// it: a speculative reading the parser tries around it (an `IN` operand
+/// read as a list after failing as a subquery, the word `CASE` read as a
+/// column) neither discards it nor replaces it with its own failure.
+#[test]
+fn postgres_grammar_rejections_surface_through_every_nesting() {
+    let refused = "INTERVAL(-1) '1 second'";
+    for template in [
+        "SELECT CASE WHEN {e} IS NULL THEN 1 END",
+        "SELECT CASE WHEN true THEN {e} END",
+        "SELECT CASE {e} WHEN 1 THEN 2 END",
+        "SELECT f({e})",
+        "SELECT f(1, {e})",
+        "SELECT ({e})",
+        "SELECT * FROM (SELECT {e}) q",
+        "SELECT 1 WHERE INTERVAL '1 day' IN (INTERVAL '2 days', {e})",
+        "SELECT 1 WHERE INTERVAL '1 day' IN (SELECT {e})",
+        "SELECT 1, 2, {e}",
+        "SELECT * FROM (SELECT 1 c WHERE {e} IS NULL) q",
+        "WITH q AS (SELECT {e} c) SELECT c FROM q",
+        "SELECT CASE WHEN (SELECT {e}) IS NULL THEN 1 END",
+        "SELECT 1 WHERE EXISTS (SELECT {e})",
+        "UPDATE t SET i = CASE WHEN true THEN {e} END",
+    ] {
+        let sql = template.replace("{e}", refused);
+        let column = (sql.find(refused).unwrap() + "INTERVAL(".len() + 1) as u64;
+        match Parser::parse_sql(&PostgreSqlDialect {}, &sql) {
+            Err(ParserError::GrammarRejection(rejection)) => {
+                assert_eq!(rejection.message, "syntax error at or near \"-\"", "{sql}");
+                assert_eq!(rejection.location, Location::new(1, column), "{sql}");
+            }
+            other => panic!("{sql}: expected a PostgreSQL syntax error, got {other:?}"),
+        }
+    }
 }
 
 /// The Trifox client forms reach the planner as they were written: `TOP n
@@ -10235,7 +10272,10 @@ fn parse_non_bare_label_keywords_need_as_for_column_aliases() {
     let SetExpr::Select(select) = query.body.as_ref() else {
         panic!("expected SELECT");
     };
-    assert!(matches!(expr_from_projection(&select.projection[0]), Expr::IsNull(_)));
+    assert!(matches!(
+        expr_from_projection(&select.projection[0]),
+        Expr::IsNull { .. }
+    ));
     pg().verified_stmt("SELECT 1 AS \"second\", c AS year FROM t");
     pg().one_statement_parses_to("SELECT 1 \"second\"", "SELECT 1 AS \"second\"");
 }

@@ -431,7 +431,7 @@ impl TryFrom<Statement> for CreateTableBuilder {
                 with_data,
                 without_oids,
             }),
-            _ => Err(ParserError::ParserError(format!(
+            _ => Err(ParserError::unlocated(format!(
                 "Expected create table statement, but received: {stmt}"
             ))),
         }
@@ -472,9 +472,7 @@ mod tests {
 
         assert_eq!(
             CreateTableBuilder::try_from(stmt).unwrap_err(),
-            ParserError::ParserError(
-                "Expected create table statement, but received: COMMIT".to_owned()
-            )
+            ParserError::unlocated("Expected create table statement, but received: COMMIT")
         );
     }
 }

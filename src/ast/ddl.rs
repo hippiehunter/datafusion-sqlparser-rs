@@ -3983,6 +3983,30 @@ pub struct CreateView {
     pub temporary: bool,
     /// `WITH [ CASCADED | LOCAL ] CHECK OPTION` after the defining query.
     pub check_option: Option<ViewCheckOption>,
+    /// The defining query's first token, the one after `AS`, as the parser
+    /// read it.
+    pub query_start: AttachedToken,
+    /// The token after the defining query, as the parser read it: the first
+    /// token of a clause that follows the query (`WITH [ CASCADED | LOCAL ]
+    /// CHECK OPTION`, Oracle's `WITH READ ONLY` and `WITH CHECK OPTION`, a
+    /// materialized view's `WITH [NO] DATA`), the statement's `;`, or an
+    /// empty token where the input ends.
+    pub query_end: AttachedToken,
+}
+
+impl CreateView {
+    /// The source span of the defining query exactly as its author wrote it:
+    /// from the first token after `AS` to the token after the query, so the
+    /// comments trailing the query are part of it, as Oracle keeps a view's
+    /// text, whatever the query's shape (parentheses, a trailing cast or
+    /// `OVER` clause, an `ORDER BY ... DESC`), and no clause after it is.
+    /// Empty for a statement no parse produced.
+    pub fn defining_query_span(&self) -> Span {
+        if self.query_start.0 == Span::empty() || self.query_end.0 == Span::empty() {
+            return Span::empty();
+        }
+        Span::new(self.query_start.0.start, self.query_end.0.start)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]

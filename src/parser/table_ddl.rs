@@ -330,7 +330,7 @@ impl Parser<'_> {
         }
         let value = self.parse_literal_uint()?;
         let value = i64::try_from(value)
-            .map_err(|_| ParserError::ParserError("statistics target out of range".to_string()))?;
+            .map_err(|_| self.error_at_last("statistics target out of range"))?;
         Ok(if negative { -value } else { value })
     }
 

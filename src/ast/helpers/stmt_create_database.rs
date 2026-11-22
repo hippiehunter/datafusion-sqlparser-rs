@@ -195,7 +195,7 @@ impl TryFrom<Statement> for CreateDatabaseBuilder {
                 compatibility,
                 options,
             }),
-            _ => Err(ParserError::ParserError(format!(
+            _ => Err(ParserError::unlocated(format!(
                 "Expected create database statement, but received: {stmt}"
             ))),
         }
@@ -229,9 +229,7 @@ mod tests {
 
         assert_eq!(
             CreateDatabaseBuilder::try_from(stmt).unwrap_err(),
-            ParserError::ParserError(
-                "Expected create database statement, but received: COMMIT".to_owned()
-            )
+            ParserError::unlocated("Expected create database statement, but received: COMMIT")
         );
     }
 }

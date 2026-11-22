@@ -30,7 +30,7 @@ use sqlparser::ast::{
     OracleObjectTypeMethodModifier, OracleSystemPrivilege, AssignmentTarget,
 };
 use sqlparser::dialect::{OracleDialect, PostgreSqlDialect};
-use sqlparser::parser::Parser;
+use sqlparser::parser::{OracleErrorCode, Parser, ParserError};
 #[cfg(feature = "visitor")]
 use core::ops::ControlFlow;
 #[cfg(feature = "visitor")]
@@ -155,6 +155,15 @@ fn oracle_star_type_modifier_in_any_position() {
         ("NUMBER(*)", "NUMBER", &["*"][..]),
         ("NUMBER(5, *)", "NUMBER", &["5", "*"][..]),
         ("NUMBER(*, *)", "NUMBER", &["*", "*"][..]),
+        // A signed star is read too; the type refuses it (`NUMBER(-*, 2)`:
+        // ORA-01727, the precision's rule; `VECTOR(-*, FLOAT32)`: ORA-51801).
+        ("NUMBER(-*, 2)", "NUMBER", &["-*", "2"][..]),
+        ("VECTOR(-*, FLOAT32)", "VECTOR", &["-*", "FLOAT32"][..]),
+        // A string literal modifier keeps its quotes: the type refuses it by
+        // its own rule, naming it quoted (`VECTOR('3', FLOAT32)`: ORA-51801
+        // `('3')`; `NUMBER(5, '2')`: ORA-01728; W0C4/ora_quoted_modifiers).
+        ("VECTOR('3', FLOAT32)", "VECTOR", &["'3'", "FLOAT32"][..]),
+        ("NUMBER(5, '2')", "NUMBER", &["5", "'2'"][..]),
     ] {
         let sql = format!("CREATE TABLE t (a {written}, b NUMBER)");
         let Statement::CreateTable(table) = assert_oracle_round_trip(&sql) else {
@@ -187,8 +196,8 @@ fn oracle_star_type_modifier_in_any_position() {
         "VECTOR(*,)",
         "VECTOR(, *)",
         "VECTOR(**)",
-        "VECTOR(-*, FLOAT32)",
-        "NUMBER(-*, 2)",
+        "VECTOR(-, FLOAT32)",
+        "NUMBER(-5 *, 2)",
     ] {
         let sql = format!("CREATE TABLE t (a {written})");
         assert!(Parser::parse_sql(&OracleDialect {}, &sql).is_err(), "{sql}");
@@ -6590,5 +6599,465 @@ fn oracle_public_is_a_schema_qualifier() {
         "GRANT SELECT ON public.t TO PUBLIC",
     ] {
         assert_oracle_round_trip(sql);
+    }
+}
+
+/// The refusal `sql` fails with under Oracle: its message and the column of
+/// the token it points at, on the first line.
+fn oracle_rejection(sql: &str) -> (String, u64) {
+    match Parser::parse_sql(&OracleDialect {}, sql) {
+        Err(ParserError::GrammarRejection(rejection)) => {
+            assert_eq!(rejection.location.line, 1, "{sql}: {}", rejection.message);
+            (rejection.message, rejection.location.column)
+        }
+        other => panic!("{sql}: expected an Oracle-coded refusal, got {other:?}"),
+    }
+}
+
+/// Oracle-coded refusals an expression raises: the expression, the message,
+/// the offset in the expression of the token the refusal points at, and
+/// whether SQL a PL/SQL unit embeds refuses it too (a qualified reserved word
+/// may name a PL/SQL record field there, and PL/SQL calls `SYSTIMESTAMP()`).
+const ORACLE_REFUSED_EXPRESSIONS: [(&str, &str, u64, bool); 26] = [
+    // A bare `*` argument outside `COUNT(*)`, `APPROX_COUNT(*, ...)` and
+    // `JSON_OBJECT(*)` (astrm/ora/UNKFN/11, UNKFN/12, UNKFN/13, UNKFN/14);
+    // APPROX_RANK's is refused at its name.
+    ("approx_rank(*)", "ORA-00907: missing right parenthesis", 0, true),
+    ("\"APPROX_RANK\"(*)", "ORA-00907: missing right parenthesis", 0, true),
+    ("sys.approx_rank(*)", "ORA-00936: missing expression", 16, true),
+    ("json_array(*)", "ORA-00936: missing expression", 11, true),
+    ("\"JSON_OBJECT\"(*)", "ORA-00936: missing expression", 15, true),
+    ("json_object(*, 'k' value 1)", "ORA-02000: missing ) keyword", 13, true),
+    ("\"count\"(*)", "ORA-00936: missing expression", 8, true),
+    ("sum(*)", "ORA-00936: missing expression", 4, true),
+    ("count(distinct *)", "ORA-00936: missing expression", 15, true),
+    ("sys.count(*)", "ORA-00936: missing expression", 10, true),
+    ("count(*, 1)", "ORA-00907: missing right parenthesis", 7, true),
+    ("f(1, *)", "ORA-00936: missing expression", 5, true),
+    ("3 = ANY ()", "ORA-00936: missing expression", 9, true),
+    ("3 IN ()", "ORA-00936: missing expression", 6, true),
+    ("3 = ANY (1,)", "ORA-00936: missing expression", 11, true),
+    ("2 ** 3", "ORA-00936: missing expression", 3, true),
+    ("t.level", "ORA-03050: invalid identifier: \"LEVEL\" is a reserved word", 2, false),
+    ("s.user(1)", "ORA-01747: invalid column specification: \"USER\"", 2, false),
+    ("systimestamp()", "ORA-30088: datetime/interval precision is out of range", 13, false),
+    (
+        "to_vector('[1]', 0)",
+        "ORA-51801: Invalid VECTOR type specification: Invalid dimension count (0).",
+        17,
+        true,
+    ),
+    ("to_vector('[1]', 1.5)", "ORA-02017: integer value required", 17, true),
+    (
+        "to_vector('[1]', 2 + 1)",
+        "ORA-51800: Invalid syntax for VECTOR type specification",
+        19,
+        true,
+    ),
+    (
+        "to_vector('[1]', 2, foo)",
+        "ORA-51802: Invalid VECTOR type specification. Invalid dimension format (FOO).",
+        20,
+        true,
+    ),
+    (
+        "to_vector('[1]', 2, float32, foo)",
+        "ORA-51818: Vector rendering format FOO is invalid.",
+        29,
+        true,
+    ),
+    ("vector_distance(a, b, *)", "ORA-00936: missing expression", 22, true),
+    ("vector_distance(a, b, foo)", "ORA-00909: invalid number of arguments", 22, true),
+];
+
+/// Oracle-coded refusals a query raises, as [`ORACLE_REFUSED_EXPRESSIONS`].
+const ORACLE_REFUSED_QUERIES: [(&str, &str, u64, bool); 3] = [
+    (
+        "SELECT 1, 2 sysdate FROM dual",
+        "ORA-00923: FROM keyword not found where expected",
+        12,
+        true,
+    ),
+    ("SELECT 1 FROM sysdate", "ORA-00903: invalid table name", 14, true),
+    (
+        "SELECT c FROM t WHERE t.uid = 1",
+        "ORA-03050: invalid identifier: \"UID\" is a reserved word",
+        24,
+        false,
+    ),
+];
+
+/// Assert that every refusal of `refused` written where `{e}` stands in each
+/// SQL and PL/SQL template is the statement's error, at the token it points
+/// at.
+fn assert_refusals_surface(
+    refused: &[(&str, &str, u64, bool)],
+    sql_templates: &[&str],
+    plsql_templates: &[&str],
+) {
+    for (fragment, message, offset, in_plsql) in refused {
+        let templates = sql_templates
+            .iter()
+            .chain(plsql_templates.iter().filter(|_| *in_plsql));
+        for template in templates {
+            let sql = template.replace("{e}", fragment);
+            let column = sql.find(fragment).unwrap() as u64 + offset + 1;
+            let (reported, reported_column) = oracle_rejection(&sql);
+            assert!(reported.starts_with(message), "{sql}: {reported}");
+            assert_eq!(reported_column, column, "{sql}: {reported}");
+        }
+    }
+}
+
+/// An Oracle-coded refusal is a committed diagnosis: raised deep inside a
+/// statement, it is the statement's error at the token it points at, however
+/// the statement nests it. A speculative reading the parser tries around it
+/// (the word `CASE` read as a column, an `IN` operand read as a list after
+/// failing as a subquery, a derived table read as a join) neither discards
+/// it nor replaces it with its own failure, and a complete-looking prefix of
+/// the statement is not reported as followed by an unexpected token
+/// (ORA-03046 to ORA-03049) in its place (W0C L5; W0C5/02 Q00-Q09).
+#[test]
+fn oracle_refusals_surface_through_every_nesting() {
+    let (message, column) =
+        oracle_rejection("SELECT CASE WHEN 3 = ANY () THEN 'y' ELSE 'n' END a FROM dual");
+    assert_eq!(message, "ORA-00936: missing expression");
+    assert_eq!(column, 27);
+    assert_refusals_surface(
+        &ORACLE_REFUSED_EXPRESSIONS,
+        &[
+            "SELECT CASE WHEN {e} THEN 'y' ELSE 'n' END a FROM dual",
+            "SELECT CASE WHEN c = 1 THEN {e} END FROM t",
+            "SELECT CASE {e} WHEN 1 THEN 2 END FROM dual",
+            "SELECT nvl({e}, 1) FROM dual",
+            "SELECT nvl(1, {e}) FROM dual",
+            "SELECT ({e}) FROM dual",
+            "SELECT * FROM (SELECT {e} FROM dual) q",
+            "SELECT 1 FROM dual WHERE 1 IN (2, {e})",
+            "SELECT 1 FROM dual WHERE 1 IN (SELECT {e} FROM dual)",
+            "SELECT 1, 2, {e} FROM dual",
+            "SELECT * FROM (SELECT 1 c FROM dual WHERE {e}) q",
+            "WITH q AS (SELECT {e} c FROM dual) SELECT c FROM q",
+            "SELECT CASE WHEN (SELECT {e} FROM dual) = 1 THEN 1 END FROM dual",
+            "SELECT 1 FROM dual WHERE EXISTS (SELECT {e} FROM dual)",
+            "UPDATE t SET c = CASE WHEN {e} THEN 1 END",
+        ],
+        &[
+            "DECLARE v NUMBER; BEGIN SELECT CASE WHEN {e} THEN 1 END INTO v FROM dual; END;",
+            "BEGIN UPDATE t SET c = 1 WHERE {e}; END;",
+            "BEGIN FOR r IN (SELECT {e} c FROM dual) LOOP NULL; END LOOP; END;",
+        ],
+    );
+    assert_refusals_surface(
+        &ORACLE_REFUSED_QUERIES,
+        &[
+            "SELECT * FROM ({e}) q",
+            "SELECT 1 FROM dual WHERE 1 IN ({e})",
+            "SELECT CASE WHEN ({e}) = 1 THEN 1 END FROM dual",
+            "SELECT 1 FROM dual WHERE EXISTS ({e})",
+            "WITH w AS ({e}) SELECT * FROM w",
+            "SELECT 1 FROM dual UNION ALL {e}",
+            "SELECT nvl(({e}), 0) FROM dual",
+        ],
+        &[
+            "DECLARE v NUMBER; BEGIN SELECT ({e}) INTO v FROM dual; END;",
+            "BEGIN FOR r IN ({e}) LOOP NULL; END LOOP; END;",
+        ],
+    );
+}
+
+/// The calls whose first argument Oracle's grammar reads as a bare `*`:
+/// COUNT, however an unquoted name spells it or quoted in its folded
+/// spelling, alone or after ALL, as an aggregate, an analytic function, a
+/// KEEP aggregate and nested in another call, APPROX_COUNT with or without
+/// more arguments, and unquoted JSON_OBJECT before its clauses; PostgreSQL's
+/// grammar keeps reading `*` in any call (astrm/ora/UNKFN/11 S1, S2, S4, S10,
+/// S12, S20, S25, S26; UNKFN/12 T1, T2, T10, T12, T13; UNKFN/13 U1, U6).
+#[test]
+fn oracle_star_argument_is_read_by_count_and_approx_count() {
+    for sql in [
+        "SELECT count(*) FROM t",
+        "SELECT CoUnT(*) FROM t",
+        "SELECT \"COUNT\"(*) FROM t",
+        "SELECT count(all *) FROM t",
+        "SELECT count(*) OVER () FROM t",
+        "SELECT g FROM t GROUP BY g HAVING count(*) > 1",
+        "SELECT count( * ) FROM t",
+        "SELECT count(\n*) FROM t",
+        "SELECT nvl(count(*), 0) FROM t",
+        "SELECT count(*) KEEP (DENSE_RANK FIRST ORDER BY x) FROM t",
+        "SELECT g, approx_count(*) FROM t GROUP BY g",
+        "SELECT g, \"APPROX_COUNT\"(*, 'MAX_ERROR') FROM t GROUP BY g",
+        "SELECT json_object(*) FROM t",
+        "SELECT JSON_Object(* RETURNING CLOB) FROM t",
+        "DECLARE n NUMBER; BEGIN SELECT count(*) INTO n FROM t; END;",
+    ] {
+        assert!(Parser::parse_sql(&OracleDialect {}, sql).is_ok(), "{sql}");
+    }
+    for sql in ["SELECT sum(*) FROM t", "SELECT \"count\"(*) FROM t", "SELECT f(1, *) FROM t"] {
+        assert!(
+            !matches!(
+                Parser::parse_sql(&PostgreSqlDialect {}, sql),
+                Err(ParserError::GrammarRejection(rejection)) if rejection.oracle_code.is_some()
+            ),
+            "{sql}"
+        );
+    }
+}
+
+/// A built-in type's modifier written as a string literal is refused by the
+/// type's own range rule at the literal (astrm/ora/W0C4/ora_quoted_modifiers.out).
+#[test]
+fn oracle_string_modifiers_of_built_in_types_are_refused_by_the_type() {
+    let length = "ORA-00910: specified length too long for its datatype";
+    let datetime = "ORA-30088: datetime/interval precision is out of range";
+    for (written, message) in [
+        ("VARCHAR2('10')", length),
+        ("VARCHAR2('10' BYTE)", length),
+        ("NVARCHAR2('10')", length),
+        ("CHAR('3')", length),
+        ("RAW('8')", length),
+        ("TIMESTAMP('3')", datetime),
+        ("TIMESTAMP('3') WITH TIME ZONE", datetime),
+        ("INTERVAL DAY('2') TO SECOND", datetime),
+        ("INTERVAL YEAR('2') TO MONTH", datetime),
+        ("FLOAT('10')", "ORA-01724: floating point precision is out of range (1 to 126)"),
+    ] {
+        let sql = format!("CREATE TABLE t (a {written})");
+        let (reported, column) = oracle_rejection(&sql);
+        assert_eq!(reported, message, "{sql}");
+        assert_eq!(column, sql.find('\'').unwrap() as u64 + 1, "{sql}");
+    }
+}
+
+/// A created PL/SQL unit records where its unit keyword and the `IF` of
+/// `IF NOT EXISTS` stand, as written, past `OR REPLACE`, `EDITIONABLE` and
+/// comments, on any line: the places Oracle's dictionary text of the unit is
+/// cut from (astrm/ora/E1/su_user_source*.out).
+#[test]
+fn oracle_created_units_record_their_unit_and_if_tokens() {
+    let at = |line, column| sqlparser::tokenizer::Location::new(line, column);
+    let parse = |sql: &str| {
+        let mut statements = Parser::parse_sql(&OracleDialect {}, sql).unwrap();
+        assert_eq!(statements.len(), 1, "{sql}");
+        statements.remove(0)
+    };
+    for (sql, unit, if_token) in [
+        ("create package /* c */ if not exists /* d */ p is x number; end;", at(1, 8), Some(at(1, 24))),
+        ("CREATE OR REPLACE EDITIONABLE PACKAGE\n  s.p IS x number; END;", at(1, 31), None),
+        ("Create Package Body p Is end;", at(1, 8), None),
+        ("create package body\nif not exists p is end;", at(1, 8), Some(at(2, 1))),
+    ] {
+        let Statement::OracleCreatePackage(package) = parse(sql) else {
+            panic!("{sql}: not a package");
+        };
+        assert_eq!(package.unit_token.0.start, unit, "{sql}");
+        assert_eq!(package.if_token.map(|token| token.0.start), if_token, "{sql}");
+        // The `;` after END ends the unit and is its last character.
+        let terminator = package.terminator_token.0;
+        assert_eq!(terminator.end.column, sql.lines().last().unwrap().chars().count() as u64 + 1, "{sql}");
+    }
+    let Statement::OracleCreatePackage(package) = parse("create package p is x number; end")
+    else {
+        panic!("not a package");
+    };
+    assert_eq!(package.terminator_token.0, sqlparser::tokenizer::Span::empty());
+    let Statement::OracleCreatePlSqlRoutine(routine) =
+        parse("create function if not exists f return number is begin return 1; end;")
+    else {
+        panic!("not a routine");
+    };
+    assert_eq!((routine.unit_token.0.start, routine.if_token.map(|token| token.0.start)), (at(1, 8), Some(at(1, 17))));
+    let Statement::OracleCreatePlSqlRoutine(routine) =
+        parse("create or replace Procedure pr is begin null; end;")
+    else {
+        panic!("not a routine");
+    };
+    assert_eq!((routine.unit_token.0.start, routine.if_token), (at(1, 19), None));
+    let Statement::OracleCreateTrigger(trigger) = parse(
+        "create trigger if not exists tr before insert on t for each row begin null; end;",
+    ) else {
+        panic!("not a trigger");
+    };
+    assert_eq!((trigger.unit_token.0.start, trigger.if_token.map(|token| token.0.start)), (at(1, 8), Some(at(1, 16))));
+    let Statement::OracleCreateType(object_type) =
+        parse("create noneditionable type if not exists ty as object (a number);")
+    else {
+        panic!("not a type");
+    };
+    assert_eq!((object_type.unit_token.0.start, object_type.if_token.map(|token| token.0.start)), (at(1, 23), Some(at(1, 28))));
+}
+
+/// An Oracle refusal carries its number as a typed code beside its message,
+/// and PostgreSQL's carries none.
+#[test]
+fn oracle_refusals_carry_their_code() {
+    for (sql, code) in [
+        ("SELECT 1 FROM dual WHERE 3 IN ()", OracleErrorCode::Ora(936)),
+        ("SELECT 1 sysdate FROM dual", OracleErrorCode::Ora(923)),
+        ("select 1 from dual 5", OracleErrorCode::Ora(3047)),
+        ("DECLARE when NUMBER; BEGIN NULL; END;", OracleErrorCode::Pls(103)),
+    ] {
+        match Parser::parse_sql(&OracleDialect {}, sql) {
+            Err(ParserError::GrammarRejection(rejection)) => {
+                assert_eq!(rejection.oracle_code, Some(code), "{sql}");
+                assert!(rejection.message.starts_with(&format!("{code}: ")), "{sql}");
+            }
+            other => panic!("{sql}: expected an Oracle-coded refusal, got {other:?}"),
+        }
+    }
+    match Parser::parse_sql(&PostgreSqlDialect {}, "SELECT INTERVAL(-1) '1 second'") {
+        Err(ParserError::GrammarRejection(rejection)) => assert_eq!(rejection.oracle_code, None),
+        other => panic!("expected a PostgreSQL syntax error, got {other:?}"),
+    }
+}
+
+/// The query of a cursor FOR loop whose extent only the `LOOP` after it
+/// marks (the query reads `LOOP` as an alias when it is not parenthesized) is
+/// read inside the PL/SQL unit it stands in, as the rest of the unit is: a
+/// qualified reserved word may name a record field and `sysdate()` is
+/// STANDARD's call there, while the query is still SQL, which has no `**`.
+#[test]
+fn oracle_cursor_for_query_is_read_inside_its_unit() {
+    for sql in [
+        "BEGIN FOR r IN SELECT t.level l FROM t LOOP NULL; END LOOP; END;",
+        "BEGIN FOR r IN SELECT sysdate() d FROM dual LOOP NULL; END LOOP; END;",
+        "BEGIN FOR r IN (SELECT t.level l FROM t) LOOP NULL; END LOOP; END;",
+    ] {
+        parse_one(sql);
+    }
+    let sql = "BEGIN FOR r IN SELECT 2 ** 3 d FROM dual LOOP NULL; END LOOP; END;";
+    let (message, column) = oracle_rejection(sql);
+    assert_eq!(message, "ORA-00936: missing expression");
+    assert_eq!(column, sql.find("**").unwrap() as u64 + 2);
+}
+
+/// The defining query of a view as its author wrote it, read from the source
+/// by the positions the parser recorded: from the first token after `AS` to
+/// the token after the query, so a comment trailing the query is part of it
+/// (Oracle's USER_VIEWS.TEXT keeps it) and no clause after the query is,
+/// whatever the query's shape.
+#[test]
+fn a_view_records_where_its_defining_query_is_in_the_source() {
+    fn defining_query(dialect: &dyn sqlparser::dialect::Dialect, sql: &str) -> String {
+        let document = sqlparser::ParsedSql::parse(dialect, sql).expect(sql);
+        let Some(Statement::CreateView(create)) = document.statements().first() else {
+            panic!("{sql}: not a CREATE VIEW");
+        };
+        document
+            .source_for_span(create.defining_query_span())
+            .unwrap_or_else(|| panic!("{sql}: the defining query has no source"))
+            .to_owned()
+    }
+    let oracle = [
+        (
+            "create view v as /* lead */ select a from t /* trail */;",
+            "select a from t /* trail */",
+        ),
+        (
+            "create view v as\n  select a from t -- trail line\n;",
+            "select a from t -- trail line",
+        ),
+        (
+            "create view v as select a from t order by a desc;",
+            "select a from t order by a desc",
+        ),
+        (
+            "create view v as select cast(a as number(5)) c from t",
+            "select cast(a as number(5)) c from t",
+        ),
+        (
+            "create view v as select a, row_number() over (order by a) r from t;",
+            "select a, row_number() over (order by a) r from t",
+        ),
+        (
+            "create view v as ((select a from t));",
+            "((select a from t))",
+        ),
+        (
+            "create view v as select a from t /* before */ WITH  READ   ONLY;",
+            "select a from t /* before */",
+        ),
+        (
+            "create view v as select a from t where a > 0 with check option constraint v_ck;",
+            "select a from t where a > 0",
+        ),
+        (
+            "create or replace force editioning view v (x) as select a from t;",
+            "select a from t",
+        ),
+        (
+            "create view v default collation using_nls_comp as select a from t;",
+            "select a from t",
+        ),
+        (
+            "CREATE VIEW employee_objects OF employee_t WITH OBJECT IDENTIFIER (employee_id) AS \
+             SELECT employee_id FROM employees WITH READ ONLY",
+            "SELECT employee_id FROM employees",
+        ),
+        (
+            "create materialized view mv build immediate refresh complete on demand as \
+             select a from t;",
+            "select a from t",
+        ),
+        (
+            "create view v as select a from t connect by prior a = b start with a = 1;",
+            "select a from t connect by prior a = b start with a = 1",
+        ),
+    ];
+    for (sql, expected) in oracle {
+        assert_eq!(defining_query(&OracleDialect {}, sql), expected, "{sql}");
+    }
+    let postgres = [
+        (
+            "CREATE VIEW v AS SELECT a::int + 1 AS b FROM t ORDER BY b DESC;",
+            "SELECT a::int + 1 AS b FROM t ORDER BY b DESC",
+        ),
+        (
+            "CREATE VIEW v AS SELECT a FROM t WITH LOCAL CHECK OPTION;",
+            "SELECT a FROM t",
+        ),
+        (
+            "CREATE VIEW v AS SELECT a FROM t WITH CHECK OPTION",
+            "SELECT a FROM t",
+        ),
+        (
+            "CREATE VIEW v AS (SELECT 1) UNION ALL (SELECT 2);",
+            "(SELECT 1) UNION ALL (SELECT 2)",
+        ),
+        (
+            "CREATE VIEW v AS SELECT sum(a) OVER (PARTITION BY b) FROM t; SELECT 2",
+            "SELECT sum(a) OVER (PARTITION BY b) FROM t",
+        ),
+        (
+            "CREATE MATERIALIZED VIEW m AS SELECT a FROM t WITH NO DATA;",
+            "SELECT a FROM t",
+        ),
+        (
+            "CREATE MATERIALIZED VIEW m AS SELECT a FROM t /* last */ WITH DATA",
+            "SELECT a FROM t /* last */",
+        ),
+        (
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS m (x) AS (SELECT a FROM t ORDER BY a DESC) \
+             WITH (maintenance = 'incremental')",
+            "(SELECT a FROM t ORDER BY a DESC)",
+        ),
+        (
+            "CREATE MATERIALIZED VIEW m AS SELECT a FROM t WITH (refresh_policy = 'manual') \
+             WITH NO DATA",
+            "SELECT a FROM t",
+        ),
+        (
+            "CREATE VIEW v WITH (security_barrier = true) AS WITH q AS (SELECT 1 AS x) \
+             SELECT x FROM q /* tail */",
+            "WITH q AS (SELECT 1 AS x) SELECT x FROM q /* tail */",
+        ),
+        (
+            "CREATE RECURSIVE VIEW r (n) AS SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3;",
+            "SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3",
+        ),
+    ];
+    for (sql, expected) in postgres {
+        assert_eq!(defining_query(&PostgreSqlDialect {}, sql), expected, "{sql}");
     }
 }

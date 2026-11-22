@@ -90,20 +90,166 @@ fn query_only_groups_set_operation(query: &Query) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParserError {
-    TokenizerError(String),
-    ParserError(String),
+    /// The text could not be split into tokens.
+    TokenizerError(ParseFailure),
+    /// The tokens do not form a statement the grammar reads.
+    ParserError(ParseFailure),
     RecursionLimitExceeded,
-    /// A PostgreSQL grammar error with its diagnostic text and token location.
+    /// A refusal the dialect's grammar raises itself, in the reference
+    /// database's words: a committed diagnosis (see [`GrammarRejection`]).
     GrammarRejection(GrammarRejection),
 }
 
-/// A refusal the PostgreSQL grammar raises itself, in PostgreSQL's words:
-/// its message, optional hint, and the location of the token it points at.
+/// A tokenizer or parser failure: what went wrong, and where in the source
+/// text, when the failure points at a token of it.
+///
+/// Its text is the message followed by the location (`Expected: ), found:
+/// FROM at Line: 1, Column: 27`); its `Debug` form is that text, quoted, the
+/// form an error wrapping a parser error by `{:?}` shows its reader.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ParseFailure {
+    /// The message, without the location.
+    pub message: String,
+    /// The location of the token the failure points at; `None` when it
+    /// points at none (the end of the input, or tokens read without
+    /// locations).
+    pub location: Option<Location>,
+}
+
+impl ParseFailure {
+    /// A failure that points at no token.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            location: None,
+        }
+    }
+
+    /// A failure at the token at `location`. The location of the end of the
+    /// input, or of a token read without one (line 0), names no token.
+    pub fn at(message: impl Into<String>, location: Location) -> Self {
+        Self {
+            message: message.into(),
+            location: (location.line != 0).then_some(location),
+        }
+    }
+}
+
+impl fmt::Display for ParseFailure {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.message)?;
+        match self.location {
+            Some(location) => write!(f, "{location}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl fmt::Debug for ParseFailure {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        fmt::Debug::fmt(&self.to_string(), f)
+    }
+}
+
+impl ParserError {
+    /// The parse failure `message` at the token at `location`.
+    pub fn at(message: impl Into<String>, location: Location) -> Self {
+        ParserError::ParserError(ParseFailure::at(message, location))
+    }
+
+    /// The parse failure `message`, pointing at no token.
+    pub fn unlocated(message: impl Into<String>) -> Self {
+        ParserError::ParserError(ParseFailure::new(message))
+    }
+
+    /// The location of the token the error points at, the one its text
+    /// names after `at`; `None` when it names none.
+    pub fn location(&self) -> Option<Location> {
+        match self {
+            ParserError::TokenizerError(failure) | ParserError::ParserError(failure) => {
+                failure.location
+            }
+            ParserError::RecursionLimitExceeded => None,
+            ParserError::GrammarRejection(rejection) => {
+                (rejection.location.line != 0).then_some(rejection.location)
+            }
+        }
+    }
+}
+
+/// A refusal a dialect's grammar raises itself, in the words of the database
+/// the dialect follows: PostgreSQL's `syntax error at or near "…"`, or an
+/// Oracle error with its code (`ORA-00936: missing expression`, a reserved
+/// word refused as a name, `PLS-00103`, …). It carries its message, an
+/// optional hint, and the location of the token it points at.
+///
+/// It is a committed diagnosis: the grammar raises it only once it has
+/// recognised the construct it refuses. A speculative parse
+/// ([`Parser::maybe_parse`], [`Parser::try_parse`]) that abandons an
+/// alternative refused this way keeps the refusal, and the statement fails
+/// with it unless the parse gets past its location: a later failure, or the
+/// end of a statement found before it, never replaces it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrammarRejection {
+    /// The whole message, an Oracle refusal's code included
+    /// (`ORA-00936: missing expression`).
     pub message: String,
     pub hint: Option<String>,
     pub location: Location,
+    /// The number an Oracle refusal reports; `None` for PostgreSQL's.
+    pub oracle_code: Option<OracleErrorCode>,
+}
+
+/// The number an Oracle-coded refusal reports, as Oracle writes it at the
+/// head of its message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OracleErrorCode {
+    /// `ORA-nnnnn`: an SQL error.
+    Ora(u32),
+    /// `PLS-nnnnn`: a PL/SQL compilation error.
+    Pls(u32),
+}
+
+impl fmt::Display for OracleErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            OracleErrorCode::Ora(number) => write!(f, "ORA-{number:05}"),
+            OracleErrorCode::Pls(number) => write!(f, "PLS-{number:05}"),
+        }
+    }
+}
+
+/// Oracle's refusal `code: text` of the token at `location`.
+pub(crate) fn oracle_rejection(
+    code: OracleErrorCode,
+    text: impl fmt::Display,
+    location: Location,
+) -> ParserError {
+    ParserError::GrammarRejection(GrammarRejection {
+        message: format!("{code}: {text}"),
+        hint: None,
+        location,
+        oracle_code: Some(code),
+    })
+}
+
+/// The range rule of an Oracle built-in type's modifier, by which Oracle
+/// refuses a modifier it cannot read as a number.
+#[derive(Debug, Clone, Copy)]
+enum OracleTypeModifierRange {
+    /// A character or binary length (ORA-00910).
+    Length,
+    /// A datetime or interval precision (ORA-30088).
+    DatetimePrecision,
+    /// A FLOAT's binary precision (ORA-01724).
+    FloatPrecision,
+}
+
+/// The order of failure locations: by position in the source, a failure at
+/// the end of the input (a location on line 0, which the end-of-input token
+/// carries) after every other.
+fn failure_order(location: Location) -> (bool, Location) {
+    (location.line == 0, location)
 }
 
 /// Diagnostic emitted when `CREATE TABLE` specifies both supported table
@@ -114,7 +260,7 @@ pub const CREATE_TABLE_PLACEMENT_CONFLICT_MESSAGE: &str =
 // Use `Parser::expected` instead, if possible
 macro_rules! parser_err {
     ($MSG:expr, $loc:expr) => {
-        Err(ParserError::ParserError(format!("{}{}", $MSG, $loc)))
+        Err(ParserError::at($MSG, $loc))
     };
 }
 
@@ -511,15 +657,15 @@ pub enum WildcardExpr {
 
 impl From<TokenizerError> for ParserError {
     fn from(e: TokenizerError) -> Self {
-        ParserError::TokenizerError(e.to_string())
+        ParserError::TokenizerError(ParseFailure::at(e.message, e.location))
     }
 }
 
 impl fmt::Display for ParserError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            ParserError::TokenizerError(s) | ParserError::ParserError(s) => {
-                write!(f, "sql parser error: {s}")
+            ParserError::TokenizerError(failure) | ParserError::ParserError(failure) => {
+                write!(f, "sql parser error: {failure}")
             }
             ParserError::RecursionLimitExceeded => {
                 write!(f, "sql parser error: recursion limit exceeded")
@@ -737,6 +883,10 @@ pub struct Parser<'a> {
     /// reference there may name a PL/SQL variable, which PL/SQL resolves
     /// before SQL reads the statement.
     plsql_unit_depth: Cell<usize>,
+    /// The furthest [`GrammarRejection`] of an alternative that a speculative
+    /// parse abandoned while the current statement was read
+    /// ([`Parser::settle_failure`]).
+    abandoned_rejection: RefCell<Option<GrammarRejection>>,
 }
 
 impl<'a> Parser<'a> {
@@ -772,6 +922,7 @@ impl<'a> Parser<'a> {
             plpgsql_block_depth: Cell::new(0),
             plsql_expressions: Cell::new(false),
             plsql_unit_depth: Cell::new(0),
+            abandoned_rejection: RefCell::new(None),
         }
     }
 
@@ -889,10 +1040,11 @@ impl<'a> Parser<'a> {
         if_not_exists: bool,
     ) -> Result<(), ParserError> {
         if self.dialect.is::<OracleDialect>() && or_replace && if_not_exists {
-            return Err(ParserError::ParserError(format!(
-                "ORA-11541: REPLACE and IF NOT EXISTS cannot coexist in the same DDL statement{}",
-                self.peek_token_ref().span.start
-            )));
+            return Err(oracle_rejection(
+                OracleErrorCode::Ora(11541),
+                "REPLACE and IF NOT EXISTS cannot coexist in the same DDL statement",
+                self.peek_token_ref().span.start,
+            ));
         }
         Ok(())
     }
@@ -1027,6 +1179,60 @@ impl<'a> Parser<'a> {
         oracle_unexpected_token_error(unexpected, &following, &token_starts, location)
     }
 
+    /// Keep `error`, when it is a [`GrammarRejection`], as the diagnosis of
+    /// an alternative a speculative parse abandons: the furthest such
+    /// refusal of the statement being read, the first of several at one
+    /// location.
+    fn note_abandoned_alternative(&self, error: &ParserError) {
+        let ParserError::GrammarRejection(rejection) = error else {
+            return;
+        };
+        let mut abandoned = self.abandoned_rejection.borrow_mut();
+        let further = match abandoned.as_ref() {
+            Some(kept) => failure_order(kept.location) < failure_order(rejection.location),
+            None => true,
+        };
+        if further {
+            *abandoned = Some(rejection.clone());
+        }
+    }
+
+    /// The error a parse that failed at `location` reports: `error`, unless
+    /// an alternative abandoned by a speculative parse was refused by the
+    /// grammar at or beyond `location`. That refusal is a committed
+    /// diagnosis the parse never got past, so it is the statement's error
+    /// rather than a failure that followed it, whichever alternative failed
+    /// last (the furthest-failure rule).
+    fn settle_failure(&self, error: ParserError, location: Location) -> ParserError {
+        match self.abandoned_rejection.borrow().as_ref() {
+            Some(abandoned)
+                if failure_order(abandoned.location) >= failure_order(location) =>
+            {
+                ParserError::GrammarRejection(abandoned.clone())
+            }
+            _ => error,
+        }
+    }
+
+    /// The error a parse that failed with `error` reports, when its location
+    /// is known only for a [`GrammarRejection`]: of two refusals, the
+    /// furthest, and at one location the one the parse failed with. Any
+    /// other error stands; where it was raised through [`Parser::expected`]
+    /// it has been settled there.
+    fn settle_error(&self, error: ParserError) -> ParserError {
+        let ParserError::GrammarRejection(rejection) = &error else {
+            return error;
+        };
+        match self.abandoned_rejection.borrow().as_ref() {
+            Some(abandoned)
+                if failure_order(abandoned.location) > failure_order(rejection.location) =>
+            {
+                ParserError::GrammarRejection(abandoned.clone())
+            }
+            _ => error,
+        }
+    }
+
     /// Read expressions with SQL's grammar until the guard drops: an SQL
     /// statement or query, wherever it is written.
     fn enter_sql_expressions(&self) -> ExpressionGrammarGuard<'_> {
@@ -1085,9 +1291,9 @@ impl<'a> Parser<'a> {
         // We're very conservative: only replace errors about keywords (words with letters)
         // Preserve errors about tokens, punctuation, and descriptive phrases
         let should_replace = match &fallback {
-            ParserError::ParserError(msg) => {
+            ParserError::ParserError(failure) => {
                 // Only consider replacing if it starts with "Expected:"
-                if let Some(rest) = msg.strip_prefix("Expected: ") {
+                if let Some(rest) = failure.message.strip_prefix("Expected: ") {
                     if let Some(expected_part) = rest.split(", found:").next() {
                         // Only replace if the expected part is:
                         // 1. A simple word (contains only letters, no spaces, no punctuation)
@@ -1189,6 +1395,28 @@ impl<'a> Parser<'a> {
         self
     }
 
+    /// A parser over `tokens`, a run of this parser's own tokens, that reads
+    /// them as this parser would where they stand: with its options, its
+    /// remaining recursion budget, its parser state and error detail, and
+    /// inside the procedural bodies, PL/SQL units and expression grammar it is
+    /// in. A construct whose extent only a scan of its tokens finds (a FOR
+    /// loop's query before `LOOP`) is read by it.
+    fn sub_parser(&self, tokens: Vec<TokenWithSpan<'a>>) -> Parser<'a> {
+        let parser = Parser::new(self.dialect)
+            .with_options(self.options.clone())
+            .with_recursion_limit(self.recursion_counter.remaining_depth())
+            .with_tokens_with_locations(tokens);
+        parser.state.set(self.state.get());
+        parser.detailed_errors.set(self.detailed_errors.get());
+        parser
+            .procedural_body_depth
+            .set(self.procedural_body_depth.get());
+        parser.plpgsql_block_depth.set(self.plpgsql_block_depth.get());
+        parser.plsql_expressions.set(self.plsql_expressions.get());
+        parser.plsql_unit_depth.set(self.plsql_unit_depth.get());
+        parser
+    }
+
     /// Reset this parser to parse the specified token stream
     pub fn with_tokens_with_locations(self, tokens: Vec<TokenWithSpan<'a>>) -> Self {
         let tokens_include_whitespace = tokens
@@ -1206,6 +1434,7 @@ impl<'a> Parser<'a> {
         self.tokens = tokens;
         self.index = Cell::new(0);
         self.error_tracker.reset();
+        self.abandoned_rejection = RefCell::new(None);
         self
     }
 
@@ -1312,18 +1541,26 @@ impl<'a> Parser<'a> {
                 _ => {}
             }
 
+            // The statement parsed and a token other than its end follows.
+            // That is the error only when no alternative the statement
+            // abandoned was refused at or beyond the token: a refusal there
+            // is what stopped the statement early.
             if expecting_statement_delimiter {
                 if let (true, Some(start)) = (self.dialect.is::<OracleDialect>(), statement_start) {
-                    return Err(self.oracle_statement_end_error(start));
+                    let location = self.peek_token_ref().span.start;
+                    return Err(
+                        self.settle_failure(self.oracle_statement_end_error(start), location)
+                    );
                 }
                 return self.expected("end of statement", self.peek_token());
             }
 
             statement_start = Some(self.index.get());
+            *self.abandoned_rejection.borrow_mut() = None;
             let start = self.peek_token_ref().span.start;
             let statement = match self.parse_statement() {
                 Ok(stmt) => stmt,
-                Err(e) => return self.build_best_error(e),
+                Err(e) => return self.build_best_error(self.settle_error(e)),
             };
             let end = self.get_current_token().span.end;
             stmts.push(statement);
@@ -1771,7 +2008,7 @@ impl<'a> Parser<'a> {
                         // The expression parser handles := as BinaryOperator::Assignment,
                         // so we parse as an expression and check if it's an assignment.
                         self.prev_token();
-                        if let Ok(Some(assignment)) = self.maybe_parse(|parser| {
+                        if let Some(assignment) = self.maybe_parse(|parser| {
                             let expr = parser.parse_expr()?;
                             // Check if this is an assignment expression (target := value).
                             // PL/pgSQL also spells assignment with a bare `=`, which the
@@ -1803,11 +2040,11 @@ impl<'a> Parser<'a> {
                                     parser.peek_token().span.start
                                 )
                             }
-                        }) {
+                        })? {
                             return Ok(assignment);
                         }
                         if self.dialect.is::<OracleDialect>() {
-                            if let Ok(Some(call)) = self.maybe_parse(|parser| {
+                            if let Some(call) = self.maybe_parse(|parser| {
                                 let expr = parser.parse_expr()?;
                                 let function = match expr {
                                     Expr::Function(function) => function,
@@ -1841,7 +2078,7 @@ impl<'a> Parser<'a> {
                                     }
                                 };
                                 Ok(Statement::PlSqlProcedureCall(function))
-                            }) {
+                            })? {
                                 return Ok(call);
                             }
                         }
@@ -3377,7 +3614,7 @@ impl<'a> Parser<'a> {
             "USER" => OracleDropObjectType::User,
             _ => {
                 return parser_err!(
-                    "unsupported Oracle DROP object type: {phrase}",
+                    format!("unsupported Oracle DROP object type: {phrase}"),
                     self.peek_token().span.start
                 )
             }
@@ -3491,7 +3728,7 @@ impl<'a> Parser<'a> {
         };
         if !valid_options {
             return parser_err!(
-                "invalid option sequence for DROP {object_type}",
+                format!("invalid option sequence for DROP {object_type}"),
                 self.peek_token().span.start
             );
         }
@@ -3560,7 +3797,7 @@ impl<'a> Parser<'a> {
             "USER" => OracleAlterObjectType::User,
             _ => {
                 return parser_err!(
-                    "unsupported Oracle ALTER object type: {phrase}",
+                    format!("unsupported Oracle ALTER object type: {phrase}"),
                     self.peek_token().span.start
                 )
             }
@@ -4112,7 +4349,7 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 return parser_err!(
-                    "unsupported structured Oracle command: {action} {object_type}",
+                    format!("unsupported structured Oracle command: {action} {object_type}"),
                     self.peek_token().span.start
                 )
             }
@@ -4622,7 +4859,7 @@ impl<'a> Parser<'a> {
                 }
             }
         } else {
-            return Err(ParserError::ParserError(
+            return Err(self.error_at_next(
                 "Expected AS or IN after FOR loop_name".to_string(),
             ));
         };
@@ -4752,11 +4989,11 @@ impl<'a> Parser<'a> {
                     #[cfg(not(feature = "bigdecimal"))]
                     let slice = n.parse::<u32>();
                     Some(slice.map_err(|_| {
-                        ParserError::ParserError("Invalid SLICE number".to_string())
+                        self.error_at_last("Invalid SLICE number".to_string())
                     })?)
                 }
                 _ => {
-                    return Err(ParserError::ParserError(
+                    return Err(self.error_at_last(
                         "SLICE requires an integer literal".to_string(),
                     ));
                 }
@@ -6580,16 +6817,20 @@ impl<'a> Parser<'a> {
                     // 2. The word is used as an identifier, e.g. `SELECT MAX(interval) FROM tbl`
                     // We first try to parse the word as an identifier and if that fails
                     // we rollback and return the parsing error we got from trying to parse a
-                    // special expression (to maintain backwards compatibility of parsing errors).
+                    // special expression, or the furthest refusal of either reading.
+                    // The identifier reading succeeding is not the end of it: a
+                    // refusal of the special expression stays the statement's
+                    // diagnosis unless the statement gets past it
+                    // ([`Parser::settle_failure`]).
                     Err(e) => {
                         if !self.dialect.is_reserved_for_identifier(keyword) {
-                            if let Ok(Some(expr)) = self.maybe_parse(|parser| {
+                            if let Some(expr) = self.maybe_parse(|parser| {
                                 parser.parse_expr_prefix_by_unreserved_word(&w, span)
-                            }) {
+                            })? {
                                 return Ok(expr);
                             }
                         }
-                        return Err(e);
+                        return Err(self.settle_error(e));
                     }
                 }
             } // End of BorrowedToken::Word
@@ -6655,7 +6896,7 @@ impl<'a> Parser<'a> {
                     BorrowedToken::QuestionMarkDash => UnaryOperator::QuestionDash,
                     BorrowedToken::QuestionPipe => UnaryOperator::QuestionPipe,
                     _ => {
-                        return Err(ParserError::ParserError(format!(
+                        return Err(self.error_at_last(format!(
                             "Unexpected token in unary operator parsing: {tok:?}"
                         )));
                     }
@@ -6898,7 +7139,11 @@ impl<'a> Parser<'a> {
         } else if self.maybe_parse_outer_join_operator() {
             if !Self::is_all_ident(&root, &chain) {
                 if self.dialect.is::<OracleDialect>() {
-                    return parser_err!("ORA-00936: missing expression", root.span().start);
+                    return Err(oracle_rejection(
+                        OracleErrorCode::Ora(936),
+                        "missing expression",
+                        root.span().start,
+                    ));
                 }
                 return self.expected_at("column identifier before (+)", tok_index);
             };
@@ -7222,6 +7467,9 @@ impl<'a> Parser<'a> {
         qualified: bool,
     ) -> Result<Function, ParserError> {
         self.expect_token(&BorrowedToken::LParen)?;
+        if self.dialect.is::<OracleDialect>() {
+            self.refuse_oracle_star_argument(&name, qualified)?;
+        }
 
         // The parentheses end a column definition's restricted expression:
         // `DEFAULT lower('a' COLLATE "C")` collates the argument.
@@ -7306,6 +7554,98 @@ impl<'a> Parser<'a> {
             over,
             within_group,
         })
+    }
+
+    /// Oracle's grammar reads a bare `*` as the first argument of three calls
+    /// only, named by an unqualified name: `COUNT(*)` and `COUNT(ALL *)`,
+    /// where the `*` is the whole argument list, and `APPROX_COUNT(* [,
+    /// ...])`, whose name may also be quoted in its folded spelling
+    /// (`"COUNT"`, not `"count"` or `sys.count`); and `JSON_OBJECT(* [clauses])`,
+    /// a keyword of its grammar that no quoted name spells. Any other call's
+    /// `*`, `COUNT(DISTINCT *)`'s and `COUNT(UNIQUE *)`'s among them, is
+    /// ORA-00936 at it; `COUNT(*` followed by anything but `)` is ORA-00907 at
+    /// what follows, and `JSON_OBJECT(*,` ORA-02000 at the comma (UNKFN/02
+    /// Q5, UNKFN/11, UNKFN/12, UNKFN/13). A `*` after the first argument is
+    /// refused where the argument list reads it.
+    fn refuse_oracle_star_argument(
+        &self,
+        name: &ObjectName,
+        qualified: bool,
+    ) -> Result<(), ParserError> {
+        let quantifier = match &self.peek_token_ref().token {
+            BorrowedToken::Word(word)
+                if word.quote_style.is_none()
+                    && matches!(
+                        word.keyword,
+                        Keyword::ALL | Keyword::DISTINCT | Keyword::UNIQUE
+                    ) =>
+            {
+                Some(word.keyword)
+            }
+            _ => None,
+        };
+        let star_offset = usize::from(quantifier.is_some());
+        let star = self.peek_nth_token_ref(star_offset);
+        if star.token != BorrowedToken::Mul {
+            return Ok(());
+        }
+        let builtin = |builtin: &str| {
+            !qualified
+                && matches!(name.0.as_slice(), [part] if part.as_ident().is_some_and(|ident| {
+                    match ident.quote_style {
+                        None => ident.value.eq_ignore_ascii_case(builtin),
+                        Some('"') => ident.value == builtin,
+                        Some(_) => false,
+                    }
+                }))
+        };
+        if builtin("APPROX_COUNT") {
+            return Ok(());
+        }
+        // APPROX_RANK's argument list is `[PARTITION BY ...] ORDER BY ...`:
+        // a `*` there is ORA-00907 at the function's name (UNKFN/14 V5, V11,
+        // V12).
+        if builtin("APPROX_RANK") {
+            let location = name.0.first().and_then(|part| part.as_ident())
+                .map_or(star.span.start, |ident| ident.span.start);
+            return Err(oracle_rejection(
+                OracleErrorCode::Ora(907),
+                "missing right parenthesis",
+                location,
+            ));
+        }
+        let json_object = !qualified
+            && quantifier.is_none()
+            && matches!(name.0.as_slice(), [part] if part.as_ident().is_some_and(|ident| {
+                ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("JSON_OBJECT")
+            }));
+        if json_object {
+            let after = self.peek_nth_token_ref(star_offset + 1);
+            if after.token == BorrowedToken::Comma {
+                return Err(oracle_rejection(
+                    OracleErrorCode::Ora(2000),
+                    "missing ) keyword",
+                    after.span.start,
+                ));
+            }
+            return Ok(());
+        }
+        if builtin("COUNT") && matches!(quantifier, None | Some(Keyword::ALL)) {
+            let after = self.peek_nth_token_ref(star_offset + 1);
+            if after.token == BorrowedToken::RParen {
+                return Ok(());
+            }
+            return Err(oracle_rejection(
+                OracleErrorCode::Ora(907),
+                "missing right parenthesis",
+                after.span.start,
+            ));
+        }
+        Err(oracle_rejection(
+            OracleErrorCode::Ora(936),
+            "missing expression",
+            star.span.start,
+        ))
     }
 
     /// Optionally parses a null treatment clause.
@@ -7782,7 +8122,7 @@ impl<'a> Parser<'a> {
         let syntax = if self.parse_keyword(Keyword::FROM) {
             ExtractSyntax::From
         } else {
-            return Err(ParserError::ParserError("Expected FROM".to_string()));
+            return Err(self.error_at_next("Expected FROM".to_string()));
         };
 
         let expr = self.parse_expr()?;
@@ -7806,7 +8146,7 @@ impl<'a> Parser<'a> {
             match self.parse_value()?.value {
                 Value::Number(n, s) => CeilFloorKind::Scale(Value::Number(n, s)),
                 _ => {
-                    return Err(ParserError::ParserError(
+                    return Err(self.error_at_last(
                         "Scale field can only be of number type".to_string(),
                     ));
                 }
@@ -8525,6 +8865,7 @@ impl<'a> Parser<'a> {
             },
             hint: None,
             location: token.span.start,
+            oracle_code: None,
         })
     }
 
@@ -9739,10 +10080,11 @@ impl<'a> Parser<'a> {
     fn parse_list_element_expr(&self) -> Result<Expr, ParserError> {
         let next = self.peek_token_ref();
         if next.token == BorrowedToken::RParen && self.dialect.is::<OracleDialect>() {
-            return Err(ParserError::ParserError(format!(
-                "ORA-00936: missing expression{}",
-                next.span.start
-            )));
+            return Err(oracle_rejection(
+                OracleErrorCode::Ora(936),
+                "missing expression",
+                next.span.start,
+            ));
         }
         self.parse_expr()
     }
@@ -10070,6 +10412,54 @@ impl<'a> Parser<'a> {
         AttachedToken::from(self.get_current_token())
     }
 
+    /// The token that ends the clause the parser just read: the next token
+    /// it has not consumed, whose start is where the clause's text ends, its
+    /// trailing comments included. At the end of the input, an empty token
+    /// where the input ends.
+    fn attached_boundary_token(&self) -> AttachedToken {
+        let next = self.peek_token_ref();
+        if next.token != BorrowedToken::EOF {
+            return AttachedToken::from(next);
+        }
+        let end = self
+            .tokens
+            .last()
+            .map_or(next.span.start, |token| token.span.end);
+        AttachedToken(Span::new(end, end), None)
+    }
+
+    /// The parse failure `message` at the token the parser reads next: the
+    /// one it refuses.
+    fn error_at_next(&self, message: impl Into<String>) -> ParserError {
+        ParserError::at(message, self.peek_token_ref().span.start)
+    }
+
+    /// The parse failure `message` at the token the parser read last: the
+    /// one it refuses once it has read it (a repeated clause's keyword, a
+    /// literal out of range).
+    fn error_at_last(&self, message: impl Into<String>) -> ParserError {
+        ParserError::at(message, self.get_current_token().span.start)
+    }
+
+    /// The `;` that ends an Oracle PL/SQL unit when it is next, else an empty
+    /// token: part of the unit's own text, though the statement list reads
+    /// it as the statement's delimiter, so it is not consumed.
+    fn peek_terminator_token(&self) -> AttachedToken {
+        let next = self.peek_token_ref();
+        if next.token == BorrowedToken::SemiColon {
+            AttachedToken::from(next)
+        } else {
+            AttachedToken::empty()
+        }
+    }
+
+    /// `IF NOT EXISTS`, consumed when it is next: its `IF` token.
+    fn parse_if_not_exists_token(&self) -> Option<AttachedToken> {
+        let if_token = AttachedToken::from(self.peek_token_ref());
+        self.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS])
+            .then_some(if_token)
+    }
+
     /// Returns a reference to the previous token
     ///
     /// Does not advance the current token.
@@ -10111,48 +10501,48 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Report `found` was encountered instead of `expected`
+    /// Report `found` was encountered instead of `expected`, unless an
+    /// alternative a speculative parse abandoned was refused at or beyond it
+    /// (see [`GrammarRejection`]).
     pub fn expected<T>(&self, expected: &str, found: TokenWithSpan) -> Result<T, ParserError> {
-        if !self.detailed_errors.get() {
-            return Err(ParserError::ParserError(String::new()));
-        }
-        self.error_tracker.record(
-            self.index.get(),
-            ExpectedItem::Category(expected.to_string()),
-        );
-        parser_err!(
-            format!("Expected: {expected}, found: {found}"),
-            found.span.start
-        )
+        self.expected_ref(expected, &found)
     }
 
-    /// report `found` was encountered instead of `expected`
+    /// report `found` was encountered instead of `expected`, unless an
+    /// alternative a speculative parse abandoned was refused at or beyond it
+    /// (see [`GrammarRejection`]).
     pub fn expected_ref<T>(&self, expected: &str, found: &TokenWithSpan) -> Result<T, ParserError> {
-        if !self.detailed_errors.get() {
-            return Err(ParserError::ParserError(String::new()));
-        }
-        self.error_tracker.record(
-            self.index.get(),
-            ExpectedItem::Category(expected.to_string()),
-        );
-        parser_err!(
-            format!("Expected: {expected}, found: {found}"),
-            found.span.start
-        )
+        let error = if self.detailed_errors.get() {
+            self.error_tracker.record(
+                self.index.get(),
+                ExpectedItem::Category(expected.to_string()),
+            );
+            ParserError::at(
+                format!("Expected: {expected}, found: {found}"),
+                found.span.start,
+            )
+        } else {
+            ParserError::at(String::new(), found.span.start)
+        };
+        Err(self.settle_failure(error, found.span.start))
     }
 
-    /// Report that the token at `index` was found instead of `expected`.
+    /// Report that the token at `index` was found instead of `expected`,
+    /// unless an alternative a speculative parse abandoned was refused at or
+    /// beyond it (see [`GrammarRejection`]).
     pub fn expected_at<T>(&self, expected: &str, index: usize) -> Result<T, ParserError> {
-        if !self.detailed_errors.get() {
-            return Err(ParserError::ParserError(String::new()));
-        }
         let found = self.tokens.get(index).unwrap_or(&EOF_TOKEN);
-        self.error_tracker
-            .record(index, ExpectedItem::Category(expected.to_string()));
-        parser_err!(
-            format!("Expected: {expected}, found: {found}"),
-            found.span.start
-        )
+        let error = if self.detailed_errors.get() {
+            self.error_tracker
+                .record(index, ExpectedItem::Category(expected.to_string()));
+            ParserError::at(
+                format!("Expected: {expected}, found: {found}"),
+                found.span.start,
+            )
+        } else {
+            ParserError::at(String::new(), found.span.start)
+        };
+        Err(self.settle_failure(error, found.span.start))
     }
 
     /// If the current token is the `expected` keyword, consume it and returns
@@ -10258,7 +10648,7 @@ impl<'a> Parser<'a> {
         if let Some(keyword) = self.parse_one_of_keywords(keywords) {
             Ok(keyword)
         } else if !self.detailed_errors.get() {
-            Err(ParserError::ParserError(String::new()))
+            Err(ParserError::at(String::new(), self.peek_token_ref().span.start))
         } else {
             let keywords: Vec<String> = keywords.iter().map(|x| format!("{x:?}")).collect();
             self.expected_ref(
@@ -10276,7 +10666,7 @@ impl<'a> Parser<'a> {
         if self.parse_keyword(expected) {
             Ok(self.get_current_token().clone())
         } else if !self.detailed_errors.get() {
-            Err(ParserError::ParserError(String::new()))
+            Err(ParserError::at(String::new(), self.peek_token_ref().span.start))
         } else {
             self.error_tracker
                 .record(self.index.get(), ExpectedItem::Keyword(expected));
@@ -10294,7 +10684,7 @@ impl<'a> Parser<'a> {
         if self.parse_keyword(expected) {
             Ok(())
         } else if !self.detailed_errors.get() {
-            Err(ParserError::ParserError(String::new()))
+            Err(ParserError::at(String::new(), self.peek_token_ref().span.start))
         } else {
             self.error_tracker
                 .record(self.index.get(), ExpectedItem::Keyword(expected));
@@ -10356,7 +10746,7 @@ impl<'a> Parser<'a> {
         if self.peek_token_ref() == expected {
             Ok(self.next_token())
         } else if !self.detailed_errors.get() {
-            Err(ParserError::ParserError(String::new()))
+            Err(ParserError::at(String::new(), self.peek_token_ref().span.start))
         } else {
             self.error_tracker
                 .record(self.index.get(), ExpectedItem::Token(expected.to_string()));
@@ -10369,10 +10759,13 @@ impl<'a> Parser<'a> {
         <T as FromStr>::Err: Display,
     {
         s.parse::<T>().map_err(|e| {
-            ParserError::ParserError(format!(
-                "Could not parse '{s}' as {}: {e}{loc}",
-                core::any::type_name::<T>()
-            ))
+            ParserError::at(
+                format!(
+                    "Could not parse '{s}' as {}: {e}",
+                    core::any::type_name::<T>()
+                ),
+                loc,
+            )
         })
     }
 
@@ -10606,7 +10999,9 @@ impl<'a> Parser<'a> {
 
     /// Run a parser method `f`, reverting back to the current position if unsuccessful.
     /// Returns `ParserError::RecursionLimitExceeded` if `f` returns a `RecursionLimitExceeded`.
-    /// Returns `Ok(None)` if `f` returns any other error.
+    /// Returns `Ok(None)` if `f` returns any other error; a
+    /// [`GrammarRejection`] among them stays the statement's diagnosis
+    /// unless the parse gets past it ([`Parser::try_parse`]).
     pub fn maybe_parse<T, F>(&self, f: F) -> Result<Option<T>, ParserError>
     where
         F: FnMut(&Parser) -> Result<T, ParserError>,
@@ -10619,6 +11014,11 @@ impl<'a> Parser<'a> {
     }
 
     /// Run a parser method `f`, reverting back to the current position if unsuccessful.
+    ///
+    /// The caller may go on with another alternative. A
+    /// [`GrammarRejection`] `f` fails with is kept as the diagnosis of the
+    /// abandoned alternative: should the statement then fail at or before its
+    /// location, or end there, the refusal is the statement's error.
     pub fn try_parse<T, F>(&self, mut f: F) -> Result<T, ParserError>
     where
         F: FnMut(&Parser) -> Result<T, ParserError>,
@@ -10627,8 +11027,8 @@ impl<'a> Parser<'a> {
         match f(self) {
             Ok(t) => Ok(t),
             Err(e) => {
-                // Unwind stack if limit exceeded
                 self.index.set(index);
+                self.note_abandoned_alternative(&e);
                 Err(e)
             }
         }
@@ -10742,8 +11142,8 @@ impl<'a> Parser<'a> {
             };
             if let Some(kind) = special_table_kind {
                 if or_replace {
-                    return Err(ParserError::ParserError(
-                        "OR REPLACE is not valid for this Oracle table kind".into(),
+                    return Err(self.error_at_last(
+                        "OR REPLACE is not valid for this Oracle table kind",
                     ));
                 }
                 return self.parse_oracle_special_create_table(kind);
@@ -10947,8 +11347,8 @@ impl<'a> Parser<'a> {
                     return self.expected("HASHING clause", self.peek_token());
                 }
                 if kind == OracleCreateTableKind::Immutable && hashing.is_some() {
-                    return Err(ParserError::ParserError(
-                        "HASHING is not valid for an immutable table".into(),
+                    return Err(self.error_at_last(
+                        "HASHING is not valid for an immutable table",
                     ));
                 }
                 OracleCreateTableOptions::Retention {
@@ -11199,8 +11599,8 @@ impl<'a> Parser<'a> {
                     //   CREATE DATABASE db OWNER role
                     //   CREATE DATABASE db WITH OWNER = role
                     if owner.is_some() {
-                        return Err(ParserError::ParserError(
-                            "OWNER specified more than once".into(),
+                        return Err(self.error_at_last(
+                            "OWNER specified more than once",
                         ));
                     }
                     let _ = self.consume_token(&BorrowedToken::Eq);
@@ -11209,8 +11609,8 @@ impl<'a> Parser<'a> {
                 Some(Keyword::COMPATIBILITY) => {
                     // Gantry: CREATE DATABASE db COMPATIBILITY 'oracle'
                     if compatibility.is_some() {
-                        return Err(ParserError::ParserError(
-                            "COMPATIBILITY specified more than once".into(),
+                        return Err(self.error_at_last(
+                            "COMPATIBILITY specified more than once",
                         ));
                     }
                     let _ = self.consume_token(&BorrowedToken::Eq);
@@ -11457,7 +11857,7 @@ impl<'a> Parser<'a> {
         }
 
         // Try to parse as ObjectName for %TYPE or %ROWTYPE
-        if let Ok(Some(result)) = self.maybe_parse(|parser| {
+        if let Some(result) = self.maybe_parse(|parser| {
             let name = parser.parse_object_name(false)?;
             let referenced = if parser.consume_token(&BorrowedToken::Mod) {
                 if parser.parse_keyword(Keyword::TYPE) {
@@ -11471,7 +11871,7 @@ impl<'a> Parser<'a> {
                 return parser.expected("% after object name", parser.peek_token());
             };
             parser.parse_sql_psm_array_suffix(referenced)
-        }) {
+        })? {
             return Ok(result);
         }
 
@@ -11551,7 +11951,9 @@ impl<'a> Parser<'a> {
         editionable: Option<bool>,
         kind: OraclePlSqlRoutineKind,
     ) -> Result<Statement, ParserError> {
-        let if_not_exists = self.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
+        let unit_token = self.attached_token_from_current();
+        let if_token = self.parse_if_not_exists_token();
+        let if_not_exists = if_token.is_some();
         self.refuse_oracle_replace_if_not_exists(or_replace, if_not_exists)?;
         // ORA-04050 (W0C5/03 A11, A12).
         self.refuse_oracle_reserved_name_ahead(OracleNamePosition::PlSqlUnit)?;
@@ -11559,6 +11961,9 @@ impl<'a> Parser<'a> {
         Ok(Statement::OracleCreatePlSqlRoutine(
             OracleCreatePlSqlRoutine {
                 create_token,
+                unit_token,
+                if_token,
+                terminator_token: self.peek_terminator_token(),
                 or_replace,
                 editionable,
                 if_not_exists,
@@ -11573,8 +11978,10 @@ impl<'a> Parser<'a> {
         or_replace: bool,
         editionable: Option<bool>,
     ) -> Result<Statement, ParserError> {
+        let unit_token = self.attached_token_from_current();
         let is_body = self.parse_keyword(Keyword::BODY);
-        let if_not_exists = self.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
+        let if_token = self.parse_if_not_exists_token();
+        let if_not_exists = if_token.is_some();
         self.refuse_oracle_replace_if_not_exists(or_replace, if_not_exists)?;
         let name = self.parse_object_name(false)?;
         // ORA-04050 (W0C5/03 A13).
@@ -11633,6 +12040,9 @@ impl<'a> Parser<'a> {
 
         Ok(Statement::OracleCreatePackage(OracleCreatePackage {
             create_token,
+            unit_token,
+            if_token,
+            terminator_token: self.peek_terminator_token(),
             or_replace,
             editionable,
             is_body,
@@ -11652,7 +12062,9 @@ impl<'a> Parser<'a> {
         or_replace: bool,
         editionable: Option<bool>,
     ) -> Result<Statement, ParserError> {
-        let if_not_exists = self.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
+        let unit_token = self.attached_token_from_current();
+        let if_token = self.parse_if_not_exists_token();
+        let if_not_exists = if_token.is_some();
         self.refuse_oracle_replace_if_not_exists(or_replace, if_not_exists)?;
         let name = self.parse_object_name(false)?;
         // ORA-04070 (W0C5/03 A14).
@@ -11788,6 +12200,9 @@ impl<'a> Parser<'a> {
         };
         Ok(Statement::OracleCreateTrigger(OracleCreateTrigger {
             create_token,
+            unit_token,
+            if_token,
+            terminator_token: self.peek_terminator_token(),
             or_replace,
             editionable,
             if_not_exists,
@@ -11849,10 +12264,12 @@ impl<'a> Parser<'a> {
         or_replace: bool,
         editionable: Option<bool>,
     ) -> Result<Statement, ParserError> {
+        let unit_token = self.attached_token_from_current();
         let is_body = self.parse_keyword(Keyword::BODY);
         // Oracle 23ai creates a type or type body `IF NOT EXISTS` (W0C5/02
         // I-TYPE, I-TYPEBODY).
-        let if_not_exists = self.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
+        let if_token = self.parse_if_not_exists_token();
+        let if_not_exists = if_token.is_some();
         self.refuse_oracle_replace_if_not_exists(or_replace, if_not_exists)?;
         let name = self.parse_object_name(false)?;
         let definition = if is_body {
@@ -11903,6 +12320,9 @@ impl<'a> Parser<'a> {
         };
         Ok(Statement::OracleCreateType(OracleCreateType {
             create_token,
+            unit_token,
+            if_token,
+            terminator_token: self.peek_terminator_token(),
             or_replace,
             editionable,
             is_body,
@@ -12624,7 +13044,7 @@ impl<'a> Parser<'a> {
         let end_label = if self.peek_token() != BorrowedToken::SemiColon
             && self.peek_token() != BorrowedToken::EOF
         {
-            self.maybe_parse(|p| p.parse_identifier()).ok().flatten()
+            self.maybe_parse(|p| p.parse_identifier())?
         } else {
             None
         };
@@ -12686,9 +13106,13 @@ impl<'a> Parser<'a> {
         }
         let mut body = Body::default();
         loop {
-            fn ensure_not_set<T>(field: &Option<T>, name: &str) -> Result<(), ParserError> {
+            fn ensure_not_set<T>(
+                parser: &Parser,
+                field: &Option<T>,
+                name: &str,
+            ) -> Result<(), ParserError> {
                 if field.is_some() {
-                    return Err(ParserError::ParserError(format!(
+                    return Err(parser.error_at_last(format!(
                         "{name} specified more than once",
                     )));
                 }
@@ -12716,16 +13140,16 @@ impl<'a> Parser<'a> {
                         .push(self.parse_create_function_as_body()?);
                 }
             } else if self.parse_keyword(Keyword::LANGUAGE) {
-                ensure_not_set(&body.language, "LANGUAGE")?;
+                ensure_not_set(self, &body.language, "LANGUAGE")?;
                 body.language = Some(self.parse_identifier()?);
             } else if self.parse_keyword(Keyword::IMMUTABLE) {
-                ensure_not_set(&body.behavior, "IMMUTABLE | STABLE | VOLATILE")?;
+                ensure_not_set(self, &body.behavior, "IMMUTABLE | STABLE | VOLATILE")?;
                 body.behavior = Some(FunctionBehavior::Immutable);
             } else if self.parse_keyword(Keyword::STABLE) {
-                ensure_not_set(&body.behavior, "IMMUTABLE | STABLE | VOLATILE")?;
+                ensure_not_set(self, &body.behavior, "IMMUTABLE | STABLE | VOLATILE")?;
                 body.behavior = Some(FunctionBehavior::Stable);
             } else if self.parse_keyword(Keyword::VOLATILE) {
-                ensure_not_set(&body.behavior, "IMMUTABLE | STABLE | VOLATILE")?;
+                ensure_not_set(self, &body.behavior, "IMMUTABLE | STABLE | VOLATILE")?;
                 body.behavior = Some(FunctionBehavior::Volatile);
             } else if self.parse_keywords(&[
                 Keyword::CALLED,
@@ -12734,6 +13158,7 @@ impl<'a> Parser<'a> {
                 Keyword::INPUT,
             ]) {
                 ensure_not_set(
+                    self,
                     &body.called_on_null,
                     "CALLED ON NULL INPUT | RETURNS NULL ON NULL INPUT | STRICT",
                 )?;
@@ -12746,18 +13171,20 @@ impl<'a> Parser<'a> {
                 Keyword::INPUT,
             ]) {
                 ensure_not_set(
+                    self,
                     &body.called_on_null,
                     "CALLED ON NULL INPUT | RETURNS NULL ON NULL INPUT | STRICT",
                 )?;
                 body.called_on_null = Some(FunctionCalledOnNull::ReturnsNullOnNullInput);
             } else if self.parse_keyword(Keyword::STRICT) {
                 ensure_not_set(
+                    self,
                     &body.called_on_null,
                     "CALLED ON NULL INPUT | RETURNS NULL ON NULL INPUT | STRICT",
                 )?;
                 body.called_on_null = Some(FunctionCalledOnNull::Strict);
             } else if self.parse_keyword(Keyword::PARALLEL) {
-                ensure_not_set(&body.parallel, "PARALLEL { UNSAFE | RESTRICTED | SAFE }")?;
+                ensure_not_set(self, &body.parallel, "PARALLEL { UNSAFE | RESTRICTED | SAFE }")?;
                 if self.parse_keyword(Keyword::UNSAFE) {
                     body.parallel = Some(FunctionParallel::Unsafe);
                 } else if self.parse_keyword(Keyword::RESTRICTED) {
@@ -12770,7 +13197,7 @@ impl<'a> Parser<'a> {
             } else if self.parse_keywords(&[Keyword::EXTERNAL, Keyword::SECURITY])
                 || self.parse_keyword(Keyword::SECURITY)
             {
-                ensure_not_set(&body.security, "SECURITY")?;
+                ensure_not_set(self, &body.security, "SECURITY")?;
                 body.security = if self.parse_keyword(Keyword::INVOKER) {
                     Some(ProcedureSecurity::Invoker)
                 } else if self.parse_keyword(Keyword::DEFINER) {
@@ -12779,40 +13206,40 @@ impl<'a> Parser<'a> {
                     return self.expected("INVOKER or DEFINER after SECURITY", self.peek_token());
                 };
             } else if self.parse_keywords(&[Keyword::NOT, Keyword::LEAKPROOF]) {
-                ensure_not_set(&body.leakproof, "LEAKPROOF | NOT LEAKPROOF")?;
+                ensure_not_set(self, &body.leakproof, "LEAKPROOF | NOT LEAKPROOF")?;
                 body.leakproof = Some(false);
             } else if self.parse_keyword(Keyword::LEAKPROOF) {
-                ensure_not_set(&body.leakproof, "LEAKPROOF | NOT LEAKPROOF")?;
+                ensure_not_set(self, &body.leakproof, "LEAKPROOF | NOT LEAKPROOF")?;
                 body.leakproof = Some(true);
             } else if self.parse_keyword(Keyword::COST) {
-                ensure_not_set(&body.cost, "COST")?;
+                ensure_not_set(self, &body.cost, "COST")?;
                 body.cost = Some(self.parse_expr()?);
             } else if self.parse_keyword(Keyword::ROWS) {
-                ensure_not_set(&body.rows, "ROWS")?;
+                ensure_not_set(self, &body.rows, "ROWS")?;
                 body.rows = Some(self.parse_expr()?);
             } else if self.parse_keyword(Keyword::WINDOW) {
                 if body.window {
-                    return Err(ParserError::ParserError(
+                    return Err(self.error_at_last(
                         "WINDOW specified more than once".to_string(),
                     ));
                 }
                 body.window = true;
             } else if self.parse_keyword(Keyword::SUPPORT) {
-                ensure_not_set(&body.support, "SUPPORT")?;
+                ensure_not_set(self, &body.support, "SUPPORT")?;
                 body.support = Some(self.parse_object_name(false)?);
             } else if self.parse_keyword(Keyword::SET) {
                 body.set_options.push(self.parse_routine_set_config()?);
             } else if self.parse_keywords(&[Keyword::READS, Keyword::SQL, Keyword::DATA]) {
-                ensure_not_set(&body.sql_data_access, "SQL data access")?;
+                ensure_not_set(self, &body.sql_data_access, "SQL data access")?;
                 body.sql_data_access = Some(SqlDataAccess::ReadsSqlData);
             } else if self.parse_keywords(&[Keyword::MODIFIES, Keyword::SQL, Keyword::DATA]) {
-                ensure_not_set(&body.sql_data_access, "SQL data access")?;
+                ensure_not_set(self, &body.sql_data_access, "SQL data access")?;
                 body.sql_data_access = Some(SqlDataAccess::ModifiesSqlData);
             } else if self.parse_keywords(&[Keyword::CONTAINS, Keyword::SQL]) {
-                ensure_not_set(&body.sql_data_access, "SQL data access")?;
+                ensure_not_set(self, &body.sql_data_access, "SQL data access")?;
                 body.sql_data_access = Some(SqlDataAccess::ContainsSql);
             } else if self.parse_keywords(&[Keyword::NO, Keyword::SQL]) {
-                ensure_not_set(&body.sql_data_access, "SQL data access")?;
+                ensure_not_set(self, &body.sql_data_access, "SQL data access")?;
                 body.sql_data_access = Some(SqlDataAccess::NoSql);
             } else if self.parse_keyword(Keyword::POLYMORPHIC) {
                 body.polymorphic = true;
@@ -13186,7 +13613,7 @@ impl<'a> Parser<'a> {
         let table_name = self.parse_object_name(false)?;
 
         let referenced_table_name = if self.parse_keyword(Keyword::FROM) {
-            self.parse_object_name(true).ok()
+            Some(self.parse_object_name(true)?)
         } else {
             None
         };
@@ -13506,22 +13933,22 @@ impl<'a> Parser<'a> {
                 loop {
                     if self.parse_keywords(&[Keyword::PRIMARY, Keyword::KEY]) {
                         if with_primary_key {
-                            return Err(ParserError::ParserError(
-                                "duplicate PRIMARY KEY in materialized view log".into(),
+                            return Err(self.error_at_last(
+                                "duplicate PRIMARY KEY in materialized view log",
                             ));
                         }
                         with_primary_key = true;
                     } else if self.parse_keyword(Keyword::ROWID) {
                         if with_rowid {
-                            return Err(ParserError::ParserError(
-                                "duplicate ROWID in materialized view log".into(),
+                            return Err(self.error_at_last(
+                                "duplicate ROWID in materialized view log",
                             ));
                         }
                         with_rowid = true;
                     } else if self.parse_keyword(Keyword::SEQUENCE) {
                         if with_sequence {
-                            return Err(ParserError::ParserError(
-                                "duplicate SEQUENCE in materialized view log".into(),
+                            return Err(self.error_at_last(
+                                "duplicate SEQUENCE in materialized view log",
                             ));
                         }
                         with_sequence = true;
@@ -13665,7 +14092,9 @@ impl<'a> Parser<'a> {
         }
 
         self.expect_keyword_is(Keyword::AS)?;
+        let query_start = AttachedToken::from(self.peek_token_ref());
         let mut query = self.parse_query()?;
+        let mut query_end = self.attached_boundary_token();
         // Optional `WITH [ CASCADED | LOCAL ] CHECK OPTION` is widely supported here.
 
         // Post-AS clauses for materialized views.
@@ -13704,6 +14133,22 @@ impl<'a> Parser<'a> {
                                     }
                                 }
                                 _ => remaining.push(hint),
+                            }
+                        }
+                        // Options the query read as its hints follow the
+                        // query: it ends at the `WITH` that introduced them.
+                        if remaining.is_empty() {
+                            if let Some(SqlOption::KeyValue { key, .. }) = extracted.first() {
+                                let options_start = key.span.start;
+                                if let Some(with) = self.tokens.iter().rev().find(|token| {
+                                    token.span.end <= options_start
+                                        && matches!(
+                                            &token.token,
+                                            BorrowedToken::Word(word) if word.keyword == Keyword::WITH
+                                        )
+                                }) {
+                                    query_end = AttachedToken::from(with);
+                                }
                             }
                         }
                         *with_hints = remaining;
@@ -13792,6 +14237,8 @@ impl<'a> Parser<'a> {
             late_options,
             refresh_schedule,
             oracle,
+            query_start,
+            query_end,
         }
         .into())
     }
@@ -14116,11 +14563,19 @@ impl<'a> Parser<'a> {
             Some(_) => unreachable!(),
             None => match self.parse_identifier() {
                 Ok(ident) => Owner::Ident(ident),
-                Err(e) => {
-                    return Err(ParserError::ParserError(format!(
-                        "Expected: CURRENT_USER, CURRENT_ROLE, SESSION_USER or identifier after OWNER TO. {e}"
-                    )));
+                // A committed refusal or the recursion limit is the error as
+                // it was raised; only the generic report names what OWNER TO
+                // expects.
+                Err(ParserError::ParserError(failure)) => {
+                    return Err(ParserError::ParserError(ParseFailure {
+                        message: format!(
+                            "Expected: CURRENT_USER, CURRENT_ROLE, SESSION_USER or identifier after OWNER TO. sql parser error: {}",
+                            failure.message
+                        ),
+                        location: failure.location,
+                    }));
                 }
+                Err(error) => return Err(error),
             },
         };
         Ok(owner)
@@ -14505,6 +14960,7 @@ impl<'a> Parser<'a> {
                             .to_string(),
                     ),
                     location: token.span.start,
+                    oracle_code: None,
                 }));
             }
         };
@@ -14723,7 +15179,7 @@ impl<'a> Parser<'a> {
                     join = Some(self.parse_object_name(false)?);
                 }
                 _ => {
-                    return Err(ParserError::ParserError(format!(
+                    return Err(self.error_at_last(format!(
                         "Duplicate or unexpected keyword {:?} in CREATE OPERATOR",
                         keyword
                     )));
@@ -16075,9 +16531,10 @@ impl<'a> Parser<'a> {
                     BorrowedToken::Word(w) if w.keyword == Keyword::CURSOR
                 )
             {
-                Err(ParserError::TokenizerError(
-                    "Invalid MsSql variable declaration.".to_string(),
-                ))
+                Err(ParserError::TokenizerError(ParseFailure::at(
+                    "Invalid MsSql variable declaration.",
+                    self.get_current_token().span.start,
+                )))
             } else {
                 Ok(ident)
             }
@@ -16663,7 +17120,7 @@ impl<'a> Parser<'a> {
         };
 
         let clone = if partition_of.is_none() && self.parse_keyword(Keyword::CLONE) {
-            self.parse_object_name(allow_unquoted_hyphen).ok()
+            Some(self.parse_object_name(allow_unquoted_hyphen)?)
         } else {
             None
         };
@@ -16937,7 +17394,7 @@ impl<'a> Parser<'a> {
         } else {
             parser_err!(
                 "Expecting DELETE ROWS, PRESERVE ROWS or DROP",
-                self.peek_token()
+                self.peek_token_ref().span.start
             )
         }
     }
@@ -16992,7 +17449,7 @@ impl<'a> Parser<'a> {
             .iter()
             .any(|option| matches!(option, SqlOption::TableSpace(_)));
         if has_datafile_id && has_tablespace {
-            return Err(ParserError::ParserError(
+            return Err(self.error_at_next(
                 CREATE_TABLE_PLACEMENT_CONFLICT_MESSAGE.to_string(),
             ));
         }
@@ -17001,7 +17458,7 @@ impl<'a> Parser<'a> {
             + usize::from(!table_properties.is_empty())
             + usize::from(!plain_options.is_empty());
         if option_clause_count > 1 {
-            return Err(ParserError::ParserError(
+            return Err(self.error_at_next(
                 "CREATE TABLE option clause forms cannot be combined".to_string(),
             ));
         }
@@ -18518,7 +18975,7 @@ impl<'a> Parser<'a> {
 
             Ok(SqlOption::Clustered(TableOptionsClustered::Index(columns)))
         } else {
-            Err(ParserError::ParserError(
+            Err(self.error_at_next(
                 "invalid CLUSTERED sequence".to_string(),
             ))
         }
@@ -18778,7 +19235,7 @@ impl<'a> Parser<'a> {
             self.expect_keywords(&[Keyword::TO, Keyword::GROUP])?;
             let destination_group = self.parse_literal_uint()?;
             if destination_group == 0 {
-                return Err(ParserError::ParserError(
+                return Err(self.error_at_last(
                     "MOVE RANGE destination group must be non-zero".to_string(),
                 ));
             }
@@ -19104,8 +19561,8 @@ impl<'a> Parser<'a> {
             })?;
             self.expect_token(&BorrowedToken::RParen)?;
             if self.dialect.is::<OracleDialect>() && into.len() != 2 {
-                return Err(ParserError::ParserError(
-                    "Oracle range partition split requires exactly two target partitions".into(),
+                return Err(self.error_at_last(
+                    "Oracle range partition split requires exactly two target partitions",
                 ));
             }
             let update_global_indexes = self.dialect.is::<OracleDialect>()
@@ -19184,7 +19641,7 @@ impl<'a> Parser<'a> {
             let token = self.get_alter_token();
             let value = self.parse_literal_uint()?;
             let oid = u32::try_from(value)
-                .map_err(|_| ParserError::ParserError("large object OID is out of range".into()))?;
+                .map_err(|_| self.error_at_last("large object OID is out of range"))?;
             self.expect_keywords(&[Keyword::OWNER, Keyword::TO])?;
             let owner = self.parse_identifier()?;
             return Ok(Statement::AlterLargeObject { token, oid, owner });
@@ -19988,7 +20445,7 @@ impl<'a> Parser<'a> {
             // Use a separate if statement to prevent Rust compiler from complaining about
             // "if statement in this position is unstable: https://github.com/rust-lang/rust/issues/53667"
             if let CopySource::Query(_) = source {
-                return Err(ParserError::ParserError(
+                return Err(self.error_at_next(
                     "COPY ... FROM does not support query as a source".to_string(),
                 ));
             }
@@ -20018,8 +20475,8 @@ impl<'a> Parser<'a> {
         }
         let selection = if self.parse_keyword(Keyword::WHERE) {
             if to {
-                return Err(ParserError::ParserError(
-                    "COPY TO cannot have a WHERE clause".into(),
+                return Err(self.error_at_last(
+                    "COPY TO cannot have a WHERE clause",
                 ));
             }
             Some(self.parse_expr()?)
@@ -20916,7 +21373,7 @@ impl<'a> Parser<'a> {
         if trailing_bracket.0 {
             return parser_err!(
                 format!("unmatched > after parsing data type {ty}"),
-                self.peek_token()
+                self.peek_token_ref().span.start
             );
         }
 
@@ -20939,6 +21396,9 @@ impl<'a> Parser<'a> {
                     Ok(DataType::SetOf(Box::new(inner)))
                 }
                 Keyword::FLOAT => {
+                    self.refuse_oracle_string_type_modifier(
+                        OracleTypeModifierRange::FloatPrecision,
+                    )?;
                     let precision = self.parse_exact_number_optional_precision_scale()?;
 
                     if self.parse_keyword(Keyword::UNSIGNED) {
@@ -21080,15 +21540,18 @@ impl<'a> Parser<'a> {
                 }
                 Keyword::VARCHAR => Ok(DataType::Varchar(self.parse_optional_character_length()?)),
                 Keyword::VARCHAR2 if self.dialect.is::<OracleDialect>() => {
+                    self.refuse_oracle_string_type_modifier(OracleTypeModifierRange::Length)?;
                     Ok(DataType::Varchar2(self.parse_optional_character_length()?))
                 }
                 Keyword::NVARCHAR => {
                     Ok(DataType::Nvarchar(self.parse_optional_character_length()?))
                 }
                 Keyword::NVARCHAR2 if self.dialect.is::<OracleDialect>() => {
+                    self.refuse_oracle_string_type_modifier(OracleTypeModifierRange::Length)?;
                     Ok(DataType::Nvarchar2(self.parse_optional_character_length()?))
                 }
                 Keyword::NCHAR if self.dialect.is::<OracleDialect>() => {
+                    self.refuse_oracle_string_type_modifier(OracleTypeModifierRange::Length)?;
                     Ok(DataType::Nchar(self.parse_optional_character_length()?))
                 }
                 Keyword::CHARACTER => {
@@ -21112,6 +21575,7 @@ impl<'a> Parser<'a> {
                     } else if self.parse_keywords(&[Keyword::LARGE, Keyword::OBJECT]) {
                         Ok(DataType::CharLargeObject(self.parse_optional_precision()?))
                     } else {
+                        self.refuse_oracle_string_type_modifier(OracleTypeModifierRange::Length)?;
                         Ok(DataType::Char(self.parse_optional_character_length()?))
                     }
                 }
@@ -21120,6 +21584,7 @@ impl<'a> Parser<'a> {
                     Ok(DataType::Nclob(self.parse_optional_precision()?))
                 }
                 Keyword::RAW if self.dialect.is::<OracleDialect>() => {
+                    self.refuse_oracle_string_type_modifier(OracleTypeModifierRange::Length)?;
                     Ok(DataType::Raw(self.parse_optional_precision()?))
                 }
                 Keyword::LONG if self.dialect.is::<OracleDialect>() => {
@@ -21148,6 +21613,9 @@ impl<'a> Parser<'a> {
                 Keyword::DATE => Ok(DataType::Date),
                 Keyword::DATETIME => Ok(DataType::Datetime(self.parse_optional_precision()?)),
                 Keyword::TIMESTAMP => {
+                    self.refuse_oracle_string_type_modifier(
+                        OracleTypeModifierRange::DatetimePrecision,
+                    )?;
                     let precision = self.parse_optional_precision()?;
                     let tz = if self.parse_keyword(Keyword::WITH) {
                         if self.dialect.is::<OracleDialect>() && self.parse_keyword(Keyword::LOCAL)
@@ -21200,6 +21668,9 @@ impl<'a> Parser<'a> {
                     {
                         let leading =
                             self.expect_one_of_keywords(&[Keyword::YEAR, Keyword::DAY])?;
+                        self.refuse_oracle_string_type_modifier(
+                            OracleTypeModifierRange::DatetimePrecision,
+                        )?;
                         let leading_precision = self.parse_optional_precision()?;
                         self.expect_keyword(Keyword::TO)?;
                         let (fields, fractional_seconds_precision) = match leading {
@@ -21950,12 +22421,12 @@ impl<'a> Parser<'a> {
         match next_token.token {
             BorrowedToken::Word(w) => idents.push(self.word_to_ident(w, next_token.span)),
             BorrowedToken::EOF => {
-                Err(ParserError::ParserError(
+                Err(self.error_at_last(
                     "Empty input when parsing identifier".to_string(),
                 ))?;
             }
             token => {
-                Err(ParserError::ParserError(format!(
+                Err(self.error_at_last(format!(
                     "Unexpected token in identifier: {token}"
                 )))?;
             }
@@ -21972,12 +22443,12 @@ impl<'a> Parser<'a> {
                             idents.push(self.word_to_ident(w, next_token.span))
                         }
                         BorrowedToken::EOF => {
-                            Err(ParserError::ParserError(
+                            Err(self.error_at_last(
                                 "Trailing period in identifier".to_string(),
                             ))?;
                         }
                         token => {
-                            Err(ParserError::ParserError(format!(
+                            Err(self.error_at_last(format!(
                                 "Unexpected token following period in identifier: {token}"
                             )))?;
                         }
@@ -21985,7 +22456,7 @@ impl<'a> Parser<'a> {
                 }
                 BorrowedToken::EOF => break,
                 token => {
-                    Err(ParserError::ParserError(format!(
+                    Err(self.error_at_last(format!(
                         "Unexpected token in identifier: {token}"
                     )))?;
                 }
@@ -22265,6 +22736,36 @@ impl<'a> Parser<'a> {
         Ok(n)
     }
 
+    /// Oracle refuses a built-in type's parenthesized modifier written as a
+    /// string literal by the type's own range rule, at the literal:
+    /// `VARCHAR2('10')` and `RAW('8')` are ORA-00910, `TIMESTAMP('3')` and
+    /// `INTERVAL DAY('2') TO SECOND` ORA-30088, `FLOAT('10')` ORA-01724
+    /// (astrm/ora/W0C4/ora_quoted_modifiers.out).
+    fn refuse_oracle_string_type_modifier(
+        &self,
+        range: OracleTypeModifierRange,
+    ) -> Result<(), ParserError> {
+        if !self.dialect.is::<OracleDialect>()
+            || self.peek_token_ref().token != BorrowedToken::LParen
+        {
+            return Ok(());
+        }
+        let modifier = self.peek_nth_token_ref(1);
+        if !matches!(modifier.token, BorrowedToken::SingleQuotedString(_)) {
+            return Ok(());
+        }
+        let (code, message) = match range {
+            OracleTypeModifierRange::Length => (910, "specified length too long for its datatype"),
+            OracleTypeModifierRange::DatetimePrecision => {
+                (30088, "datetime/interval precision is out of range")
+            }
+            OracleTypeModifierRange::FloatPrecision => {
+                (1724, "floating point precision is out of range (1 to 126)")
+            }
+        };
+        Err(oracle_rejection(OracleErrorCode::Ora(code), message, modifier.span.start))
+    }
+
     pub fn parse_optional_precision(&self) -> Result<Option<u64>, ParserError> {
         if self.consume_token(&BorrowedToken::LParen) {
             let n = self.parse_literal_uint()?;
@@ -22505,6 +23006,14 @@ impl<'a> Parser<'a> {
             BorrowedToken::Mul if self.features.supports_star_type_modifiers => Ok("*".to_string()),
             BorrowedToken::Word(w) => Ok(w.to_string()),
             BorrowedToken::Number(n, _) => Ok(n),
+            // Oracle refuses a modifier written as a string literal by the
+            // type's own rule, naming it quoted (`VECTOR('3')` is ORA-51801
+            // `('3')`, `NUMBER('5')` ORA-01727; W0C4/ora_quoted_modifiers):
+            // the modifier keeps its quotes so the type can tell it from the
+            // number `3`. PostgreSQL reads a string modifier as its text.
+            BorrowedToken::SingleQuotedString(s) if self.dialect.is::<OracleDialect>() => {
+                Ok(format!("'{}'", s.replace('\'', "''")))
+            }
             BorrowedToken::SingleQuotedString(s) => Ok(s.into_owned()),
             BorrowedToken::Minus => self.parse_signed_type_modifier('-'),
             BorrowedToken::Plus => self.parse_signed_type_modifier('+'),
@@ -22512,11 +23021,17 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// The number after a type modifier's `sign`.
+    /// The number after a type modifier's `sign`, or, where the dialect writes
+    /// a star modifier, a star: Oracle reads `NUMBER(-*, 2)` and refuses it
+    /// by the type's rule for the position (ORA-01727, the precision's), not
+    /// by its grammar (astrm/ora/W0C4/ora_star_modifiers.out).
     fn parse_signed_type_modifier(&self, sign: char) -> Result<String, ParserError> {
         let number = self.next_token();
         match number.token {
             BorrowedToken::Number(n, _) => Ok(format!("{sign}{n}")),
+            BorrowedToken::Mul if self.features.supports_star_type_modifiers => {
+                Ok(format!("{sign}*"))
+            }
             _ => self.expected("numeric type modifier", number),
         }
     }
@@ -22672,9 +23187,10 @@ impl<'a> Parser<'a> {
             return Ok(Statement::ExplainMaterializedView { view_name });
         }
 
+        let explained = self.peek_token_ref().span.start;
         match self.maybe_parse(|parser| parser.parse_statement())? {
             Some(Statement::Explain { .. }) | Some(Statement::ExplainTable { .. }) => Err(
-                ParserError::ParserError("Explain must be root of the plan".to_string()),
+                ParserError::at("Explain must be root of the plan", explained),
             ),
             Some(statement) => Ok(Statement::Explain {
                 explain_token,
@@ -22876,7 +23392,7 @@ impl<'a> Parser<'a> {
             }
             ForXml::Path(element_name)
         } else {
-            return Err(ParserError::ParserError(
+            return Err(self.error_at_next(
                 "Expected FOR XML [RAW | AUTO | EXPLICIT | PATH ]".to_string(),
             ));
         };
@@ -22915,7 +23431,7 @@ impl<'a> Parser<'a> {
         } else if self.parse_keyword(Keyword::PATH) {
             ForJson::Path
         } else {
-            return Err(ParserError::ParserError(
+            return Err(self.error_at_next(
                 "Expected FOR JSON [AUTO | PATH ]".to_string(),
             ));
         };
@@ -23946,7 +24462,7 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         if scope.is_some() {
-            return Err(ParserError::ParserError(
+            return Err(self.error_at_last(
                 "SET BACKUP AUDIT RETENTION does not support SESSION, LOCAL, or GLOBAL".to_string(),
             ));
         }
@@ -24107,7 +24623,7 @@ impl<'a> Parser<'a> {
                 } else {
                     let SetAssignment { scope, name, value } =
                         assignments.into_iter().next().ok_or_else(|| {
-                            ParserError::ParserError("Expected at least one assignment".to_string())
+                            self.error_at_next("Expected at least one assignment".to_string())
                         })?;
 
                     Ok(wrap_set(Set::SingleAssignment {
@@ -24249,7 +24765,7 @@ impl<'a> Parser<'a> {
         } else if self.parse_keyword(Keyword::FUNCTIONS) {
             Ok(self.parse_show_functions(show_token)?)
         } else if extended || full {
-            Err(ParserError::ParserError(
+            Err(self.error_at_next(
                 "EXTENDED/FULL are not supported with this type of SHOW query".to_string(),
             ))
         } else if self.parse_one_of_keywords(&[Keyword::CREATE]).is_some() {
@@ -24363,7 +24879,7 @@ impl<'a> Parser<'a> {
             Keyword::PROCEDURE => Ok(ShowCreateObject::Procedure),
             Keyword::EVENT => Ok(ShowCreateObject::Event),
             Keyword::VIEW => Ok(ShowCreateObject::View),
-            keyword => Err(ParserError::ParserError(format!(
+            keyword => Err(self.error_at_last(format!(
                 "Unable to map keyword to ShowCreateObject: {keyword:?}"
             ))),
         }?;
@@ -24596,7 +25112,7 @@ impl<'a> Parser<'a> {
                                 }
                             }
                             _ => {
-                                return Err(ParserError::ParserError(format!(
+                                return Err(self.error_at_next(format!(
                                     "expected OUTER, SEMI, ANTI or JOIN after {kw:?}"
                                 )));
                             }
@@ -24769,8 +25285,8 @@ impl<'a> Parser<'a> {
                 );
             }
             if !constraints.is_empty() {
-                return Err(ParserError::ParserError(
-                    "table constraints are not supported in an inline external table".into(),
+                return Err(self.error_at_next(
+                    "table constraints are not supported in an inline external table",
                 ));
             }
             let definition = self.parse_oracle_external_table_definition(columns)?;
@@ -24875,10 +25391,7 @@ impl<'a> Parser<'a> {
                 Err(e) => return Err(e),
             };
 
-            let with_offset = match self.expect_keywords(&[Keyword::WITH, Keyword::OFFSET]) {
-                Ok(()) => true,
-                Err(_) => false,
-            };
+            let with_offset = self.parse_keywords(&[Keyword::WITH, Keyword::OFFSET]);
 
             let with_offset_alias = if with_offset {
                 match self.parse_optional_alias(keywords::RESERVED_FOR_COLUMN_ALIAS) {
@@ -26756,13 +27269,13 @@ impl<'a> Parser<'a> {
         if self.dialect.is::<OracleDialect>() {
             match (xml, &value_source) {
                 (true, PivotValueSource::List(_)) => {
-                    return Err(ParserError::ParserError(
-                        "Oracle PIVOT XML requires ANY or a subquery in its IN clause".into(),
+                    return Err(self.error_at_last(
+                        "Oracle PIVOT XML requires ANY or a subquery in its IN clause",
                     ));
                 }
                 (false, PivotValueSource::Any(_) | PivotValueSource::Subquery(_)) => {
-                    return Err(ParserError::ParserError(
-                        "Oracle PIVOT without XML requires a value list in its IN clause".into(),
+                    return Err(self.error_at_last(
+                        "Oracle PIVOT without XML requires a value list in its IN clause",
                     ));
                 }
                 _ => {}
@@ -26849,8 +27362,7 @@ impl<'a> Parser<'a> {
         let grant_token = self.attached_token_from_current();
         // Try to parse role grant first: GRANT role [, role ...] TO grantee [, grantee ...]
         // Role grants are distinguished by having identifiers followed by TO without ON
-        if let Ok(Some(role_grant)) = self.maybe_parse(|p| p.parse_grant_role(grant_token.clone()))
-        {
+        if let Some(role_grant) = self.maybe_parse(|p| p.parse_grant_role(grant_token.clone()))? {
             return Ok(role_grant);
         }
 
@@ -27456,8 +27968,8 @@ impl<'a> Parser<'a> {
         // Try to parse role revocation first: REVOKE role [, role ...] FROM grantee [, grantee ...]
         // Role revocations are distinguished by having identifiers followed by FROM without ON
         if !grant_option_for {
-            if let Ok(Some(role_revoke)) =
-                self.maybe_parse(|p| p.parse_revoke_role(revoke_token.clone(), None))
+            if let Some(role_revoke) =
+                self.maybe_parse(|p| p.parse_revoke_role(revoke_token.clone(), None))?
             {
                 return Ok(role_revoke);
             }
@@ -27576,10 +28088,11 @@ impl<'a> Parser<'a> {
             ) {
                 return Ok(None);
             }
-            return Err(ParserError::ParserError(format!(
-                "ORA-00926: Missing VALUES or SET keyword{}",
-                candidate.span.start
-            )));
+            return Err(oracle_rejection(
+                OracleErrorCode::Ora(926),
+                "Missing VALUES or SET keyword",
+                candidate.span.start,
+            ));
         }
         let alias = self.word_to_ident(word.clone(), candidate.span);
         self.advance_token();
@@ -27599,10 +28112,11 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         if !self.in_plsql_unit() {
-            return Err(ParserError::ParserError(format!(
-                "ORA-03001: unimplemented feature{}",
-                self.peek_nth_token_ref(1).span.start
-            )));
+            return Err(oracle_rejection(
+                OracleErrorCode::Ora(3001),
+                "unimplemented feature",
+                self.peek_nth_token_ref(1).span.start,
+            ));
         }
         self.expect_keyword_is(Keyword::VALUES)?;
         self.parse_expr().map(Some)
@@ -28013,10 +28527,11 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         if !self.in_plsql_unit() {
-            return Err(ParserError::ParserError(format!(
-                "ORA-00936: missing expression{}",
-                row.span.start
-            )));
+            return Err(oracle_rejection(
+                OracleErrorCode::Ora(936),
+                "missing expression",
+                row.span.start,
+            ));
         }
         let token = AttachedToken(row.span, Some(Keyword::ROW));
         self.advance_token();
@@ -28448,7 +28963,21 @@ impl<'a> Parser<'a> {
         }
 
         let duplicate_treatment = self.parse_duplicate_treatment()?;
-        let args = self.parse_comma_separated(Parser::parse_function_args)?;
+        // Oracle reads a bare `*` as no argument but a first one (see
+        // `refuse_oracle_star_argument`): one after it is ORA-00936 at it.
+        let mut first = true;
+        let args = self.parse_comma_separated(|parser| {
+            let star = parser.peek_token_ref();
+            if !first && star.token == BorrowedToken::Mul && parser.dialect.is::<OracleDialect>() {
+                return Err(oracle_rejection(
+                    OracleErrorCode::Ora(936),
+                    "missing expression",
+                    star.span.start,
+                ));
+            }
+            first = false;
+            parser.parse_function_args()
+        })?;
 
         if self.features.supports_window_function_null_treatment_arg {
             if let Some(null_treatment) = self.parse_null_treatment()? {
@@ -29137,8 +29666,8 @@ impl<'a> Parser<'a> {
             self.parse_keywords(&[Keyword::WITH, Keyword::TIES])
         };
         if approximate && (percent || with_ties) {
-            return Err(ParserError::ParserError(
-                "Oracle FETCH APPROXIMATE does not support PERCENT or WITH TIES".into(),
+            return Err(self.error_at_last(
+                "Oracle FETCH APPROXIMATE does not support PERCENT or WITH TIES",
             ));
         }
 
@@ -29682,7 +30211,7 @@ impl<'a> Parser<'a> {
         loop {
             if self.consume_token(&BorrowedToken::RParen) {
                 if !saw_reset_pitr_chain {
-                    return Err(ParserError::ParserError(
+                    return Err(self.error_at_last(
                         "expected BACKUP DATABASE option".to_string(),
                     ));
                 }
@@ -29691,13 +30220,13 @@ impl<'a> Parser<'a> {
 
             let option = self.parse_identifier()?;
             if !option.value.eq_ignore_ascii_case("reset_pitr_chain") {
-                return Err(ParserError::ParserError(format!(
+                return Err(self.error_at_last(format!(
                     "unsupported BACKUP DATABASE option: {}",
                     option.value
                 )));
             }
             if saw_reset_pitr_chain {
-                return Err(ParserError::ParserError(
+                return Err(self.error_at_last(
                     "duplicate BACKUP DATABASE option: reset_pitr_chain".to_string(),
                 ));
             }
@@ -29708,7 +30237,7 @@ impl<'a> Parser<'a> {
                     Some(Keyword::TRUE) => true,
                     Some(Keyword::FALSE) => false,
                     _ => {
-                        return Err(ParserError::ParserError(
+                        return Err(self.error_at_next(
                             "expected TRUE or FALSE for reset_pitr_chain".to_string(),
                         ));
                     }
@@ -29757,14 +30286,14 @@ impl<'a> Parser<'a> {
         loop {
             if self.parse_keyword(Keyword::FROM) {
                 if location.is_some() {
-                    return Err(ParserError::ParserError(
+                    return Err(self.error_at_last(
                         "duplicate FROM clause in RESTORE".to_string(),
                     ));
                 }
                 location = Some(self.parse_literal_string()?);
             } else if self.parse_keyword(Keyword::TO) {
                 if target_timestamp.is_some() || target_hlc.is_some() || target_lsn.is_some() {
-                    return Err(ParserError::ParserError(
+                    return Err(self.error_at_last(
                         "duplicate TO clause in RESTORE".to_string(),
                     ));
                 }
@@ -29774,7 +30303,7 @@ impl<'a> Parser<'a> {
                     let hlc_str = self.parse_literal_string()?;
                     target_hlc =
                         Some(hlc_str.parse::<u64>().map_err(|e| {
-                            ParserError::ParserError(format!("invalid HLC value: {e}"))
+                            self.error_at_last(format!("invalid HLC value: {e}"))
                         })?);
                 } else if self.parse_keyword(Keyword::LSN) {
                     let value = if matches!(
@@ -29783,13 +30312,13 @@ impl<'a> Parser<'a> {
                     ) {
                         self.parse_literal_string()?
                             .parse::<u64>()
-                            .map_err(|e| ParserError::ParserError(format!("invalid LSN value: {e}")))?
+                            .map_err(|e| self.error_at_last(format!("invalid LSN value: {e}")))?
                     } else {
                         self.parse_literal_uint()?
                     };
                     target_lsn = Some(value);
                 } else {
-                    return Err(ParserError::ParserError(
+                    return Err(self.error_at_next(
                         "expected TIMESTAMP, HLC, or LSN after TO".to_string(),
                     ));
                 }
@@ -29800,7 +30329,7 @@ impl<'a> Parser<'a> {
 
         let as_new_tenant = if self.parse_keywords(&[Keyword::AS, Keyword::NEW, Keyword::TENANT]) {
             if tenant.is_none() {
-                return Err(ParserError::ParserError(
+                return Err(self.error_at_last(
                     "AS NEW TENANT is only valid for RESTORE TENANT".to_string(),
                 ));
             }
@@ -29832,7 +30361,7 @@ impl<'a> Parser<'a> {
         // an operator repairing a damaged page is reading this message under
         // the worst conditions the product has.
         if !self.parse_keywords(&[Keyword::FROM, Keyword::TABLE]) {
-            return Err(ParserError::ParserError(format!(
+            return Err(self.error_at_next(format!(
                 "expected FROM TABLE <table> after RECOVER PAGE {page_id}; \
                  the accepted form is RECOVER PAGE <page_id> FROM TABLE <table>"
             )));
@@ -29993,7 +30522,7 @@ impl<'a> Parser<'a> {
         // Only treat as dynamic SQL if expression is NOT a bare identifier
         // (bare identifier + USING is prepared statement execution)
         if !is_immediate {
-            if let Ok(Some(query_expr)) = self.maybe_parse(|parser| {
+            if let Some(query_expr) = self.maybe_parse(|parser| {
                 let expr = parser.parse_expr()?;
                 // Check if this looks like SQL/PSM dynamic EXECUTE
                 // Must have INTO (with optional STRICT) or USING, AND
@@ -30009,7 +30538,7 @@ impl<'a> Parser<'a> {
                         parser.peek_token().span.start
                     )
                 }
-            }) {
+            })? {
                 // This is SQL/PSM dynamic SQL: EXECUTE expr [INTO [STRICT] ...] [USING ...]
                 let into = if self.parse_keyword(Keyword::INTO) {
                     let strict = self.parse_keyword(Keyword::STRICT);
@@ -30203,7 +30732,7 @@ impl<'a> Parser<'a> {
                         clause_kind,
                         MergeClauseKind::NotMatched | MergeClauseKind::NotMatchedByTarget
                     ) {
-                        return Err(ParserError::ParserError(format!(
+                        return Err(self.error_at_last(format!(
                             "UPDATE is not allowed in a {clause_kind} merge clause"
                         )));
                     }
@@ -30235,7 +30764,7 @@ impl<'a> Parser<'a> {
                         clause_kind,
                         MergeClauseKind::NotMatched | MergeClauseKind::NotMatchedByTarget
                     ) {
-                        return Err(ParserError::ParserError(format!(
+                        return Err(self.error_at_last(format!(
                             "DELETE is not allowed in a {clause_kind} merge clause"
                         )));
                     }
@@ -30246,7 +30775,7 @@ impl<'a> Parser<'a> {
                         clause_kind,
                         MergeClauseKind::NotMatched | MergeClauseKind::NotMatchedByTarget
                     ) {
-                        return Err(ParserError::ParserError(format!(
+                        return Err(self.error_at_last(format!(
                             "INSERT is not allowed in a {clause_kind} merge clause"
                         )));
                     }
@@ -30287,7 +30816,7 @@ impl<'a> Parser<'a> {
                     })
                 }
                 _ => {
-                    return Err(ParserError::ParserError(
+                    return Err(self.error_at_next(
                         "expected UPDATE, DELETE or INSERT in merge clause".to_string(),
                     ));
                 }
@@ -31470,9 +31999,13 @@ impl<'a> Parser<'a> {
         let params = self.parse_optional_procedure_parameters()?;
         let _procedural = self.enter_procedural_body();
 
-        fn ensure_not_set<T>(field: &Option<T>, name: &str) -> Result<(), ParserError> {
+        fn ensure_not_set<T>(
+            parser: &Parser,
+            field: &Option<T>,
+            name: &str,
+        ) -> Result<(), ParserError> {
             if field.is_some() {
-                return Err(ParserError::ParserError(format!(
+                return Err(parser.error_at_last(format!(
                     "{name} specified more than once",
                 )));
             }
@@ -31489,11 +32022,11 @@ impl<'a> Parser<'a> {
 
         loop {
             if self.parse_keyword(Keyword::LANGUAGE) {
-                ensure_not_set(&language, "LANGUAGE")?;
+                ensure_not_set(self, &language, "LANGUAGE")?;
                 language = Some(self.parse_identifier()?);
             } else if self.parse_keyword(Keyword::EXTERNAL) {
                 self.expect_keyword_is(Keyword::SECURITY)?;
-                ensure_not_set(&security, "SECURITY")?;
+                ensure_not_set(self, &security, "SECURITY")?;
                 security = if self.parse_keyword(Keyword::INVOKER) {
                     Some(ProcedureSecurity::Invoker)
                 } else if self.parse_keyword(Keyword::DEFINER) {
@@ -31502,7 +32035,7 @@ impl<'a> Parser<'a> {
                     return self.expected("INVOKER or DEFINER after SECURITY", self.peek_token());
                 };
             } else if self.parse_keyword(Keyword::SECURITY) {
-                ensure_not_set(&security, "SECURITY")?;
+                ensure_not_set(self, &security, "SECURITY")?;
                 security = if self.parse_keyword(Keyword::INVOKER) {
                     Some(ProcedureSecurity::Invoker)
                 } else if self.parse_keyword(Keyword::DEFINER) {
@@ -31514,13 +32047,13 @@ impl<'a> Parser<'a> {
                 set_options.push(self.parse_routine_set_config()?);
             } else if self.parse_keyword(Keyword::AS) {
                 if has_as {
-                    return Err(ParserError::ParserError(
+                    return Err(self.error_at_last(
                         "AS specified more than once".to_string(),
                     ));
                 }
                 has_as = true;
                 if body.is_some() || raw_body.is_some() {
-                    return Err(ParserError::ParserError(
+                    return Err(self.error_at_last(
                         "procedure body specified more than once".to_string(),
                     ));
                 }
@@ -31539,7 +32072,7 @@ impl<'a> Parser<'a> {
                             ..
                         }) => s,
                         _ => {
-                            return Err(ParserError::ParserError(
+                            return Err(self.error_at_last(
                                 "unsupported procedure body format".to_string(),
                             ));
                         }
@@ -31953,7 +32486,7 @@ impl<'a> Parser<'a> {
                 self.expect_token(&BorrowedToken::Eq)?;
                 let category_str = self.parse_literal_string()?;
                 let category_char = category_str.chars().next().ok_or_else(|| {
-                    ParserError::ParserError(
+                    self.error_at_last(
                         "CATEGORY value must be a single character".to_string(),
                     )
                 })?;
@@ -32564,9 +33097,11 @@ fn niladic_function_call(name: ObjectName) -> Expr {
 /// An empty precision for `SYSTIMESTAMP`, `CURRENT_TIMESTAMP` or
 /// `LOCALTIMESTAMP` in SQL, at its `)`: ORA-30088 (W0C5/02 N01, N05, N07).
 fn oracle_datetime_precision_error(location: Location) -> ParserError {
-    ParserError::ParserError(format!(
-        "ORA-30088: datetime/interval precision is out of range{location}"
-    ))
+    oracle_rejection(
+        OracleErrorCode::Ora(30088),
+        "datetime/interval precision is out of range",
+        location,
+    )
 }
 
 /// The whitespace written between a token that ends at `previous_end` and
@@ -33262,9 +33797,10 @@ mod tests {
         let ast = Parser::parse_sql(&PostgreSqlDialect {}, sql);
         assert_eq!(
             ast,
-            Err(ParserError::TokenizerError(
-                "Unterminated string literal at Line: 1, Column: 5".to_string()
-            ))
+            Err(ParserError::TokenizerError(ParseFailure::at(
+                "Unterminated string literal",
+                Location::new(1, 5)
+            )))
         );
     }
 
@@ -33274,9 +33810,9 @@ mod tests {
         let ast = Parser::parse_sql(&PostgreSqlDialect {}, sql);
         assert_eq!(
             ast,
-            Err(ParserError::ParserError(
-                "Expected: [NOT] NULL | TRUE | FALSE | DISTINCT | [form] NORMALIZED | JSON | DOCUMENT | CONTENT | LABELED | SOURCE OF | DESTINATION OF | SAME AS after IS, found: a at Line: 1, Column: 16"
-                    .to_string()
+            Err(ParserError::at(
+                "Expected: [NOT] NULL | TRUE | FALSE | DISTINCT | [form] NORMALIZED | JSON | DOCUMENT | CONTENT | LABELED | SOURCE OF | DESTINATION OF | SAME AS after IS, found: a",
+                Location::new(1, 16)
             ))
         );
     }
@@ -33287,10 +33823,64 @@ mod tests {
         let ast = Parser::parse_sql(&PostgreSqlDialect {}, sql);
         assert_eq!(
             ast,
-            Err(ParserError::ParserError(
-                "Explain must be root of the plan".to_string()
+            Err(ParserError::at(
+                "Explain must be root of the plan",
+                Location::new(1, 9)
             ))
         );
+    }
+
+    /// Every kind of error exposes as its typed location exactly the
+    /// location its text names after its message: the tokenizer's, a parse
+    /// failure raised through `expected`, `parser_err!` or a wrapping
+    /// rewrite, a dialect's refusal, on any line; and none for the end of
+    /// the input or the recursion limit, whose text names none.
+    #[test]
+    fn test_error_location_is_the_one_its_text_names() {
+        let cases: [(&dyn Dialect, &str, Option<Location>); 12] = [
+            // Refusals raised once the parser has read the refused token or
+            // reads it next.
+            (&PostgreSqlDialect {}, "EXPLAIN EXPLAIN SELECT 1", Some(Location::new(1, 9))),
+            (&PostgreSqlDialect {}, "COPY t TO STDOUT WHERE a = 1", Some(Location::new(1, 18))),
+            (&PostgreSqlDialect {}, "CREATE DATABASE d OWNER a OWNER b", Some(Location::new(1, 27))),
+            (
+                &PostgreSqlDialect {},
+                "MERGE INTO T USING U ON TRUE WHEN NOT MATCHED THEN DELETE",
+                Some(Location::new(1, 52)),
+            ),
+            (&PostgreSqlDialect {}, "foo '", Some(Location::new(1, 5))),
+            (&PostgreSqlDialect {}, "SELECT 1\n  FROM t t2 t3", Some(Location::new(2, 13))),
+            (&PostgreSqlDialect {}, "SELECT 1\nFROM t WHERE", None),
+            (&PostgreSqlDialect {}, "SELECT ALL DISTINCT x FROM t", Some(Location::new(1, 8))),
+            (&PostgreSqlDialect {}, "ALTER TABLE tab OWNER TO 4", Some(Location::new(1, 26))),
+            (&PostgreSqlDialect {}, "SELECT 'é' AS a\n, 'ü' AS b c", Some(Location::new(2, 12))),
+            (&OracleDialect {}, "SELECT 1 FROM dual WHERE 3 IN ()", Some(Location::new(1, 32))),
+            (&OracleDialect {}, "SELECT 1\nFROM dual\nWHERE 3 IN ()", Some(Location::new(3, 13))),
+        ];
+        for (dialect, sql, expected) in cases {
+            let error = Parser::parse_sql(dialect, sql).expect_err(sql);
+            let text = error.to_string();
+            assert_eq!(error.location(), expected, "{sql}: {text}");
+            match error.location() {
+                Some(location) => assert!(
+                    text.ends_with(&format!(
+                        " at Line: {}, Column: {}",
+                        location.line, location.column
+                    )),
+                    "{sql}: {text}"
+                ),
+                None => assert!(!text.contains(" at Line: "), "{sql}: {text}"),
+            }
+        }
+
+        let nested = format!("SELECT {}1{}", "(".repeat(20), ")".repeat(20));
+        let error = Parser::new(&crate::dialect::PostgreSqlDialect {})
+            .with_recursion_limit(5)
+            .try_with_sql(&nested)
+            .and_then(|parser| parser.parse_statements())
+            .expect_err("the recursion limit");
+        assert_eq!(error, ParserError::RecursionLimitExceeded);
+        assert_eq!(error.location(), None);
     }
 
     #[test]

@@ -220,7 +220,7 @@ impl Parser<'_> {
             false
         };
         let number = u32::try_from(self.parse_literal_uint()?).map_err(|_| {
-            ParserError::ParserError("operator family member number is out of range".into())
+            self.error_at_last("operator family member number is out of range")
         })?;
         self.expect_token(&BorrowedToken::LParen)?;
         let op_types = self.parse_comma_separated(Parser::parse_data_type)?;

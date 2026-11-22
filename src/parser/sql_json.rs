@@ -30,7 +30,7 @@ use alloc::{
     vec::Vec,
 };
 
-use super::{Parser, ParserError};
+use super::{oracle_rejection, OracleErrorCode, Parser, ParserError};
 use crate::{
     ast::{
         helpers::attached_token::AttachedToken, CastKind, DataType, Expr, ExprWithAlias,
@@ -333,18 +333,24 @@ impl Parser<'_> {
         }
         let location = self.peek_token_ref().span.start;
         let invalid_count = |written: &str| {
-            ParserError::ParserError(format!(
-                "ORA-51801: Invalid VECTOR type specification: Invalid dimension count ({written}). \
-                 Valid values can either be * (i.e. flexible) or an integer between 1 and 65535.{location}"
-            ))
+            oracle_rejection(
+                OracleErrorCode::Ora(51801),
+                format!(
+                    "Invalid VECTOR type specification: Invalid dimension count ({written}). \
+                     Valid values can either be * (i.e. flexible) or an integer between 1 and 65535."
+                ),
+                location,
+            )
         };
         let BorrowedToken::Number(digits, _) = &self.peek_token_ref().token else {
             return Err(invalid_count(&format!("'{}'", self.oracle_vector_written_token())));
         };
         if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(ParserError::ParserError(format!(
-                "ORA-02017: integer value required{location}"
-            )));
+            return Err(oracle_rejection(
+                OracleErrorCode::Ora(2017),
+                "integer value required",
+                location,
+            ));
         }
         match digits.parse::<u32>() {
             Ok(0) => return Err(invalid_count("0")),
@@ -356,10 +362,11 @@ impl Parser<'_> {
             self.peek_token_ref().token,
             BorrowedToken::Comma | BorrowedToken::RParen
         ) {
-            return Err(ParserError::ParserError(format!(
-                "ORA-51800: Invalid syntax for VECTOR type specification{}",
-                self.peek_token_ref().span.start
-            )));
+            return Err(oracle_rejection(
+                OracleErrorCode::Ora(51800),
+                "Invalid syntax for VECTOR type specification",
+                self.peek_token_ref().span.start,
+            ));
         }
         Ok(FunctionArgExpr::Expr(Expr::Value(count)))
     }
@@ -396,11 +403,14 @@ impl Parser<'_> {
             Some(format) => Ok(FunctionArgExpr::OracleVectorKeyword(
                 OracleVectorKeyword::ElementFormat(format),
             )),
-            None => Err(ParserError::ParserError(format!(
-                "ORA-51802: Invalid VECTOR type specification. Invalid dimension format ({}).{}",
-                self.oracle_vector_written_token(),
-                self.peek_token_ref().span.start
-            ))),
+            None => Err(oracle_rejection(
+                OracleErrorCode::Ora(51802),
+                format!(
+                    "Invalid VECTOR type specification. Invalid dimension format ({}).",
+                    self.oracle_vector_written_token()
+                ),
+                self.peek_token_ref().span.start,
+            )),
         }
     }
 
@@ -422,11 +432,14 @@ impl Parser<'_> {
             Some(storage) => Ok(FunctionArgExpr::OracleVectorKeyword(
                 OracleVectorKeyword::Storage(storage),
             )),
-            None => Err(ParserError::ParserError(format!(
-                "ORA-51818: Vector rendering format {} is invalid. Valid formats are SPARSE or DENSE.{}",
-                self.oracle_vector_written_token(),
-                self.peek_token_ref().span.start
-            ))),
+            None => Err(oracle_rejection(
+                OracleErrorCode::Ora(51818),
+                format!(
+                    "Vector rendering format {} is invalid. Valid formats are SPARSE or DENSE.",
+                    self.oracle_vector_written_token()
+                ),
+                self.peek_token_ref().span.start,
+            )),
         }
     }
 
@@ -435,10 +448,11 @@ impl Parser<'_> {
     /// (ORA-00909).
     fn parse_oracle_vector_metric(&self) -> Result<FunctionArgExpr, ParserError> {
         if self.peek_token_ref().token == BorrowedToken::Mul {
-            return Err(ParserError::ParserError(format!(
-                "ORA-00936: missing expression{}",
-                self.peek_token_ref().span.start
-            )));
+            return Err(oracle_rejection(
+                OracleErrorCode::Ora(936),
+                "missing expression",
+                self.peek_token_ref().span.start,
+            ));
         }
         let metric = self.parse_oracle_vector_keyword(|word| match word {
             "COSINE" => Some(VectorDistanceMetric::Cosine),
@@ -455,10 +469,11 @@ impl Parser<'_> {
             Some(metric) => Ok(FunctionArgExpr::OracleVectorKeyword(
                 OracleVectorKeyword::Metric(metric),
             )),
-            None => Err(ParserError::ParserError(format!(
-                "ORA-00909: invalid number of arguments{}",
-                self.peek_token_ref().span.start
-            ))),
+            None => Err(oracle_rejection(
+                OracleErrorCode::Ora(909),
+                "invalid number of arguments",
+                self.peek_token_ref().span.start,
+            )),
         }
     }
 

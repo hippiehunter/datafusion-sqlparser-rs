@@ -288,8 +288,8 @@ macro_rules! pg_expect_parse_error {
     ($sql:expr) => {{
         let result = $crate::postgres_compat::common::try_parse_pg($sql);
         match result {
-            Ok(_) => sqlparser::parser::ParserError::ParserError(
-                "Parsing succeeded for previously unsupported syntax".to_string(),
+            Ok(_) => sqlparser::parser::ParserError::unlocated(
+                "Parsing succeeded for previously unsupported syntax",
             ),
             Err(err) => err,
         }

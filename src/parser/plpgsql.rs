@@ -293,12 +293,11 @@ impl Parser<'_> {
             }
             tokens.push(self.next_token().to_static());
         }
-        let parser = Parser::new(self.dialect)
-            .with_options(self.options.clone())
-            .with_recursion_limit(self.recursion_counter.remaining_depth())
-            .with_tokens_with_locations(tokens);
-        let query = parser.parse_query()?;
-        parser.expect_token(&BorrowedToken::EOF)?;
+        let parser = self.sub_parser(tokens);
+        let query = parser
+            .parse_query()
+            .and_then(|query| parser.expect_token(&BorrowedToken::EOF).map(|_| query))
+            .map_err(|error| parser.settle_error(error))?;
         Ok(query)
     }
 
@@ -327,10 +326,11 @@ impl Parser<'_> {
         }
 
         // The query parser read the body keyword as an alias; hand it only the
-        // tokens that precede it.
-        let parser = Parser::new(self.dialect)
-            .with_tokens_with_locations(self.take_tokens_before_loop_body()?);
-        parser.parse_plpgsql_for_query_source()
+        // tokens that precede it, read where they stand.
+        let parser = self.sub_parser(self.take_tokens_before_loop_body()?);
+        parser
+            .parse_plpgsql_for_query_source()
+            .map_err(|error| parser.settle_error(error))
     }
 
     /// Parse the query of a `FOR` loop, stopping at the `LOOP` or `DO` that
@@ -343,17 +343,18 @@ impl Parser<'_> {
         })? {
             return Ok(query);
         }
-        let parser = Parser::new(self.dialect)
-            .with_tokens_with_locations(self.take_tokens_before_loop_body()?);
-        parser.parse_query()
+        let parser = self.sub_parser(self.take_tokens_before_loop_body()?);
+        parser
+            .parse_query()
+            .map_err(|error| parser.settle_error(error))
     }
 
     fn expect_at_loop_body(&self) -> Result<(), ParserError> {
         if self.peek_keyword(Keyword::LOOP) || self.peek_keyword(Keyword::DO) {
             Ok(())
         } else {
-            Err(ParserError::ParserError(
-                "query consumed the keyword that opens the loop body".to_string(),
+            Err(self.error_at_next(
+                "query consumed the keyword that opens the loop body",
             ))
         }
     }
@@ -362,8 +363,8 @@ impl Parser<'_> {
         let mut tokens = vec![];
         while !self.peek_keyword(Keyword::LOOP) && !self.peek_keyword(Keyword::DO) {
             if self.peek_token_ref().token == BorrowedToken::EOF {
-                return Err(ParserError::ParserError(
-                    "Expected LOOP after FOR ... IN query".to_string(),
+                return Err(self.error_at_next(
+                    "Expected LOOP after FOR ... IN query",
                 ));
             }
             tokens.push(self.next_token().to_static());

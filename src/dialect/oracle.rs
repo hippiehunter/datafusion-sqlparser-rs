@@ -18,7 +18,7 @@ use crate::ast::{AstBox, BinaryOperator, Expr, VectorDistanceOperator};
 use crate::dialect::Dialect;
 use crate::dialect::Precedence;
 use crate::keywords::{self, Keyword};
-use crate::parser::{Parser, ParserError};
+use crate::parser::{oracle_rejection, OracleErrorCode, Parser, ParserError};
 use crate::tokenizer::{BorrowedToken, Location, Word};
 
 #[cfg(not(feature = "std"))]
@@ -218,10 +218,11 @@ fn exponent_follows(parser: &Parser) -> bool {
 /// `**` in an SQL expression: Oracle reads no operator there and reports the
 /// operand it is missing.
 fn sql_exponent_error(parser: &Parser) -> ParserError {
-    ParserError::ParserError(format!(
-        "ORA-00936: missing expression{}",
-        parser.peek_nth_token_ref(1).span.start
-    ))
+    oracle_rejection(
+        OracleErrorCode::Ora(936),
+        "missing expression",
+        parser.peek_nth_token_ref(1).span.start,
+    )
 }
 
 /// The words Oracle's SQL reserves: the rows of `V$RESERVED_WORDS` marked
@@ -279,10 +280,14 @@ pub(crate) fn is_oracle_reserved_qualifier(value: &str, quote_style: Option<char
 /// A reserved word written where Oracle reads a column, attribute or member
 /// name: ORA-03050, naming the word as Oracle folds it.
 pub(crate) fn oracle_reserved_identifier_error(value: &str, location: Location) -> ParserError {
-    ParserError::ParserError(format!(
-        "ORA-03050: invalid identifier: \"{}\" is a reserved word{location}",
-        value.to_ascii_uppercase()
-    ))
+    oracle_rejection(
+        OracleErrorCode::Ora(3050),
+        format!(
+            "invalid identifier: \"{}\" is a reserved word",
+            value.to_ascii_uppercase()
+        ),
+        location,
+    )
 }
 
 /// A name position of Oracle's SQL grammar that an unquoted reserved word
@@ -333,25 +338,25 @@ pub(crate) fn oracle_reserved_name_error(
     value: &str,
     location: Location,
 ) -> ParserError {
-    let message = match position {
+    let (number, text) = match position {
         OracleNamePosition::Column => return oracle_reserved_identifier_error(value, location),
-        OracleNamePosition::SelectItemAlias => "ORA-00923: FROM keyword not found where expected",
-        OracleNamePosition::Table => "ORA-00903: invalid table name",
-        OracleNamePosition::View => "ORA-00999: invalid view name",
-        OracleNamePosition::MaterializedView => "ORA-00931: missing identifier",
-        OracleNamePosition::Sequence => "ORA-02277: invalid sequence name",
-        OracleNamePosition::Index => "ORA-00953: missing or invalid index name",
-        OracleNamePosition::Synonym => "ORA-00995: missing or invalid synonym identifier",
+        OracleNamePosition::SelectItemAlias => (923, "FROM keyword not found where expected"),
+        OracleNamePosition::Table => (903, "invalid table name"),
+        OracleNamePosition::View => (999, "invalid view name"),
+        OracleNamePosition::MaterializedView => (931, "missing identifier"),
+        OracleNamePosition::Sequence => (2277, "invalid sequence name"),
+        OracleNamePosition::Index => (953, "missing or invalid index name"),
+        OracleNamePosition::Synonym => (995, "missing or invalid synonym identifier"),
         OracleNamePosition::PlSqlUnit => {
-            "ORA-04050: invalid or missing procedure, function, or package name"
+            (4050, "invalid or missing procedure, function, or package name")
         }
-        OracleNamePosition::Trigger => "ORA-04070: invalid trigger name",
-        OracleNamePosition::Type => "ORA-02302: invalid or missing type name",
-        OracleNamePosition::InsertColumn => "ORA-00928: SELECT keyword missing",
-        OracleNamePosition::MergeInsertColumn => "ORA-00947: not enough values",
-        OracleNamePosition::BindVariable => "ORA-01745: invalid host/bind variable name",
+        OracleNamePosition::Trigger => (4070, "invalid trigger name"),
+        OracleNamePosition::Type => (2302, "invalid or missing type name"),
+        OracleNamePosition::InsertColumn => (928, "SELECT keyword missing"),
+        OracleNamePosition::MergeInsertColumn => (947, "not enough values"),
+        OracleNamePosition::BindVariable => (1745, "invalid host/bind variable name"),
     };
-    ParserError::ParserError(format!("{message}{location}"))
+    oracle_rejection(OracleErrorCode::Ora(number), text, location)
 }
 
 /// The words PL/SQL reserves as the name of a variable, constant, parameter
@@ -400,11 +405,15 @@ pub(crate) fn is_plsql_reserved_name(
 /// PL/SQL's refusal of the reserved word `value` written where it reads the
 /// name of what it declares: PLS-00103.
 pub(crate) fn plsql_reserved_name_error(value: &str, location: Location) -> ParserError {
-    ParserError::ParserError(format!(
-        "PLS-00103: Encountered the symbol \"{}\" when expecting one of the following: \
-         <an identifier> <a double-quoted delimited-identifier>{location}",
-        value.to_ascii_uppercase()
-    ))
+    oracle_rejection(
+        OracleErrorCode::Pls(103),
+        format!(
+            "Encountered the symbol \"{}\" when expecting one of the following: \
+             <an identifier> <a double-quoted delimited-identifier>",
+            value.to_ascii_uppercase()
+        ),
+        location,
+    )
 }
 
 /// The longest end of a statement's text that Oracle quotes when it names
@@ -445,15 +454,17 @@ pub(crate) fn oracle_unexpected_token_error(
             .unwrap_or_else(|| token_starts.last().copied().unwrap_or(0));
         format!("...{}", &following[start..])
     };
-    let (code, kind, text) = match &token {
-        OracleUnexpectedToken::String(text) => ("ORA-03046", "string", *text),
-        OracleUnexpectedToken::Number(text) => ("ORA-03047", "number", *text),
-        OracleUnexpectedToken::Reserved(text) => ("ORA-03048", "SQL reserved word", text.as_str()),
-        OracleUnexpectedToken::Word(text) => ("ORA-03049", "SQL keyword", text.as_str()),
+    let (number, kind, text) = match &token {
+        OracleUnexpectedToken::String(text) => (3046, "string", *text),
+        OracleUnexpectedToken::Number(text) => (3047, "number", *text),
+        OracleUnexpectedToken::Reserved(text) => (3048, "SQL reserved word", text.as_str()),
+        OracleUnexpectedToken::Word(text) => (3049, "SQL keyword", text.as_str()),
     };
-    ParserError::ParserError(format!(
-        "{code}: {kind} '{text}' is not syntactically valid following '{quoted}'{location}"
-    ))
+    oracle_rejection(
+        OracleErrorCode::Ora(number),
+        format!("{kind} '{text}' is not syntactically valid following '{quoted}'"),
+        location,
+    )
 }
 
 /// A reserved word written as a qualified name part that a parenthesis
@@ -462,10 +473,14 @@ pub(crate) fn oracle_reserved_column_specification_error(
     value: &str,
     location: Location,
 ) -> ParserError {
-    ParserError::ParserError(format!(
-        "ORA-01747: invalid column specification: \"{}\"{location}",
-        value.to_ascii_uppercase()
-    ))
+    oracle_rejection(
+        OracleErrorCode::Ora(1747),
+        format!(
+            "invalid column specification: \"{}\"",
+            value.to_ascii_uppercase()
+        ),
+        location,
+    )
 }
 
 /// The vector distance operator a token spells.

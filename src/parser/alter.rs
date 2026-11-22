@@ -30,8 +30,8 @@ use crate::{
 impl Parser<'_> {
     pub fn parse_alter_system(&self) -> Result<Statement, ParserError> {
         if !dialect_of!(self is PostgreSqlDialect) {
-            return Err(ParserError::ParserError(
-                "ALTER SYSTEM is only support for PostgreSqlDialect".into(),
+            return Err(self.error_at_last(
+                "ALTER SYSTEM is only support for PostgreSqlDialect",
             ));
         }
 
@@ -56,8 +56,8 @@ impl Parser<'_> {
 
     pub fn parse_alter_database(&self) -> Result<Statement, ParserError> {
         if !dialect_of!(self is PostgreSqlDialect | OracleDialect) {
-            return Err(ParserError::ParserError(
-                "ALTER DATABASE is only support for PostgreSqlDialect, OracleDialect".into(),
+            return Err(self.error_at_last(
+                "ALTER DATABASE is only support for PostgreSqlDialect, OracleDialect",
             ));
         }
 
@@ -95,8 +95,8 @@ impl Parser<'_> {
             return self.parse_mssql_alter_role();
         }
 
-        Err(ParserError::ParserError(
-            "ALTER ROLE is only support for PostgreSqlDialect, MsSqlDialect".into(),
+        Err(self.error_at_last(
+            "ALTER ROLE is only support for PostgreSqlDialect, MsSqlDialect",
         ))
     }
 
@@ -278,7 +278,7 @@ impl Parser<'_> {
 
         // [ IN DATABASE _`database_name`_ ]
         let in_database = if self.parse_keywords(&[Keyword::IN, Keyword::DATABASE]) {
-            self.parse_object_name(false).ok()
+            Some(self.parse_object_name(false)?)
         } else {
             None
         };
