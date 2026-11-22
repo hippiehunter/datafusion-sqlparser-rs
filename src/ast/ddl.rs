@@ -4024,6 +4024,17 @@ pub struct CreateView {
     /// materialized view's `WITH [NO] DATA`), the statement's `;`, or an
     /// empty token where the input ends.
     pub query_end: AttachedToken,
+    /// The first token of the restriction clause after the defining query
+    /// (`WITH` of `WITH [ CASCADED | LOCAL ] CHECK OPTION`, or of Oracle's
+    /// `WITH READ ONLY` and `WITH CHECK OPTION [ CONSTRAINT name ]`), as the
+    /// parser read it. Empty for a view that declares none.
+    pub restriction_start: AttachedToken,
+    /// The last token of that restriction clause: `ONLY`, `OPTION`, or the
+    /// constraint's name. Empty for a view that declares none.
+    pub restriction_end: AttachedToken,
+    /// The `CONSTRAINT` keyword of Oracle's `WITH CHECK OPTION CONSTRAINT
+    /// name`. Empty for a restriction clause that names no constraint.
+    pub restriction_constraint: AttachedToken,
 }
 
 impl CreateView {
@@ -4038,6 +4049,28 @@ impl CreateView {
             return Span::empty();
         }
         Span::new(self.query_start.0.start, self.query_end.0.start)
+    }
+
+    /// The source span of the restriction clause after the defining query
+    /// exactly as its author wrote it: from its `WITH` through its last
+    /// token, the comments and spacing between them included. Empty for a
+    /// view that declares none, and for a statement no parse produced.
+    pub fn restriction_clause_span(&self) -> Span {
+        if self.restriction_start.0 == Span::empty() || self.restriction_end.0 == Span::empty() {
+            return Span::empty();
+        }
+        Span::new(self.restriction_start.0.start, self.restriction_end.0.end)
+    }
+
+    /// The source span of the `CONSTRAINT name` that ends Oracle's `WITH
+    /// CHECK OPTION CONSTRAINT name`: from the `CONSTRAINT` keyword through
+    /// the name. Empty for a restriction clause that names no constraint.
+    pub fn restriction_constraint_span(&self) -> Span {
+        if self.restriction_constraint.0 == Span::empty() || self.restriction_end.0 == Span::empty()
+        {
+            return Span::empty();
+        }
+        Span::new(self.restriction_constraint.0.start, self.restriction_end.0.end)
     }
 }
 

@@ -7062,6 +7062,106 @@ fn a_view_records_where_its_defining_query_is_in_the_source() {
     }
 }
 
+/// The restriction clause after a view's defining query as its author wrote
+/// it, read from the source by the positions the parser recorded: from its
+/// `WITH` through its last token, the spacing and comments inside it kept,
+/// and, for `WITH CHECK OPTION CONSTRAINT name`, where `CONSTRAINT name` is.
+#[test]
+fn a_view_records_where_its_restriction_clause_is_in_the_source() {
+    fn restriction(
+        dialect: &dyn sqlparser::dialect::Dialect,
+        sql: &str,
+    ) -> (Option<String>, Option<String>) {
+        let document = sqlparser::ParsedSql::parse(dialect, sql).expect(sql);
+        let Some(Statement::CreateView(create)) = document.statements().first() else {
+            panic!("{sql}: not a CREATE VIEW");
+        };
+        (
+            document
+                .exact_source_for_span(create.restriction_clause_span())
+                .map(str::to_owned),
+            document
+                .exact_source_for_span(create.restriction_constraint_span())
+                .map(str::to_owned),
+        )
+    }
+    let oracle = [
+        ("create view v as select a from t;", None, None),
+        ("create view v as select a from t /* trail */", None, None),
+        (
+            "create view v as select a from t WITH READ ONLY",
+            Some("WITH READ ONLY"),
+            None,
+        ),
+        (
+            "create view v as select a from t /* before */ WITH  READ   ONLY;",
+            Some("WITH  READ   ONLY"),
+            None,
+        ),
+        (
+            "create view v as select a from t\n  with /* inside */ read\tonly ;",
+            Some("with /* inside */ read\tonly"),
+            None,
+        ),
+        (
+            "create view v as select a from t WITH CHECK OPTION",
+            Some("WITH CHECK OPTION"),
+            None,
+        ),
+        (
+            "create view v as select a from t where a > 0 with check option;",
+            Some("with check option"),
+            None,
+        ),
+        (
+            "create view v as select a from t with check option constraint c;",
+            Some("with check option constraint c"),
+            Some("constraint c"),
+        ),
+        (
+            "create view v as select a from t with  check option  CONSTRAINT \"Ck\"",
+            Some("with  check option  CONSTRAINT \"Ck\""),
+            Some("CONSTRAINT \"Ck\""),
+        ),
+        (
+            "create materialized view mv build immediate refresh complete on demand as \
+             select a from t;",
+            None,
+            None,
+        ),
+    ];
+    for (sql, clause, constraint) in oracle {
+        assert_eq!(
+            restriction(&OracleDialect {}, sql),
+            (clause.map(str::to_owned), constraint.map(str::to_owned)),
+            "{sql}"
+        );
+    }
+    let postgres = [
+        ("CREATE VIEW v AS SELECT a FROM t;", None),
+        (
+            "CREATE VIEW v AS SELECT a FROM t WITH LOCAL CHECK OPTION;",
+            Some("WITH LOCAL CHECK OPTION"),
+        ),
+        (
+            "CREATE VIEW v AS SELECT a FROM t WITH  CASCADED CHECK OPTION",
+            Some("WITH  CASCADED CHECK OPTION"),
+        ),
+        (
+            "CREATE VIEW v AS SELECT a FROM t WITH CHECK OPTION",
+            Some("WITH CHECK OPTION"),
+        ),
+        ("CREATE MATERIALIZED VIEW m AS SELECT a FROM t WITH NO DATA;", None),
+    ];
+    for (sql, clause) in postgres {
+        assert_eq!(
+            restriction(&PostgreSqlDialect {}, sql),
+            (clause.map(str::to_owned), None),
+            "{sql}"
+        );
+    }
+}
+
 /// A CHECK condition and a column DEFAULT as their author wrote them, read
 /// from the source by the positions the parser recorded: everything between
 /// the parentheses of `CHECK ( ... )`, whitespace and comments included, as

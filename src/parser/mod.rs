@@ -14191,12 +14191,17 @@ impl<'a> Parser<'a> {
                 None
             };
 
+        // The restriction clause after the query, when the view declares
+        // one, starts at the token read next.
+        let restriction_first = AttachedToken::from(self.peek_token_ref());
+        let mut restriction_constraint = AttachedToken::empty();
         if self.dialect.is::<OracleDialect>() && !materialized {
             let constraint = if self.parse_keywords(&[Keyword::WITH, Keyword::READ, Keyword::ONLY])
             {
                 Some(OracleViewConstraint::ReadOnly)
             } else if self.parse_keywords(&[Keyword::WITH, Keyword::CHECK, Keyword::OPTION]) {
                 let constraint = if self.parse_keyword(Keyword::CONSTRAINT) {
+                    restriction_constraint = self.attached_token_from_current();
                     Some(self.parse_identifier()?)
                 } else {
                     None
@@ -14217,6 +14222,15 @@ impl<'a> Parser<'a> {
             None
         } else {
             self.parse_view_check_option()
+        };
+        let declares_restriction = check_option.is_some()
+            || oracle
+                .as_ref()
+                .is_some_and(|options| options.constraint.is_some());
+        let (restriction_start, restriction_end) = if declares_restriction {
+            (restriction_first, self.attached_token_from_current())
+        } else {
+            (AttachedToken::empty(), AttachedToken::empty())
         };
 
         Ok(CreateView {
@@ -14239,6 +14253,9 @@ impl<'a> Parser<'a> {
             oracle,
             query_start,
             query_end,
+            restriction_start,
+            restriction_end,
+            restriction_constraint,
         }
         .into())
     }
