@@ -1197,7 +1197,8 @@ fn parse_create_table_with_defaults() {
                         options: vec![ColumnOptionDef {
                             name: None,
                             option: ColumnOption::Default(
-                                pg().verified_expr("nextval(public.customer_customer_id_seq)")
+                                pg().verified_expr("nextval(public.customer_customer_id_seq)"),
+                                ClauseTokens::empty(),
                             )
                         }],
                     },
@@ -1267,9 +1268,10 @@ fn parse_create_table_with_defaults() {
                         options: vec![
                             ColumnOptionDef {
                                 name: None,
-                                option: ColumnOption::Default(Expr::Value(
-                                    (Value::Boolean(true)).with_empty_span()
-                                )),
+                                option: ColumnOption::Default(
+                                    Expr::Value((Value::Boolean(true)).with_empty_span()),
+                                    ClauseTokens::empty(),
+                                ),
                             },
                             ColumnOptionDef {
                                 name: None,
@@ -1283,7 +1285,10 @@ fn parse_create_table_with_defaults() {
                         options: vec![
                             ColumnOptionDef {
                                 name: None,
-                                option: ColumnOption::Default(pg().verified_expr("now()::TEXT"))
+                                option: ColumnOption::Default(
+                                    pg().verified_expr("now()::TEXT"),
+                                    ClauseTokens::empty(),
+                                )
                             },
                             ColumnOptionDef {
                                 name: None,
@@ -1297,7 +1302,10 @@ fn parse_create_table_with_defaults() {
                         options: vec![
                             ColumnOptionDef {
                                 name: None,
-                                option: ColumnOption::Default(pg().verified_expr("now()")),
+                                option: ColumnOption::Default(
+                                    pg().verified_expr("now()"),
+                                    ClauseTokens::empty(),
+                                ),
                             },
                             ColumnOptionDef {
                                 name: None,
@@ -7027,6 +7035,8 @@ fn parse_create_domain() {
             option: ColumnOption::Check(CheckConstraint {
                 no_inherit: false,
                 not_valid: false,
+                open_paren: AttachedToken::empty(),
+                close_paren: AttachedToken::empty(),
                 name: None,
                 expr: Box::new(Expr::BinaryOp {
                     left: Box::new(Expr::Identifier(Ident::new("value"))),
@@ -7046,6 +7056,8 @@ fn parse_create_domain() {
         constraints: vec![CheckConstraint {
             no_inherit: false,
             not_valid: false,
+            open_paren: AttachedToken::empty(),
+            close_paren: AttachedToken::empty(),
             name: None,
             expr: Box::new(Expr::BinaryOp {
                 left: Box::new(Expr::Identifier(Ident::new("value"))),
@@ -7067,6 +7079,8 @@ fn parse_create_domain() {
             option: ColumnOption::Check(CheckConstraint {
                 no_inherit: false,
                 not_valid: false,
+                open_paren: AttachedToken::empty(),
+                close_paren: AttachedToken::empty(),
                 name: None,
                 expr: Box::new(Expr::BinaryOp {
                     left: Box::new(Expr::Identifier(Ident::new("value"))),
@@ -7086,6 +7100,8 @@ fn parse_create_domain() {
         constraints: vec![CheckConstraint {
             no_inherit: false,
             not_valid: false,
+            open_paren: AttachedToken::empty(),
+            close_paren: AttachedToken::empty(),
             name: None,
             expr: Box::new(Expr::BinaryOp {
                 left: Box::new(Expr::Identifier(Ident::new("value"))),
@@ -7107,6 +7123,8 @@ fn parse_create_domain() {
             option: ColumnOption::Check(CheckConstraint {
                 no_inherit: false,
                 not_valid: false,
+                open_paren: AttachedToken::empty(),
+                close_paren: AttachedToken::empty(),
                 name: None,
                 expr: Box::new(Expr::BinaryOp {
                     left: Box::new(Expr::Identifier(Ident::new("value"))),
@@ -7126,6 +7144,8 @@ fn parse_create_domain() {
         constraints: vec![CheckConstraint {
             no_inherit: false,
             not_valid: false,
+            open_paren: AttachedToken::empty(),
+            close_paren: AttachedToken::empty(),
             name: None,
             expr: Box::new(Expr::BinaryOp {
                 left: Box::new(Expr::Identifier(Ident::new("value"))),
@@ -7148,6 +7168,8 @@ fn parse_create_domain() {
             option: ColumnOption::Check(CheckConstraint {
                 no_inherit: false,
                 not_valid: false,
+                open_paren: AttachedToken::empty(),
+                close_paren: AttachedToken::empty(),
                 name: None,
                 expr: Box::new(Expr::BinaryOp {
                     left: Box::new(Expr::Identifier(Ident::new("value"))),
@@ -7167,6 +7189,8 @@ fn parse_create_domain() {
         constraints: vec![CheckConstraint {
             no_inherit: false,
             not_valid: false,
+            open_paren: AttachedToken::empty(),
+            close_paren: AttachedToken::empty(),
             name: None,
             expr: Box::new(Expr::BinaryOp {
                 left: Box::new(Expr::Identifier(Ident::new("value"))),
@@ -7189,6 +7213,8 @@ fn parse_create_domain() {
             option: ColumnOption::Check(CheckConstraint {
                 no_inherit: false,
                 not_valid: false,
+                open_paren: AttachedToken::empty(),
+                close_paren: AttachedToken::empty(),
                 name: None,
                 expr: Box::new(Expr::BinaryOp {
                     left: Box::new(Expr::Identifier(Ident::new("value"))),
@@ -7208,6 +7234,8 @@ fn parse_create_domain() {
         constraints: vec![CheckConstraint {
             no_inherit: false,
             not_valid: false,
+            open_paren: AttachedToken::empty(),
+            close_paren: AttachedToken::empty(),
             name: Some(Ident::new("my_constraint")),
             expr: Box::new(Expr::BinaryOp {
                 left: Box::new(Expr::Identifier(Ident::new("value"))),
@@ -9427,7 +9455,10 @@ fn parse_parenthesized_default_followed_by_operators() {
         Statement::CreateTable(CreateTable { columns, .. }) => {
             assert_eq!(
                 columns[0].options[0].option,
-                ColumnOption::Default(pg().verified_expr("(random() * 10)::INT + 1"))
+                ColumnOption::Default(
+                    pg().verified_expr("(random() * 10)::INT + 1"),
+                    ClauseTokens::empty(),
+                )
             );
             assert_eq!(columns[0].options[1].option, ColumnOption::NotNull);
             assert_eq!(columns[1].options[1].option, ColumnOption::NotNull);

@@ -20,7 +20,7 @@
 use crate::ast::table_ddl::{IndexConstraintDetails, NotNullConstraint};
 use crate::ast::Box;
 use crate::ast::{
-    display_comma_separated, display_separated, ConstraintCharacteristics,
+    display_comma_separated, display_separated, AttachedToken, ConstraintCharacteristics,
     ConstraintReferenceMatchKind, Expr, Ident, IndexColumn, IndexOption, IndexType,
     KeyOrIndexDisplay, NullsDistinctOption, ObjectName, ReferentialAction,
 };
@@ -203,6 +203,24 @@ pub struct CheckConstraint {
     /// `ALTER TABLE ... ADD` and `ALTER DOMAIN ... ADD` record it on the operation instead.
     #[cfg_attr(feature = "serde", serde(default))]
     pub not_valid: bool,
+    /// The `(` that opens the condition, as the parser read it.
+    pub open_paren: AttachedToken,
+    /// The `)` that closes the condition, as the parser read it.
+    pub close_paren: AttachedToken,
+}
+
+impl CheckConstraint {
+    /// The source span of the condition exactly as its author wrote it:
+    /// everything between the parentheses of `CHECK ( ... )`, the whitespace
+    /// and comments around the expression included, as Oracle keeps a
+    /// constraint's search condition. Empty for a constraint no parse
+    /// produced.
+    pub fn condition_span(&self) -> Span {
+        if self.open_paren.0 == Span::empty() || self.close_paren.0 == Span::empty() {
+            return Span::empty();
+        }
+        Span::new(self.open_paren.0.end, self.close_paren.0.start)
+    }
 }
 
 impl fmt::Display for CheckConstraint {

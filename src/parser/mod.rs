@@ -14637,6 +14637,8 @@ impl<'a> Parser<'a> {
                         enforced: check.enforced,
                         no_inherit: check.no_inherit || constraint.no_inherit,
                         not_valid: check.not_valid,
+                        open_paren: check.open_paren.clone(),
+                        close_paren: check.close_paren.clone(),
                     }))
                 }
                 _ => {}
@@ -17992,8 +17994,14 @@ impl<'a> Parser<'a> {
             tokens.push(BorrowedToken::make_word(&default.to_string(), None));
             Ok(Some(ColumnOption::DialectSpecific(tokens)))
         } else if self.parse_keyword(Keyword::DEFAULT) {
+            let first = AttachedToken::from(self.peek_token_ref());
+            let expr = self.parse_column_option_expr()?;
             Ok(Some(ColumnOption::Default(
-                self.parse_column_option_expr()?,
+                expr,
+                ClauseTokens {
+                    first,
+                    after: self.attached_boundary_token(),
+                },
             )))
         } else if self.parse_keywords(&[Keyword::PRIMARY, Keyword::KEY]) {
             let index_details = self.parse_index_constraint_details()?.into_option();
@@ -18078,10 +18086,10 @@ impl<'a> Parser<'a> {
                 .into(),
             ))
         } else if self.parse_keyword(Keyword::CHECK) {
-            self.expect_token(&BorrowedToken::LParen)?;
+            let open_paren = AttachedToken::from(self.expect_token(&BorrowedToken::LParen)?);
             // since `CHECK` requires parentheses, we can parse the inner expression in ParserState::Normal
             let expr: Expr = self.with_state(ParserState::Normal, |p| p.parse_expr())?;
-            self.expect_token(&BorrowedToken::RParen)?;
+            let close_paren = AttachedToken::from(self.expect_token(&BorrowedToken::RParen)?);
             let no_inherit = self.parse_keywords(&[Keyword::NO, Keyword::INHERIT]);
             Ok(Some(
                 CheckConstraint {
@@ -18090,6 +18098,8 @@ impl<'a> Parser<'a> {
                     enforced: None, // Could be extended later to support MySQL ENFORCED/NOT ENFORCED
                     no_inherit,
                     not_valid: false,
+                    open_paren,
+                    close_paren,
                 }
                 .into(),
             ))
@@ -18640,9 +18650,9 @@ impl<'a> Parser<'a> {
                 })))
             }
             BorrowedToken::Word(w) if w.keyword == Keyword::CHECK => {
-                self.expect_token(&BorrowedToken::LParen)?;
+                let open_paren = AttachedToken::from(self.expect_token(&BorrowedToken::LParen)?);
                 let expr = Box::new(self.parse_expr()?);
-                self.expect_token(&BorrowedToken::RParen)?;
+                let close_paren = AttachedToken::from(self.expect_token(&BorrowedToken::RParen)?);
 
                 // The attributes may come in any order, each at most once.
                 let mut no_inherit = false;
@@ -18674,6 +18684,8 @@ impl<'a> Parser<'a> {
                         enforced,
                         no_inherit,
                         not_valid: check_not_valid,
+                        open_paren,
+                        close_paren,
                     }
                     .into(),
                 ))

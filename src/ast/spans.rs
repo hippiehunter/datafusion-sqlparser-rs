@@ -1048,7 +1048,7 @@ impl Spanned for ColumnOption {
         match self {
             ColumnOption::Null => Span::empty(),
             ColumnOption::NotNull => Span::empty(),
-            ColumnOption::Default(expr) => expr.span(),
+            ColumnOption::Default(expr, _) => expr.span(),
             ColumnOption::PrimaryKey(constraint) => constraint.span(),
             ColumnOption::Unique(constraint) => constraint.span(),
             ColumnOption::Check(constraint) => constraint.span(),

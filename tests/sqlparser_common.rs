@@ -3702,6 +3702,8 @@ fn parse_create_table() {
                                 option: ColumnOption::Check(CheckConstraint {
                                     no_inherit: false,
                                     not_valid: false,
+                                    open_paren: AttachedToken::empty(),
+                                    close_paren: AttachedToken::empty(),
                                     name: None,
                                     expr: Box::new(verified_expr("constrained > 0")),
                                     enforced: None,
@@ -15476,7 +15478,7 @@ fn test_parse_default_with_collate_column_option() {
         let default_option = column.options.pop().unwrap();
         if let ColumnOptionDef {
             name: None,
-            option: ColumnOption::Default(Expr::Value(value)),
+            option: ColumnOption::Default(Expr::Value(value), _),
         } = default_option
         {
             assert_eq!(value.to_string(), "'foo'");

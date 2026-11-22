@@ -1778,6 +1778,37 @@ impl fmt::Display for IdentityPropertyOrder {
     }
 }
 
+/// Where a clause's text is in its statement's source: its first token and
+/// the token after it, as the parser read them. Like every attached token
+/// they take no part in comparing, ordering or hashing a node.
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub struct ClauseTokens {
+    pub first: AttachedToken,
+    pub after: AttachedToken,
+}
+
+impl ClauseTokens {
+    /// The tokens of a clause no parse produced.
+    pub fn empty() -> Self {
+        Self {
+            first: AttachedToken::empty(),
+            after: AttachedToken::empty(),
+        }
+    }
+
+    /// The source span from the clause's first token to the token after it:
+    /// the clause as its author wrote it, with the comments trailing it.
+    /// Empty for a clause no parse produced.
+    pub fn span(&self) -> Span {
+        if self.first.0 == Span::empty() || self.after.0 == Span::empty() {
+            return Span::empty();
+        }
+        Span::new(self.first.0.start, self.after.0.start)
+    }
+}
+
 /// `ColumnOption`s are modifiers that follow a column definition in a `CREATE
 /// TABLE` statement.
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
@@ -1788,8 +1819,9 @@ pub enum ColumnOption {
     Null,
     /// `NOT NULL`
     NotNull,
-    /// `DEFAULT <restricted-expr>`
-    Default(Expr),
+    /// `DEFAULT <restricted-expr>`, with where the expression's clause is:
+    /// its first token after `DEFAULT` and the token after it.
+    Default(Expr, ClauseTokens),
 
     /// `PRIMARY KEY [<constraint_characteristics>]`
     PrimaryKey(PrimaryKeyConstraint),
@@ -1897,7 +1929,7 @@ impl fmt::Display for ColumnOption {
         match self {
             Null => write!(f, "NULL"),
             NotNull => write!(f, "NOT NULL"),
-            Default(expr) => write!(f, "DEFAULT {expr}"),
+            Default(expr, _) => write!(f, "DEFAULT {expr}"),
             PrimaryKey(constraint) => {
                 write!(f, "PRIMARY KEY")?;
                 if let Some(characteristics) = &constraint.characteristics {

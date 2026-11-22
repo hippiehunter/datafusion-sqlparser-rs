@@ -3310,7 +3310,7 @@ mod e141_basic_integrity_constraints {
                 assert!(columns[0]
                     .options
                     .iter()
-                    .any(|opt| matches!(opt.option, ColumnOption::Default(_))));
+                    .any(|opt| matches!(opt.option, ColumnOption::Default(_, _))));
             } else {
                 panic!("Expected CreateTable statement");
             }
@@ -3323,9 +3323,9 @@ mod e141_basic_integrity_constraints {
                     if let Some(default_opt) = columns[0]
                         .options
                         .iter()
-                        .find(|opt| matches!(opt.option, ColumnOption::Default(_)))
+                        .find(|opt| matches!(opt.option, ColumnOption::Default(_, _)))
                     {
-                        if let ColumnOption::Default(Expr::Value(ValueWithSpan { value, .. })) =
+                        if let ColumnOption::Default(Expr::Value(ValueWithSpan { value, .. }), _) =
                             &default_opt.option
                         {
                             if let Value::SingleQuotedString(s) = value {
@@ -3667,7 +3667,7 @@ fn e_series_comprehensive_ddl() {
                 // Verify status has DEFAULT
                 assert!(columns[8].options.iter().any(|opt| matches!(
                     opt.option,
-                    ColumnOption::Default(_)
+                    ColumnOption::Default(_, _)
                 )));
 
                 // Verify table-level constraints exist

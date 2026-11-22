@@ -7061,3 +7061,65 @@ fn a_view_records_where_its_defining_query_is_in_the_source() {
         assert_eq!(defining_query(&PostgreSqlDialect {}, sql), expected, "{sql}");
     }
 }
+
+/// A CHECK condition and a column DEFAULT as their author wrote them, read
+/// from the source by the positions the parser recorded: everything between
+/// the parentheses of `CHECK ( ... )`, whitespace and comments included, as
+/// Oracle's USER_CONSTRAINTS.SEARCH_CONDITION keeps it, and a DEFAULT from
+/// its first token to the token after it, a trailing comment included, as
+/// USER_TAB_COLUMNS.DATA_DEFAULT keeps it; on a column and on the table, in
+/// both grammars.
+#[test]
+fn check_conditions_and_defaults_record_where_their_text_is() {
+    use sqlparser::ast::{ColumnOption, TableConstraint};
+    let table = |number: &str| {
+        format!(
+            "create table c (q {number} constraint ck check (  q   >  0 /* pos */ ), \
+             r {number}, s {number} default   1 + 2 /* d */, \
+             t {number} default (r) check(\nt <> 1\n) not null, \
+             constraint ck2 check ( (r < 100) -- tail\n))"
+        )
+    };
+    for (dialect, sql) in [
+        (
+            &OracleDialect {} as &dyn sqlparser::dialect::Dialect,
+            table("number"),
+        ),
+        (&PostgreSqlDialect {}, table("numeric")),
+    ] {
+        let sql = sql.as_str();
+        let document = sqlparser::ParsedSql::parse(dialect, sql).expect(sql);
+        let Some(Statement::CreateTable(create)) = document.statements().first() else {
+            panic!("{sql}: not a CREATE TABLE");
+        };
+        let checks = create
+            .columns
+            .iter()
+            .flat_map(|column| column.options.iter())
+            .filter_map(|option| match &option.option {
+                ColumnOption::Check(check) => Some(check.condition_span()),
+                _ => None,
+            })
+            .chain(create.constraints.iter().filter_map(|constraint| match constraint {
+                TableConstraint::Check(check) => Some(check.condition_span()),
+                _ => None,
+            }))
+            .map(|span| document.exact_source_for_span(span).expect(sql))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            checks,
+            ["  q   >  0 /* pos */ ", "\nt <> 1\n", " (r < 100) -- tail\n"],
+            "{sql}"
+        );
+        let defaults = create
+            .columns
+            .iter()
+            .flat_map(|column| column.options.iter())
+            .filter_map(|option| match &option.option {
+                ColumnOption::Default(_, tokens) => document.source_for_span(tokens.span()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(defaults, ["1 + 2 /* d */", "(r)"], "{sql}");
+    }
+}

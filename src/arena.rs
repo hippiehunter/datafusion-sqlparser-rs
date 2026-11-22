@@ -877,6 +877,21 @@ mod document {
             (!statement.is_empty()).then_some(statement)
         }
 
+        /// Original source text covered by an AST span exactly, the
+        /// whitespace at its ends included: a clause whose text is kept as
+        /// written, such as a CHECK condition between its parentheses. Empty
+        /// spans and spans that do not map cleanly into the retained source
+        /// return `None`.
+        pub fn exact_source_for_span(&self, span: Span) -> Option<&str> {
+            if span == Span::empty() {
+                return None;
+            }
+            let start = source_location_to_offset(&self.source, span.start)?;
+            let end = source_location_to_offset(&self.source, span.end)?;
+            let text = self.source.get(start..end)?;
+            (!text.trim().is_empty()).then_some(text)
+        }
+
         /// Recursive-node arena statistics.
         pub fn arena_stats(&self) -> AstArenaStats {
             self.arena.stats()
