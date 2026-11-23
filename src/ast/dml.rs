@@ -32,7 +32,7 @@ use crate::optimizer_hints::{display_hint_block, OptimizerHint};
 use super::{
     display_comma_separated, helpers::attached_token::AttachedToken, Assignment, ColumnTarget,
     Expr, FromTable, Ident, InsertAliases, MysqlInsertPriority, ObjectName, OnInsert, OrderByExpr,
-    Query, ReturningRowAlias, SelectItem, TableObject, TableWithJoins, UpdateTableFromKind,
+    PlIntoTargets, Query, ReturningRowAlias, SelectItem, TableObject, TableWithJoins, UpdateTableFromKind,
 };
 
 /// FOR PORTION OF clause used in UPDATE and DELETE statements for temporal tables.
@@ -87,7 +87,12 @@ impl Display for OverridingKind {
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub struct ReturningClause {
     pub expressions: Vec<SelectItem>,
+    /// Oracle SQL's `RETURNING ... BULK COLLECT INTO`.
     pub bulk_collect: bool,
+    /// Oracle SQL's `RETURNING ... INTO :bind, ...`, the binds of a dynamic
+    /// statement. A procedural `RETURNING ... INTO`, which stores the row in
+    /// variables, is not one: it is the [`crate::ast::PlStatementInto`]
+    /// around the statement.
     pub into: Option<Vec<Expr>>,
     /// PostgreSQL 18's `RETURNING WITH ( OLD AS o, NEW AS n )` aliases, which
     /// name the before- and after-image of the affected row.
@@ -97,6 +102,18 @@ pub struct ReturningClause {
 
 impl Display for ReturningClause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_with_pl_into(f, None)
+    }
+}
+
+impl ReturningClause {
+    /// `pl_into`, the procedural `INTO` of the statement around the clause,
+    /// is written after the returned list.
+    fn fmt_with_pl_into(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        pl_into: Option<&PlIntoTargets>,
+    ) -> fmt::Result {
         f.write_str("RETURNING")?;
         if let Some(aliases) = &self.row_aliases {
             write!(f, " WITH ({})", display_comma_separated(aliases))?;
@@ -109,6 +126,10 @@ impl Display for ReturningClause {
             SpaceOrNewline.fmt(f)?;
             f.write_str("INTO")?;
             indented_list(f, targets)?;
+        }
+        if let Some(into) = pl_into {
+            SpaceOrNewline.fmt(f)?;
+            into.fmt(f)?;
         }
         Ok(())
     }
@@ -174,6 +195,18 @@ pub struct Insert {
 
 impl Display for Insert {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_with_pl_into(f, None)
+    }
+}
+
+impl Insert {
+    /// `pl_into`, the procedural `INTO` of the statement around this one, is
+    /// written after the `RETURNING` list.
+    pub(crate) fn fmt_with_pl_into(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        pl_into: Option<&PlIntoTargets>,
+    ) -> fmt::Result {
         let table_name = if let Some(alias) = &self.table_alias {
             if self.table_alias_implicit {
                 format!("{0} {alias}", self.table)
@@ -258,7 +291,7 @@ impl Display for Insert {
 
         if let Some(returning) = &self.returning {
             SpaceOrNewline.fmt(f)?;
-            returning.fmt(f)?;
+            returning.fmt_with_pl_into(f, pl_into)?;
         }
         if let Some(error_logging) = &self.error_logging {
             SpaceOrNewline.fmt(f)?;
@@ -297,6 +330,18 @@ pub struct Delete {
 
 impl Display for Delete {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_with_pl_into(f, None)
+    }
+}
+
+impl Delete {
+    /// `pl_into`, the procedural `INTO` of the statement around this one, is
+    /// written after the `RETURNING` list.
+    pub(crate) fn fmt_with_pl_into(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        pl_into: Option<&PlIntoTargets>,
+    ) -> fmt::Result {
         f.write_str("DELETE")?;
         display_hint_block(f, &self.hints)?;
         if !self.tables.is_empty() {
@@ -328,7 +373,7 @@ impl Display for Delete {
         }
         if let Some(returning) = &self.returning {
             SpaceOrNewline.fmt(f)?;
-            returning.fmt(f)?;
+            returning.fmt_with_pl_into(f, pl_into)?;
         }
         if !self.order_by.is_empty() {
             SpaceOrNewline.fmt(f)?;
@@ -374,6 +419,18 @@ pub struct Update {
 
 impl Display for Update {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.fmt_with_pl_into(f, None)
+    }
+}
+
+impl Update {
+    /// `pl_into`, the procedural `INTO` of the statement around this one, is
+    /// written after the `RETURNING` list.
+    pub(crate) fn fmt_with_pl_into(
+        &self,
+        f: &mut fmt::Formatter,
+        pl_into: Option<&PlIntoTargets>,
+    ) -> fmt::Result {
         f.write_str("UPDATE")?;
         display_hint_block(f, &self.hints)?;
         f.write_str(" ")?;
@@ -400,7 +457,7 @@ impl Display for Update {
         }
         if let Some(returning) = &self.returning {
             SpaceOrNewline.fmt(f)?;
-            returning.fmt(f)?;
+            returning.fmt_with_pl_into(f, pl_into)?;
         }
         if let Some(limit) = &self.limit {
             SpaceOrNewline.fmt(f)?;

@@ -1048,13 +1048,10 @@ fn parse_select_into() {
     let select = verified_only_select(sql);
     assert_eq!(
         &SelectInto {
-            bulk_collect: false,
             temporary: false,
             unlogged: false,
             table: false,
-            strict: false,
             name: ObjectName::from(vec![Ident::new("table0")]),
-            additional_targets: vec![],
         },
         only(&select.into)
     );
@@ -1073,38 +1070,15 @@ fn parse_select_into() {
         result.unwrap_err()
     );
 
-    let sql = "SELECT c1, c2 INTO out_a, out_b FROM source_table";
-    let select = verified_only_select(sql);
-    assert_eq!(
-        &SelectInto {
-            bulk_collect: false,
-            temporary: false,
-            unlogged: false,
-            table: false,
-            strict: false,
-            name: ObjectName::from(vec![Ident::new("out_a")]),
-            additional_targets: vec![ObjectName::from(vec![Ident::new("out_b")])],
-        },
-        only(&select.into)
-    );
-
-    let sql = "SELECT c1, c2 FROM source_table INTO out_a, out_b";
-    let select = all_dialects().verified_only_select_with_canonical(
-        sql,
+    // SQL's SELECT INTO creates one table, after the select list. A list of
+    // targets, or an INTO after FROM, is a procedural body's
+    // (`Statement::PlStatementInto`).
+    for sql in [
         "SELECT c1, c2 INTO out_a, out_b FROM source_table",
-    );
-    assert_eq!(
-        &SelectInto {
-            bulk_collect: false,
-            temporary: false,
-            unlogged: false,
-            table: false,
-            strict: false,
-            name: ObjectName::from(vec![Ident::new("out_a")]),
-            additional_targets: vec![ObjectName::from(vec![Ident::new("out_b")])],
-        },
-        only(&select.into)
-    );
+        "SELECT c1, c2 FROM source_table INTO out_a",
+    ] {
+        assert!(parse_sql_statements(sql).is_err(), "{sql}");
+    }
 }
 
 #[test]
@@ -11572,10 +11546,10 @@ fn parse_unpivot_table() {
         }),
         null_inclusion: None,
         value: Expr::Identifier(Ident::new("quantity")),
-        name: Ident::new("quarter"),
+        names: vec![Ident::new("quarter")],
         columns: ["Q1", "Q2", "Q3", "Q4"]
             .into_iter()
-            .map(|col| ExprWithAlias {
+            .map(|col| UnpivotInEntry {
                 expr: Expr::Identifier(Ident::new(col)),
                 alias: None,
             })
@@ -11656,21 +11630,21 @@ fn parse_unpivot_table() {
         assert_eq!(
             *columns,
             vec![
-                ExprWithAlias {
+                UnpivotInEntry {
                     expr: Expr::Identifier(Ident::new("Q1")),
-                    alias: Some(Ident::new("Quater1")),
+                    alias: Some(Expr::Identifier(Ident::new("Quater1"))),
                 },
-                ExprWithAlias {
+                UnpivotInEntry {
                     expr: Expr::Identifier(Ident::new("Q2")),
-                    alias: Some(Ident::new("Quater2")),
+                    alias: Some(Expr::Identifier(Ident::new("Quater2"))),
                 },
-                ExprWithAlias {
+                UnpivotInEntry {
                     expr: Expr::Identifier(Ident::new("Q3")),
-                    alias: Some(Ident::new("Quater3")),
+                    alias: Some(Expr::Identifier(Ident::new("Quater3"))),
                 },
-                ExprWithAlias {
+                UnpivotInEntry {
                     expr: Expr::Identifier(Ident::new("Q4")),
-                    alias: Some(Ident::new("Quater4")),
+                    alias: Some(Expr::Identifier(Ident::new("Quater4"))),
                 },
             ]
         );
@@ -11697,19 +11671,19 @@ fn parse_unpivot_table() {
         assert_eq!(
             *columns,
             vec![
-                ExprWithAlias {
+                UnpivotInEntry {
                     expr: Expr::Tuple(vec![
                         Expr::Identifier(Ident::new("Q1")),
                         Expr::Identifier(Ident::new("Q2")),
                     ]),
-                    alias: Some(Ident::new("H1")),
+                    alias: Some(Expr::Identifier(Ident::new("H1"))),
                 },
-                ExprWithAlias {
+                UnpivotInEntry {
                     expr: Expr::Tuple(vec![
                         Expr::Identifier(Ident::new("Q3")),
                         Expr::Identifier(Ident::new("Q4")),
                     ]),
-                    alias: Some(Ident::new("H2")),
+                    alias: Some(Expr::Identifier(Ident::new("H2"))),
                 },
             ]
         );
@@ -11742,19 +11716,19 @@ fn parse_unpivot_table() {
         assert_eq!(
             *columns,
             vec![
-                ExprWithAlias {
+                UnpivotInEntry {
                     expr: Expr::Tuple(vec![
                         Expr::CompoundIdentifier(vec![Ident::new("sales"), Ident::new("Q1"),]),
                         Expr::CompoundIdentifier(vec![Ident::new("sales"), Ident::new("Q2"),]),
                     ]),
-                    alias: Some(Ident::new("H1")),
+                    alias: Some(Expr::Identifier(Ident::new("H1"))),
                 },
-                ExprWithAlias {
+                UnpivotInEntry {
                     expr: Expr::Tuple(vec![
                         Expr::CompoundIdentifier(vec![Ident::new("sales"), Ident::new("Q3"),]),
                         Expr::CompoundIdentifier(vec![Ident::new("sales"), Ident::new("Q4"),]),
                     ]),
-                    alias: Some(Ident::new("H2")),
+                    alias: Some(Expr::Identifier(Ident::new("H2"))),
                 },
             ]
         );
@@ -11867,10 +11841,10 @@ fn parse_pivot_unpivot_table() {
                 }),
                 null_inclusion: None,
                 value: Expr::Identifier(Ident::new("population")),
-                name: Ident::new("year"),
+                names: vec![Ident::new("year")],
                 columns: ["population_2000", "population_2010"]
                     .into_iter()
-                    .map(|col| ExprWithAlias {
+                    .map(|col| UnpivotInEntry {
                         expr: Expr::Identifier(Ident::new(col)),
                         alias: None,
                     })
@@ -15267,6 +15241,7 @@ SELECT * FROM tbl2
         trailing_commas: false,
         bracket_quoted_identifiers: false,
         user_call_parentheses: false,
+        trifox_client_grammar: false,
         unescape: true,
         require_semicolon_stmt_delimiter: false,
     });
@@ -17011,12 +16986,4 @@ fn parse_storage_maintenance_operations() {
         vec!["region", "recorded At"],
         columns.iter().map(|c| c.value.as_str()).collect::<Vec<_>>()
     );
-}
-
-#[test]
-fn parse_select_skip_and_top() {
-    let dialects = all_dialects_where(|dialect| !dialect.supports_top_before_distinct());
-
-    dialects.verified_stmt("SELECT SKIP 2 TOP 5 id FROM orders");
-    dialects.verified_stmt("SELECT TOP 5 SKIP 2 id FROM orders");
 }

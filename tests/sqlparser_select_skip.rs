@@ -15,9 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use sqlparser::ast::{
-    Expr, FunctionArguments, Select, SelectItem, SetExpr, Statement, TopQuantity,
-};
+use sqlparser::ast::{Expr, FunctionArguments, Select, SelectItem, SetExpr, Statement};
 use sqlparser::dialect::{Dialect, MsSqlDialect, MySqlDialect, OracleDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
 
@@ -114,52 +112,30 @@ fn skip_calls_are_preserved_in_every_builtin_dialect() {
 }
 
 #[test]
-fn synergy_literal_skip_and_top_clauses_still_roundtrip() {
-    for (sql, skip, top) in [
-        // PostgreSQL permits an empty target list, including after SKIP.
-        ("SELECT SKIP 2", 2, None),
-        ("SELECT SKIP 0 id FROM records", 0, None),
-        ("SELECT SKIP 2 id FROM records", 2, None),
-        ("SELECT SKIP 2 TOP 5 id FROM records", 2, Some(5)),
-        ("SELECT TOP 5 SKIP 2 id FROM records", 2, Some(5)),
-        ("SELECT DISTINCT SKIP 2 TOP 5 id FROM records", 2, Some(5)),
-        ("SELECT SKIP 2 TOP 5 skip(1) FROM records", 2, Some(5)),
-        ("SELECT TOP 5 SKIP 2 skip(1) FROM records", 2, Some(5)),
-        ("SELECT SKIP 2 42 FROM records", 2, None),
+fn mssql_top_keeps_parenthesized_quantities_without_eating_skip_projections() {
+    for sql in [
+        "SELECT TOP (5) skip(1)",
+        "SELECT TOP 5 skip(1, 2)",
+        "SELECT TOP 5 skip FROM records",
+        "SELECT TOP (5) PERCENT WITH TIES skip(1, 2) FROM records",
     ] {
-        check_select(&PostgreSqlDialect {}, sql, |select| {
-            let clause = select.top.as_ref().expect("expected row-limit clause");
-            assert_eq!(clause.skip, Some(TopQuantity::Constant(skip)));
-            assert_eq!(clause.quantity, top.map(TopQuantity::Constant));
+        check_select(&MsSqlDialect {}, sql, |select| {
+            let top = select.top.as_ref().expect("expected TOP clause");
+            assert!(top.quantity.is_some());
+            assert_eq!(select.projection.len(), 1);
         });
     }
 }
 
+/// `SKIP` and `TOP` limit rows only in the xfODBC client grammar
+/// (`sqlparser_trifox.rs`): in PostgreSQL's they are names.
 #[test]
-fn top_keeps_parenthesized_quantities_without_eating_skip_projections() {
-    for dialect in [&PostgreSqlDialect {} as &dyn Dialect, &MsSqlDialect {}] {
-        for sql in [
-            "SELECT TOP (5) skip(1)",
-            "SELECT TOP 5 skip(1, 2)",
-            "SELECT TOP 5 skip FROM records",
-            "SELECT TOP (5) PERCENT WITH TIES skip(1, 2) FROM records",
-        ] {
-            check_select(dialect, sql, |select| {
-                let top = select.top.as_ref().expect("expected TOP clause");
-                assert!(top.quantity.is_some());
-                assert!(top.skip.is_none());
-                assert_eq!(select.projection.len(), 1);
-            });
-        }
-    }
-}
-
-#[test]
-fn invalid_literal_skip_quantities_are_rejected() {
-    for sql in [
-        "SELECT SKIP 1.5 id FROM records",
-        "SELECT SKIP 18446744073709551616 id FROM records",
-    ] {
+fn skip_and_top_are_names_without_the_trifox_grammar() {
+    check_select(&PostgreSqlDialect {}, "SELECT skip, top FROM records", |select| {
+        assert!(select.top.is_none());
+        assert_eq!(select.projection.len(), 2);
+    });
+    for sql in ["SELECT SKIP 2 id FROM records", "SELECT TOP 5 id FROM records"] {
         assert!(
             Parser::parse_sql(&PostgreSqlDialect {}, sql).is_err(),
             "{sql}"

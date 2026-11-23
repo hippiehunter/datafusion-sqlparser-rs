@@ -524,16 +524,20 @@ fn returning_into_is_scoped_to_procedural_bodies() {
     let Some(CreateFunctionBody::PlBlock(body)) = function.function_body else {
         panic!("expected structured procedural body");
     };
-    let Some(Statement::Update(update)) = body.block.statements.first() else {
-        panic!("expected UPDATE in procedural body");
+    let Some(Statement::PlStatementInto(PlStatementInto { statement, into })) =
+        body.block.statements.first()
+    else {
+        panic!("expected UPDATE ... RETURNING INTO in procedural body");
     };
+    let Statement::Update(update) = statement.as_ref() else {
+        panic!("expected UPDATE");
+    };
+    let returning = update.returning.as_ref().expect("RETURNING");
+    assert!(returning.into.is_none() && !returning.bulk_collect);
+    assert_eq!(into.targets.len(), 1);
     assert_eq!(
-        update
-            .returning
-            .as_ref()
-            .and_then(|returning| returning.into.as_ref())
-            .map(Vec::len),
-        Some(1)
+        body.block.statements[0].to_string(),
+        "UPDATE account SET value = 1 RETURNING value INTO captured"
     );
 
     assert!(
@@ -560,20 +564,31 @@ fn parse_merge_returning_into_in_procedural_body() {
     let Some(CreateFunctionBody::PlBlock(body)) = function.function_body else {
         panic!("expected structured procedural body");
     };
-    let Some(Statement::Merge {
+    let Some(Statement::PlStatementInto(PlStatementInto {
+        statement,
+        into: pl_into,
+    })) = body.block.statements.first()
+    else {
+        panic!("expected MERGE ... RETURNING INTO in procedural body");
+    };
+    let Statement::Merge {
         output: Some(OutputClause::Returning {
             select_items, into, ..
         }),
         ..
-    }) = body.block.statements.first()
+    } = statement.as_ref()
     else {
-        panic!("expected MERGE ... RETURNING in procedural body");
+        panic!("expected MERGE ... RETURNING");
     };
     assert_eq!(select_items.len(), 1);
+    assert!(into.is_none());
     assert_eq!(
-        into.as_ref()
-            .map(|targets| targets.iter().map(ToString::to_string).collect::<Vec<_>>()),
-        Some(vec!["r".to_string()])
+        pl_into
+            .targets
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["r"]
     );
 
     assert!(
@@ -9144,17 +9159,6 @@ fn parse_drop_text_search() {
 }
 
 #[test]
-fn parse_synergy_skip_and_top_prefixes() {
-    for sql in [
-        "SELECT SKIP 25 id FROM plants ORDER BY id",
-        "SELECT SKIP 10 TOP 5 id FROM customers ORDER BY id",
-        "SELECT TOP 5 SKIP 10 * FROM customers ORDER BY id",
-    ] {
-        pg().one_statement_parses_to(sql, sql);
-    }
-}
-
-#[test]
 fn parse_alter_default_privileges() {
     for sql in [
         "ALTER DEFAULT PRIVILEGES IN SCHEMA app GRANT SELECT ON TABLES TO reader",
@@ -9224,20 +9228,21 @@ fn parse_postgresql_alter_view_operations() {
     }
 }
 
+/// PostgreSQL has no TRY_CONVERT expression and its `convert` takes three
+/// arguments: both are ordinary function calls. The xfODBC conversions are
+/// the Trifox client grammar's (`sqlparser_trifox.rs`).
 #[test]
-fn parse_trifox_try_convert_with_postgresql_front_door() {
-    pg().one_statement_parses_to(
-        "SELECT TRY_CONVERT(INTEGER, value)",
-        "SELECT TRY_CONVERT(INTEGER, value)",
-    );
-    pg().one_statement_parses_to(
-        "SELECT TRY_CONVERT(VARCHAR(20), value, 1)",
-        "SELECT TRY_CONVERT(VARCHAR(20), value, 1)",
-    );
-    pg().one_statement_parses_to(
-        "SELECT CONVERT(INTEGER, value, 1)",
-        "SELECT CONVERT(INTEGER, value, 1)",
-    );
+fn parse_try_convert_and_three_argument_convert_as_function_calls() {
+    for sql in [
+        "SELECT TRY_CONVERT(target, value)",
+        "SELECT convert(payload, 'LATIN1', 'UTF8')",
+    ] {
+        let select = pg().verified_only_select(sql);
+        assert!(
+            matches!(expr_from_projection(only(&select.projection)), Expr::Function(_)),
+            "{sql}"
+        );
+    }
 }
 
 #[test]
@@ -10115,29 +10120,16 @@ fn postgres_grammar_rejections_surface_through_every_nesting() {
     }
 }
 
-/// The Trifox client forms reach the planner as they were written: `TOP n
-/// [SKIP m]` on the SELECT it qualifies, a set-operation branch included;
-/// `CONVERT(x, SQL_<type>)` with its ODBC type name and `CONVERT(x USING cs)`
-/// with its character set; and a `DATETIME` column type.
+/// Without the Trifox client grammar (`sqlparser_trifox.rs`) PostgreSQL has
+/// no TOP or SKIP clause, `top` and `skip` being ordinary names; CONVERT
+/// keeps the ODBC type name as a type name and DATETIME is not TIMESTAMP.
 #[test]
-fn parse_trifox_forms_are_represented_as_written() {
-    let select = pg().verified_only_select("SELECT TOP 5 SKIP 10 id FROM customers");
-    let top = select.top.as_deref().expect("TOP");
-    assert_eq!(top.quantity, Some(TopQuantity::Constant(5)));
-    assert_eq!(top.skip, Some(TopQuantity::Constant(10)));
-    let query = pg().verified_query("SELECT TOP 1 a FROM t UNION SELECT TOP 2 b FROM u");
-    let SetExpr::SetOperation { left, right, .. } = query.body.as_ref() else {
-        panic!("expected a set operation");
-    };
-    for (branch, quantity) in [(left, 1), (right, 2)] {
-        let SetExpr::Select(select) = branch.as_ref() else {
-            panic!("expected SELECT");
-        };
-        assert_eq!(
-            select.top.as_deref().and_then(|top| top.quantity.clone()),
-            Some(TopQuantity::Constant(quantity))
-        );
-    }
+fn parse_trifox_forms_without_the_trifox_grammar() {
+    assert!(pg()
+        .parse_sql_statements("SELECT TOP 5 id FROM customers")
+        .is_err());
+    let select = pg().verified_only_select("SELECT top, skip FROM customers");
+    assert_eq!(select.projection.len(), 2);
     let select = pg().verified_only_select("SELECT CONVERT(x, SQL_INTEGER) FROM t");
     let Expr::Convert {
         data_type: Some(DataType::Custom(name, modifiers)),

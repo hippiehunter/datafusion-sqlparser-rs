@@ -47,8 +47,8 @@ use super::{
     ReplaceSelectElement, ReplaceSelectItem, ReturningClause, Select, SelectInto, SelectItem,
     SetExpr, SqlOption, SqlPsmAssignment, SqlPsmDataType, SqlPsmDeclaration, SqlPsmQueryAssignment,
     Statement, Subscript, SubsetDefinition, SymbolDefinition, TableAlias, TableAliasColumnDef,
-    TableConstraint, TableFactor, TableObject, TableOptionsClustered, TableWithJoins, Update,
-    UpdateTableFromKind, Use, Value, Values, ViewColumnDef, WhileStatement,
+    TableConstraint, TableFactor, TableObject, TableOptionsClustered, TableWithJoins,
+    UnpivotInEntry, Update, UpdateTableFromKind, Use, Value, Values, ViewColumnDef, WhileStatement,
     WildcardAdditionalOptions, With, WithFill, XmlRootVersion,
 };
 
@@ -318,6 +318,7 @@ impl Spanned for Statement {
             Statement::SqlPsmAssignment(stmt) => stmt.span(),
             Statement::SqlPsmQueryAssignment(stmt) => stmt.span(),
             Statement::PlpgsqlAssert(stmt) => stmt.assert_token.0,
+            Statement::PlStatementInto(stmt) => stmt.span(),
             Statement::Do(stmt) => stmt.span(),
             Statement::Null => Span::empty(),
             Statement::Call(function) => function.span(),
@@ -2511,13 +2512,13 @@ impl Spanned for TableFactor {
                 table,
                 value,
                 null_inclusion: _,
-                name,
+                names,
                 columns,
                 alias,
             } => union_spans(
                 core::iter::once(table.span())
                     .chain(core::iter::once(value.span()))
-                    .chain(core::iter::once(name.span))
+                    .chain(names.iter().map(|name| name.span))
                     .chain(columns.iter().map(|ilist| ilist.span()))
                     .chain(alias.as_ref().map(|alias| alias.span())),
             ),
@@ -2574,6 +2575,15 @@ impl Spanned for ExprWithAlias {
         let ExprWithAlias { expr, alias } = self;
 
         expr.span().union_opt(&alias.as_ref().map(|i| i.span))
+    }
+}
+
+impl Spanned for UnpivotInEntry {
+    fn span(&self) -> Span {
+        let UnpivotInEntry { expr, alias } = self;
+
+        expr.span()
+            .union_opt(&alias.as_ref().map(|alias| alias.span()))
     }
 }
 
@@ -2864,18 +2874,32 @@ impl Spanned for NamedWindowDefinition {
 impl Spanned for SelectInto {
     fn span(&self) -> Span {
         let SelectInto {
-            bulk_collect: _, // bool
-            temporary: _,    // bool
-            unlogged: _,     // bool
-            table: _,        // bool
-            strict: _,       // bool
+            temporary: _, // bool
+            unlogged: _,  // bool
+            table: _,     // bool
             name,
-            additional_targets,
         } = self;
 
-        union_spans(
-            core::iter::once(name.span()).chain(additional_targets.iter().map(|t| t.span())),
-        )
+        name.span()
+    }
+}
+
+impl Spanned for super::PlIntoTargets {
+    fn span(&self) -> Span {
+        let super::PlIntoTargets {
+            into_token,
+            bulk_collect: _, // bool
+            strict: _,       // bool
+            targets,
+        } = self;
+        union_spans(iter::once(into_token.0).chain(targets.iter().map(Spanned::span)))
+    }
+}
+
+impl Spanned for super::PlStatementInto {
+    fn span(&self) -> Span {
+        let super::PlStatementInto { statement, into } = self;
+        statement.span().union(&into.span())
     }
 }
 
@@ -2942,12 +2966,6 @@ impl Spanned for super::OpenFor {
     }
 }
 
-impl Spanned for super::ExecuteInto {
-    fn span(&self) -> Span {
-        let super::ExecuteInto { strict: _, targets } = self;
-        union_spans(targets.iter().map(Spanned::span))
-    }
-}
 
 impl Spanned for SqlPsmDataType {
     fn span(&self) -> Span {

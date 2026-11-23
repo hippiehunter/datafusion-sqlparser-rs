@@ -26,12 +26,12 @@
 #[cfg(not(feature = "std"))]
 use alloc::{string::ToString, vec, vec::Vec};
 
-use super::{Parser, ParserError};
+use super::{merge_pl_into, Parser, ParserError};
 use crate::{
     ast::{
         AtomicBlock, AttachedToken, Box, ConditionalStatementBlock, ConditionalStatements,
-        CreateFunctionBody, DataType, DiagnosticsItem, ExecuteInto, Expr, ForLoopVariant,
-        FunctionBehavior, FunctionCalledOnNull, FunctionParallel, Ident, ObjectName, PlpgsqlAssert,
+        CreateFunctionBody, DataType, DiagnosticsItem, Expr, ForLoopVariant, FunctionBehavior,
+        FunctionCalledOnNull, FunctionParallel, Ident, ObjectName, PlIntoTargets, PlpgsqlAssert,
         Query, ReturnStatementValue, RoutineAttribute, SelectInto, SetExpr, SqlPsmAssignment,
         SqlPsmDataType, SqlPsmQueryAssignment, Statement,
     },
@@ -45,35 +45,106 @@ use crate::{
 type CaseWhenArms = (Vec<ConditionalStatementBlock>, Vec<Option<Vec<Expr>>>);
 
 impl Parser<'_> {
-    pub(super) fn parse_procedural_select_into(
+    /// Whether an `INTO` may be written anywhere in the statement being
+    /// read: PL/pgSQL takes the `INTO` of a statement of its body before the
+    /// select list and after any clause, where PL/SQL takes it only after the
+    /// select list.
+    pub(super) fn reads_plpgsql_into(&self) -> bool {
+        self.features.supports_plpgsql && self.in_procedural_body()
+    }
+
+    /// Whether the statement being read is a statement of a PL/pgSQL body or
+    /// a PL/SQL unit, whose `INTO` stores in the body's variables.
+    pub(super) fn in_procedural_statement(&self) -> bool {
+        self.in_procedural_body() || self.in_plsql_unit()
+    }
+
+    /// A PL/pgSQL `INTO` after a clause of a SELECT block.
+    pub(super) fn parse_plpgsql_select_into(
         &self,
         into: &mut Option<SelectInto>,
+        pl_into: &mut Option<PlIntoTargets>,
     ) -> Result<(), ParserError> {
-        if self.features.supports_plpgsql
-            && self.in_procedural_body()
-            && self.parse_keyword(Keyword::INTO)
-        {
-            if into.is_some() {
-                return self.expected("a single INTO clause", self.peek_token());
-            }
-            *into = Some(self.parse_select_into()?);
+        if self.reads_plpgsql_into() && self.parse_keyword(Keyword::INTO) {
+            self.parse_select_into_clause(false, into, pl_into)?;
         }
         Ok(())
     }
 
-    pub(super) fn parse_procedural_query_into(
+    /// A PL/pgSQL `INTO` after a query's `ORDER BY`, `LIMIT`, `FETCH` or
+    /// locking clause.
+    pub(super) fn parse_plpgsql_query_into(
         &self,
-        body: &mut SetExpr,
+        pl_into: &mut Option<PlIntoTargets>,
     ) -> Result<(), ParserError> {
-        match body {
-            SetExpr::Select(select) => self.parse_procedural_select_into(&mut select.into),
-            // PL/pgSQL takes INTO wherever the statement writes it. After a
-            // set operation's ORDER BY or LIMIT it is the INTO of the
-            // operation's last SELECT, where it lands when written just
-            // before them, so the target has one place in the tree.
-            SetExpr::SetOperation { right, .. } => self.parse_procedural_query_into(right),
-            _ => Ok(()),
+        if self.reads_plpgsql_into() && self.parse_keyword(Keyword::INTO) {
+            let into = self.parse_pl_into_targets(false)?;
+            merge_pl_into(pl_into, Some(into))?;
         }
+        Ok(())
+    }
+
+    /// The `INTO` of a SELECT block, its keyword (after `BULK COLLECT` when
+    /// `bulk_collect`) read. In a procedural body it names the targets the
+    /// statement stores its rows in, except PostgreSQL's
+    /// `INTO [TEMPORARY | UNLOGGED] [TABLE] name`, which, as outside a body,
+    /// creates the table `name`.
+    pub(super) fn parse_select_into_clause(
+        &self,
+        bulk_collect: bool,
+        into: &mut Option<SelectInto>,
+        pl_into: &mut Option<PlIntoTargets>,
+    ) -> Result<(), ParserError> {
+        if into.is_some() || pl_into.is_some() {
+            return Err(self.error_at_last("INTO specified more than once"));
+        }
+        let creates_table = !self.in_procedural_statement()
+            || (self.features.supports_plpgsql
+                && self
+                    .peek_one_of_keywords(&[
+                        Keyword::TEMP,
+                        Keyword::TEMPORARY,
+                        Keyword::UNLOGGED,
+                        Keyword::TABLE,
+                    ])
+                    .is_some());
+        if creates_table && !bulk_collect {
+            *into = Some(self.parse_select_into()?);
+        } else {
+            *pl_into = Some(self.parse_pl_into_targets(bulk_collect)?);
+        }
+        Ok(())
+    }
+
+    /// The targets of a procedural `INTO`, its keyword read:
+    /// `[STRICT] target [, ...]`, `STRICT` being PL/pgSQL's.
+    pub(super) fn parse_pl_into_targets(
+        &self,
+        bulk_collect: bool,
+    ) -> Result<PlIntoTargets, ParserError> {
+        let into_token = self.attached_token_from_current();
+        let strict = self.features.supports_plpgsql && self.parse_keyword(Keyword::STRICT);
+        let targets = self.parse_comma_separated(Parser::parse_pl_into_target)?;
+        Ok(PlIntoTargets {
+            into_token,
+            bulk_collect,
+            strict,
+            targets,
+        })
+    }
+
+    /// A variable a procedural `INTO` stores in: a name, or a qualified one
+    /// (`rec.field`, `label.var`).
+    fn parse_pl_into_target(&self) -> Result<Expr, ParserError> {
+        let mut parts = vec![self.parse_identifier()?];
+        while self.consume_token(&BorrowedToken::Period) {
+            parts.push(self.parse_identifier()?);
+        }
+        Ok(if parts.len() == 1 {
+            Expr::Identifier(parts.remove(0))
+        } else {
+            Expr::CompoundIdentifier(parts)
+        })
     }
 
     /// Parse a statement introduced by a PL/pgSQL `<<label>>`.
@@ -145,13 +216,11 @@ impl Parser<'_> {
         self.expect_keyword_is(Keyword::EXECUTE)?;
         let query_expr = self.parse_expr()?;
 
-        let mut into: Option<ExecuteInto> = None;
+        let mut into: Option<PlIntoTargets> = None;
         let mut using: Option<Vec<Expr>> = None;
         loop {
             if into.is_none() && self.parse_keyword(Keyword::INTO) {
-                let strict = self.parse_keyword(Keyword::STRICT);
-                let targets = self.parse_comma_separated(Parser::parse_identifier)?;
-                into = Some(ExecuteInto { strict, targets });
+                into = Some(self.parse_pl_into_targets(false)?);
             } else if using.is_none() && self.parse_keyword(Keyword::USING) {
                 using = Some(self.parse_comma_separated(Parser::parse_expr)?);
             } else {
@@ -262,7 +331,7 @@ impl Parser<'_> {
     fn parse_plpgsql_expression_query(&self) -> Result<Box<Query>, ParserError> {
         let query = self.parse_query_with_implicit_select(self.peek_token_ref().span)?;
         match query.body.as_ref() {
-            crate::ast::SetExpr::Select(select) if select.into.is_none() => Ok(query),
+            SetExpr::Select(select) if select.into.is_none() => Ok(query),
             _ => self.expected(
                 "a PL/pgSQL expression without INTO or a top-level set operation",
                 self.peek_token(),

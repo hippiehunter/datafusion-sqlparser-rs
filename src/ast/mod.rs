@@ -128,7 +128,7 @@ pub use self::query::{
     TableIndexHintType, TableIndexHints, TableIndexType, TableSample, TableSampleBucket,
     TableSampleKind, TableSampleMethod, TableSampleModifier, TableSampleQuantity, TableSampleSeed,
     TableSampleSeedModifier, TableSampleUnit, TableVersion, TableWithJoins, Top, TopQuantity,
-    UpdateTableFromKind, Values, WildcardAdditionalOptions, With, WithFill, XmlAttribute,
+    UnpivotInEntry, UpdateTableFromKind, Values, WildcardAdditionalOptions, With, WithFill, XmlAttribute,
     XmlDocumentOrContent, XmlForestElement, XmlNamespaceDefinition, XmlPassingArgument,
     XmlPassingClause, XmlTableColumn, XmlTableColumnOption, XmlTableOnError, XmlWhitespace,
 };
@@ -186,7 +186,10 @@ pub use table_ddl::{
 };
 mod operator;
 mod plpgsql;
-pub use self::plpgsql::{AtomicBlock, PlpgsqlAssert, RoutineAttribute, SqlPsmQueryAssignment};
+pub use self::plpgsql::{
+    AtomicBlock, PlIntoTargets, PlStatementInto, PlpgsqlAssert, RoutineAttribute,
+    SqlPsmQueryAssignment,
+};
 mod pg_query;
 mod query;
 mod spans;
@@ -7579,6 +7582,9 @@ pub enum Statement {
     SqlPsmQueryAssignment(SqlPsmQueryAssignment),
     /// A PL/pgSQL `ASSERT condition [, message]` statement.
     PlpgsqlAssert(PlpgsqlAssert),
+    /// A PL/pgSQL or PL/SQL statement that stores the rows it produces in
+    /// targets: `SELECT ... INTO`, `... RETURNING ... INTO`.
+    PlStatementInto(PlStatementInto),
     /// A `DO` statement (PostgreSQL anonymous code block).
     ///
     /// ```sql
@@ -8184,8 +8190,9 @@ pub enum Statement {
     ///
     /// Note: this is a PostgreSQL-specific statement
     ExecuteDynamic {
+        /// The command string: any expression of a text type.
         query_expr: Box<Expr>,
-        into: Option<ExecuteInto>,
+        into: Option<PlIntoTargets>,
         using: Option<Vec<Expr>>,
     },
     /// ```sql
@@ -11606,8 +11613,10 @@ impl fmt::Display for OracleMaterializedViewRefreshMode {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub struct MaterializedViewRefreshSchedule {
-    pub every: Expr,
-    pub start_at: Option<Expr>,
+    pub every: MaterializedViewRefreshInterval,
+    /// The value of the string constant after `START AT`: the first refresh
+    /// time, read as timestamp input where the schedule is stored.
+    pub start_at: Option<String>,
     pub method: Option<MaterializedViewRefreshMethod>,
 }
 
@@ -11615,12 +11624,35 @@ impl fmt::Display for MaterializedViewRefreshSchedule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "EVERY {}", self.every)?;
         if let Some(start) = &self.start_at {
-            write!(f, " START AT {start}")?;
+            write!(f, " START AT '{}'", value::escape_single_quote_string(start))?;
         }
         if let Some(method) = &self.method {
             write!(f, " METHOD {method}")?;
         }
         Ok(())
+    }
+}
+
+/// The interval of a materialized view refresh schedule: the string
+/// constant written after `EVERY`, and the microseconds it names.
+///
+/// The constant is a whole number of microseconds (`'300000000'`) or a whole
+/// amount and a unit, with or without a space between them (`'5 minutes'`,
+/// `'1h'`): `us`/`microsecond(s)`, `ms`/`millisecond(s)`, `s`/`sec`/
+/// `second(s)`, `m`/`min`/`minute(s)`, `h`/`hour(s)`, `d`/`day(s)`, in any
+/// case.
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub struct MaterializedViewRefreshInterval {
+    /// The value of the constant as written.
+    pub literal: String,
+    pub micros: i64,
+}
+
+impl fmt::Display for MaterializedViewRefreshInterval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "'{}'", value::escape_single_quote_string(&self.literal))
     }
 }
 
@@ -11883,7 +11915,7 @@ impl fmt::Display for Statement {
             } => {
                 write!(f, "EXECUTE {query_expr}")?;
                 if let Some(into_clause) = into {
-                    write!(f, "{}", into_clause)?;
+                    write!(f, " {into_clause}")?;
                 }
                 if let Some(using_exprs) = using {
                     write!(f, " USING {}", display_comma_separated(using_exprs))?;
@@ -11943,6 +11975,9 @@ impl fmt::Display for Statement {
                 write!(f, "{stmt}")
             }
             Statement::PlpgsqlAssert(stmt) => {
+                write!(f, "{stmt}")
+            }
+            Statement::PlStatementInto(stmt) => {
                 write!(f, "{stmt}")
             }
             Statement::Do(stmt) => {
@@ -19204,15 +19239,6 @@ impl fmt::Display for OracleCursorArgument {
     }
 }
 
-/// INTO clause for EXECUTE statement with optional STRICT
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
-pub struct ExecuteInto {
-    pub strict: bool,
-    pub targets: Vec<Ident>,
-}
-
 impl fmt::Display for OpenFor {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
@@ -19243,16 +19269,6 @@ impl fmt::Display for OpenFor {
                 }
                 Ok(())
             }
-        }
-    }
-}
-
-impl fmt::Display for ExecuteInto {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        if self.strict {
-            write!(f, " INTO STRICT {}", display_comma_separated(&self.targets))
-        } else {
-            write!(f, " INTO {}", display_comma_separated(&self.targets))
         }
     }
 }

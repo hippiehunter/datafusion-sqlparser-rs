@@ -27,7 +27,7 @@ use sqlparser::ast::{
     OracleObjectTypeElement, OracleTypeDefinition, PlSqlDeclaration, Privileges, RaiseMessage,
     SelectItem, SetExpr, SqlPsmDataType, Statement, Value, VectorFormat,
     OracleAlterOperation, OracleAlterPlSqlUnitAction, OracleCommand, OracleIsPredicate,
-    OracleObjectTypeMethodModifier, OracleSystemPrivilege, AssignmentTarget,
+    OracleObjectTypeMethodModifier, OracleSystemPrivilege, AssignmentTarget, PlStatementInto,
 };
 use sqlparser::dialect::{OracleDialect, PostgreSqlDialect};
 use sqlparser::parser::{OracleErrorCode, Parser, ParserError};
@@ -1122,15 +1122,63 @@ fn oracle_plsql_bulk_and_dynamic_statements_are_typed() {
 
 #[test]
 fn oracle_bulk_collect_clauses_are_typed() {
-    let statement =
-        parse_one("SELECT last_name BULK COLLECT INTO names FROM employees ORDER BY last_name");
-    let Statement::Query(query) = statement else {
+    // In a PL/SQL unit, SELECT ... BULK COLLECT INTO and RETURNING ... INTO
+    // store rows in the unit's variables: the INTO is the unit statement's.
+    let statement = parse_one(
+        "BEGIN \
+         SELECT last_name BULK COLLECT INTO names FROM employees ORDER BY last_name; \
+         UPDATE employees SET active = TRUE RETURNING employee_id INTO changed_id \
+         LOG ERRORS INTO err_log REJECT LIMIT 1; \
+         END;",
+    );
+    let Statement::PlSqlBlock(block) = &statement else {
+        panic!("expected PL/SQL block");
+    };
+    let Statement::PlStatementInto(PlStatementInto { statement: query, into }) =
+        &block.statements[0]
+    else {
+        panic!("expected SELECT ... BULK COLLECT INTO");
+    };
+    let Statement::Query(query) = query.as_ref() else {
         panic!("expected query");
     };
     let SetExpr::Select(select) = query.body.as_ref() else {
         panic!("expected select");
     };
-    assert!(select.into.as_ref().is_some_and(|into| into.bulk_collect));
+    assert!(select.into.is_none());
+    assert!(into.bulk_collect && !into.strict);
+    assert!(matches!(into.targets.as_slice(),
+        [Expr::Identifier(name)] if name.value.eq_ignore_ascii_case("names")));
+    assert_eq!(
+        block.statements[0].to_string().to_ascii_uppercase(),
+        "SELECT LAST_NAME BULK COLLECT INTO NAMES FROM EMPLOYEES ORDER BY LAST_NAME"
+    );
+    let Statement::PlStatementInto(PlStatementInto { statement: update, into }) =
+        &block.statements[1]
+    else {
+        panic!("expected UPDATE ... RETURNING INTO");
+    };
+    assert!(matches!(update.as_ref(), Statement::Update(update)
+        if update.returning.as_ref().is_some_and(|returning| returning.into.is_none())));
+    assert!(!into.bulk_collect);
+    // The INTO prints after the RETURNING list, before LOG ERRORS, as PL/SQL
+    // reads it (astrm/ora/LANE_S/l7_returning_log_errors.out).
+    assert_eq!(
+        block.statements[1].to_string().to_ascii_uppercase(),
+        "UPDATE EMPLOYEES SET ACTIVE = TRUE RETURNING EMPLOYEE_ID INTO CHANGED_ID \
+         LOG ERRORS INTO ERR_LOG REJECT LIMIT 1"
+    );
+    assert_eq!(parse_one(&statement.to_string()), statement);
+
+    // PL/SQL takes the INTO only after the select list (ORA-03048 after
+    // WHERE; astrm/ora/LANE_S/l20_execute_name.out).
+    assert!(Parser::parse_sql(
+        &OracleDialect {},
+        "BEGIN SELECT 2 FROM dual WHERE 1 = 1 INTO n; END;"
+    )
+    .is_err());
+    // Dynamic SQL is EXECUTE IMMEDIATE: `EXECUTE name` is PLS-00103.
+    assert!(Parser::parse_sql(&OracleDialect {}, "BEGIN EXECUTE stmt_text; END;").is_err());
 
     let statement = parse_one(
         "UPDATE employees SET active = TRUE WHERE department_id = 10 \
@@ -2414,6 +2462,149 @@ fn oracle_pivot_xml_is_typed() {
         } if order_by.is_empty() && aggregate_functions.len() == 1
     ));
     assert_eq!(parse_one(&statement.to_string()), statement);
+}
+
+fn oracle_first_relation(statement: &Statement) -> &sqlparser::ast::TableFactor {
+    let Statement::Query(query) = statement else {
+        panic!("expected query");
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        panic!("expected select");
+    };
+    &select.from[0].relation
+}
+
+/// An Oracle UNPIVOT label is a constant expression of any kind, and FOR may
+/// name several label columns, each label then a tuple of as many values.
+#[test]
+fn oracle_unpivot_labels_are_expressions_and_for_names_columns() {
+    let labels = |sql: &str| {
+        let statement = parse_one(sql);
+        assert_eq!(parse_one(&statement.to_string()), statement, "{sql}");
+        let sqlparser::ast::TableFactor::Unpivot { names, columns, .. } =
+            oracle_first_relation(&statement)
+        else {
+            panic!("expected UNPIVOT: {sql}");
+        };
+        (
+            names.iter().map(|name| name.value.clone()).collect::<Vec<_>>(),
+            columns
+                .iter()
+                .map(|entry| entry.alias.clone())
+                .collect::<Vec<_>>(),
+        )
+    };
+
+    let (names, aliases) = labels("SELECT * FROM t UNPIVOT (v FOR k IN (a AS 1, b AS 2.5))");
+    assert_eq!(names, ["K"]);
+    assert!(matches!(
+        aliases.as_slice(),
+        [
+            Some(Expr::Value(one)),
+            Some(Expr::Value(two)),
+        ] if matches!(one.value, Value::Number(..)) && matches!(two.value, Value::Number(..))
+    ));
+
+    let (_, aliases) = labels(
+        "SELECT * FROM t UNPIVOT (v FOR k IN (a AS DATE '2024-01-01', b AS DATE '2024-01-02'))",
+    );
+    assert!(aliases
+        .iter()
+        .all(|alias| matches!(alias, Some(Expr::TypedString(_)))));
+
+    let (_, aliases) = labels("SELECT * FROM t UNPIVOT (v FOR k IN (a AS :b1, b AS :b2))");
+    assert!(matches!(
+        aliases.as_slice(),
+        [Some(Expr::Value(first)), Some(Expr::Value(second))]
+            if matches!(first.value, Value::Placeholder(_))
+                && matches!(second.value, Value::Placeholder(_))
+    ));
+
+    let (_, aliases) = labels("SELECT * FROM t UNPIVOT (v FOR k IN (a AS 'x', b))");
+    assert!(matches!(
+        aliases.as_slice(),
+        [Some(Expr::Value(text)), None]
+            if text.value == Value::SingleQuotedString("x".into())
+    ));
+
+    let (names, aliases) = labels(
+        "SELECT * FROM t UNPIVOT ((v1, v2) FOR (k1, k2) IN ((a, b) AS ('x', 1), (c, d) AS ('y', 2)))",
+    );
+    assert_eq!(names, ["K1", "K2"]);
+    assert!(aliases
+        .iter()
+        .all(|alias| matches!(alias, Some(Expr::Tuple(values)) if values.len() == 2)));
+
+    let (names, _) = labels(
+        "SELECT * FROM t UNPIVOT INCLUDE NULLS (v FOR (k1, k2) IN (a AS ('x', 1), b AS ('y', 2))) u",
+    );
+    assert_eq!(names, ["K1", "K2"]);
+
+    // An identifier label parses; the planner refuses it as non-constant
+    // (ORA-56901).
+    let (_, aliases) = labels("SELECT * FROM t UNPIVOT (v FOR k IN (a AS x))");
+    assert!(matches!(aliases.as_slice(), [Some(Expr::Identifier(_))]));
+}
+
+/// Oracle PIVOT names its FOR columns (`FOR LOWER(cat)` is ORA-01738,
+/// missing IN keyword) and has no `DEFAULT ON NULL` clause.
+#[test]
+fn oracle_pivot_for_takes_column_names_and_no_default_on_null() {
+    for (sql, code) in [
+        (
+            "SELECT * FROM t PIVOT (SUM(amount) FOR LOWER(cat) IN ('a' AS a))",
+            OracleErrorCode::Ora(1738),
+        ),
+        (
+            "SELECT * FROM t PIVOT (SUM(amount) FOR cat || 'x' IN ('a' AS a))",
+            OracleErrorCode::Ora(1738),
+        ),
+        (
+            "SELECT * FROM t PIVOT (SUM(amount) FOR cat IN ('a' AS a) DEFAULT ON NULL (0))",
+            OracleErrorCode::Ora(907),
+        ),
+    ] {
+        match Parser::parse_sql(&OracleDialect {}, sql) {
+            Err(ParserError::GrammarRejection(rejection)) => {
+                assert_eq!(rejection.oracle_code, Some(code), "{sql}");
+            }
+            other => panic!("{sql}: expected an Oracle-coded refusal, got {other:?}"),
+        }
+    }
+    assert!(Parser::parse_sql(
+        &OracleDialect {},
+        "SELECT * FROM t PIVOT (SUM(amount) FOR (cat, LOWER(reg)) IN (('a', 'e') AS a))",
+    )
+    .is_err());
+
+    for sql in [
+        "SELECT * FROM t PIVOT (SUM(amount) FOR cat IN ('a' AS a))",
+        "SELECT * FROM t PIVOT (SUM(amount) FOR (cat, \"reg\") IN (('a', 'e') AS a)) p",
+        "SELECT * FROM t s PIVOT (SUM(amount) FOR s.cat IN ('a' AS a))",
+    ] {
+        let statement = parse_one(sql);
+        assert_eq!(parse_one(&statement.to_string()), statement, "{sql}");
+        assert!(matches!(
+            oracle_first_relation(&statement),
+            sqlparser::ast::TableFactor::Pivot { value_column, default_on_null: None, .. }
+                if value_column.iter().all(|column| matches!(
+                    column,
+                    Expr::Identifier(_) | Expr::CompoundIdentifier(_)
+                ))
+        ));
+    }
+
+    // Other dialects keep an expression FOR column and DEFAULT ON NULL.
+    let statements = Parser::parse_sql(
+        &PostgreSqlDialect {},
+        "SELECT * FROM t PIVOT(SUM(amount) FOR LOWER(cat) IN ('a' AS a) DEFAULT ON NULL (0))",
+    )
+    .expect("PostgreSQL-dialect PIVOT");
+    assert!(matches!(
+        oracle_first_relation(&statements[0]),
+        sqlparser::ast::TableFactor::Pivot { value_column, default_on_null: Some(_), .. }
+            if matches!(value_column.as_slice(), [Expr::Function(_)])
+    ));
 }
 
 #[test]

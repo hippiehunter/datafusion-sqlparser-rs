@@ -55,6 +55,86 @@ impl fmt::Display for PlpgsqlAssert {
     }
 }
 
+/// The targets of a procedural `INTO`: the variables, record fields or
+/// collections a statement of a PL/pgSQL or PL/SQL body stores the row it
+/// produces in, or with `BULK COLLECT` every row.
+///
+/// ```sql
+/// SELECT ... INTO [STRICT] target [, ...] ...               -- PL/pgSQL, PL/SQL
+/// SELECT ... BULK COLLECT INTO target [, ...] ...           -- PL/SQL
+/// INSERT ... RETURNING ... [BULK COLLECT] INTO target, ...  -- PL/pgSQL, PL/SQL
+/// EXECUTE command INTO [STRICT] target [, ...] ...          -- PL/pgSQL
+/// ```
+///
+/// A `SELECT` or `EXECUTE` target is an [`Expr::Identifier`] or an
+/// [`Expr::CompoundIdentifier`] (`rec.field`, `label.var`); a `RETURNING`
+/// target is any expression the body may assign to.
+///
+/// <https://www.postgresql.org/docs/current/plpgsql-statements.html#PLPGSQL-STATEMENTS-SQL-ONEROW>
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub struct PlIntoTargets {
+    /// The `INTO` keyword.
+    #[cfg_attr(feature = "visitor", visit(with = "visit_token"))]
+    pub into_token: AttachedToken,
+    /// PL/SQL `BULK COLLECT INTO`: every row, one collection per target.
+    pub bulk_collect: bool,
+    /// PL/pgSQL `INTO STRICT`: exactly one row.
+    pub strict: bool,
+    pub targets: Vec<Expr>,
+}
+
+impl fmt::Display for PlIntoTargets {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if self.bulk_collect {
+            f.write_str("BULK COLLECT ")?;
+        }
+        f.write_str("INTO ")?;
+        if self.strict {
+            f.write_str("STRICT ")?;
+        }
+        display_comma_separated(&self.targets).fmt(f)
+    }
+}
+
+/// A statement of a PL/pgSQL or PL/SQL body that stores the row or rows it
+/// produces in targets: `SELECT ... INTO targets ...`, and `INSERT`,
+/// `UPDATE`, `DELETE` or `MERGE ... RETURNING ... INTO targets`.
+///
+/// The `INTO` is the body's, not the statement's: [`PlStatementInto::statement`]
+/// is the SQL statement the body runs, which has no `INTO` of its own
+/// wherever the `INTO` was written in it (PL/pgSQL takes it anywhere in the
+/// statement, PL/SQL after the select list or the `RETURNING` list).
+///
+/// It prints with the `INTO` after the select list of the query's first
+/// `SELECT`, or after the `RETURNING` list, where both languages read it.
+///
+/// <https://www.postgresql.org/docs/current/plpgsql-statements.html#PLPGSQL-STATEMENTS-SQL-ONEROW>
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub struct PlStatementInto {
+    /// A [`Statement::Query`], or an [`Statement::Insert`],
+    /// [`Statement::Update`], [`Statement::Delete`] or [`Statement::Merge`]
+    /// with a `RETURNING` clause.
+    pub statement: Box<Statement>,
+    pub into: PlIntoTargets,
+}
+
+impl fmt::Display for PlStatementInto {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self.statement.as_ref() {
+            Statement::Query(query) => query.fmt_with_pl_into(f, &self.into),
+            Statement::Insert(insert) => insert.fmt_with_pl_into(f, Some(&self.into)),
+            Statement::Update(update) => update.fmt_with_pl_into(f, Some(&self.into)),
+            Statement::Delete(delete) => delete.fmt_with_pl_into(f, Some(&self.into)),
+            // MERGE's RETURNING is its last clause.
+            statement => write!(f, "{statement} {}", self.into),
+        }
+    }
+}
+
 /// A PL/pgSQL assignment whose right hand side is a query rather than a plain
 /// expression.
 ///

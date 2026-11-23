@@ -26,10 +26,13 @@
 use crate::postgres_compat::common::*;
 use sqlparser::ast::{
     ArgMode, AtomicBlock, BeginEndStatements, ConditionalStatements, CreateFunctionBody,
-    CursorScrollOption, DataType, DiagnosticsItem, ExecuteInto, Expr, ForLoopVariant,
-    FunctionBehavior, FunctionCalledOnNull, FunctionParallel, GetDiagnosticsKind, OpenFor, PlBlock,
-    PlSqlDeclaration, ProcedureBody, RoutineAttribute, SetExpr, SqlPsmDataType, Statement,
+    CursorScrollOption, DataType, DiagnosticsItem, Expr, ForLoopVariant, FunctionBehavior,
+    FunctionCalledOnNull, FunctionParallel, GetDiagnosticsKind, OpenFor, PlBlock,
+    PlSqlDeclaration, PlStatementInto, ProcedureBody, RoutineAttribute, SetExpr, SqlPsmDataType,
+    Statement,
 };
+use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::parser::Parser;
 
 // =============================================================================
 // Helpers
@@ -343,17 +346,65 @@ fn test_execute_into_record() {
     );
     match statement {
         Statement::ExecuteDynamic { into, using, .. } => {
-            assert_eq!(
-                into,
-                Some(ExecuteInto {
-                    strict: false,
-                    targets: vec!["r".into()],
-                })
-            );
+            let into = into.expect("INTO");
+            assert!(!into.strict && !into.bulk_collect);
+            assert_eq!(into.targets, [Expr::Identifier("r".into())]);
             assert!(using.is_none());
         }
         other => panic!("expected dynamic EXECUTE, got {other:?}"),
     }
+}
+
+/// The statement a function body declaring `declare` holds, checked to
+/// print as text that, as the same body, reads back to it.
+fn pl_statement(declare: &str, sql: &str) -> Statement {
+    let function = |sql: &str| {
+        format!(
+            "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql \
+             AS $$ DECLARE {declare} BEGIN {sql}; END $$"
+        )
+    };
+    let statement = only_body_statement(&function(sql));
+    let reparsed = only_body_statement(&function(&statement.to_string()));
+    assert_eq!(statement, reparsed, "{sql} printed as {statement}");
+    statement
+}
+
+/// EXECUTE's command is any expression (inv_L L-20): a record field, a
+/// concatenation, a function call; INTO stores in variables or record fields.
+#[test]
+fn test_execute_command_is_an_expression() {
+    for (sql, command) in [
+        ("EXECUTE r.sql_text INTO n", "r.sql_text"),
+        ("EXECUTE 'SELECT ' || x INTO n", "'SELECT ' || x"),
+        (
+            "EXECUTE format('SELECT count(*) FROM %I', t) INTO STRICT n USING 1",
+            "format('SELECT count(*) FROM %I', t)",
+        ),
+        ("EXECUTE label.query INTO r.f, n", "label.query"),
+    ] {
+        let statement = pl_statement("n INT; r RECORD; x TEXT; t TEXT;", sql);
+        let Statement::ExecuteDynamic {
+            query_expr, into, ..
+        } = &statement
+        else {
+            panic!("expected dynamic EXECUTE: {sql}");
+        };
+        assert_eq!(query_expr.to_string(), command);
+        assert!(!matches!(query_expr.as_ref(), Expr::Value(_)), "{sql}");
+        assert!(into.is_some(), "{sql}");
+    }
+    let statement = pl_statement("n INT; r RECORD;", "EXECUTE 'SELECT 1, 2' INTO r.f, n");
+    let Statement::ExecuteDynamic { into: Some(into), .. } = statement else {
+        panic!("expected dynamic EXECUTE");
+    };
+    assert_eq!(
+        into.targets,
+        [
+            Expr::CompoundIdentifier(vec!["r".into(), "f".into()]),
+            Expr::Identifier("n".into()),
+        ]
+    );
 }
 
 #[test]
@@ -411,25 +462,28 @@ fn select_into_placements_preserve_projection_and_targets() {
         "SELECT a, b FROM t INTO STRICT x, y ORDER BY b",
         "SELECT a, b FROM t ORDER BY b INTO STRICT x, y",
     ] {
-        let statement = only_body_statement(&format!(
-            "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql \
-             AS $$ DECLARE x INT; y TEXT; BEGIN {sql}; END $$"
-        ));
-        let Statement::Query(query) = statement else {
+        let statement = pl_statement("x INT; y TEXT;", sql);
+        assert_eq!(
+            statement.to_string(),
+            "SELECT a, b INTO STRICT x, y FROM t ORDER BY b"
+        );
+        let Statement::PlStatementInto(PlStatementInto { statement, into }) = statement else {
+            panic!("expected SELECT ... INTO");
+        };
+        let Statement::Query(query) = statement.as_ref() else {
             panic!("expected SELECT");
         };
         let SetExpr::Select(select) = query.body.as_ref() else {
             panic!("expected SELECT body");
         };
-        let into = select.into.as_ref().unwrap();
-        assert!(into.strict);
-        assert_eq!(into.name.to_string(), "x");
+        assert!(select.into.is_none(), "the SQL statement carries no INTO");
+        assert!(into.strict && !into.bulk_collect);
         assert_eq!(
-            into.additional_targets
+            into.targets
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
-            ["y"]
+            ["x", "y"]
         );
         assert_eq!(
             select
@@ -442,68 +496,101 @@ fn select_into_placements_preserve_projection_and_targets() {
         assert_eq!(select.from[0].relation.to_string(), "t");
         assert_eq!(query.order_by.as_ref().unwrap().to_string(), "ORDER BY b");
     }
-    let statement = only_body_statement(
+    let statement = pl_statement("r RECORD;", "SELECT INTO r 5, 10, 15");
+    assert_eq!(statement.to_string(), "SELECT 5, 10, 15 INTO r");
+    let Statement::PlStatementInto(PlStatementInto { statement, into }) = statement else {
+        panic!("expected SELECT ... INTO");
+    };
+    assert_eq!(into.targets, [Expr::Identifier("r".into())]);
+    assert_eq!(statement.to_string(), "SELECT 5, 10, 15");
+}
+
+/// PL/pgSQL takes INTO wherever the statement writes it, a set operation
+/// included (inv_L L-7): in any branch, before or after the operation's
+/// ORDER BY. The INTO is the statement's, and the query has none, so every
+/// spelling is one tree (FACTS: Oracle accepts `SELECT 1 INTO v FROM dual
+/// UNION SELECT 1 FROM dual`).
+#[test]
+fn select_into_in_a_set_operation_has_one_place() {
+    let spellings = [
+        "SELECT 1 INTO x UNION SELECT 2 ORDER BY 1",
+        "SELECT 1 UNION SELECT 2 INTO x ORDER BY 1",
+        "SELECT 1 UNION SELECT 2 ORDER BY 1 INTO x",
+    ];
+    let first = pl_statement("x INT;", spellings[0]);
+    for sql in spellings {
+        assert_eq!(pl_statement("x INT;", sql), first, "{sql}");
+    }
+    assert_eq!(first.to_string(), spellings[0]);
+    let Statement::PlStatementInto(PlStatementInto { statement, into }) = &first else {
+        panic!("expected SELECT ... INTO");
+    };
+    assert_eq!(statement.to_string(), "SELECT 1 UNION SELECT 2 ORDER BY 1");
+    assert_eq!(into.targets, [Expr::Identifier("x".into())]);
+
+    // A statement has one INTO; a query inside another construct has none.
+    for sql in [
+        "SELECT 1 INTO x UNION SELECT 2 INTO x",
+        "SELECT INTO x 1 FROM t INTO x",
+    ] {
+        let error = Parser::parse_sql(
+            &PostgreSqlDialect {},
+            &format!(
+                "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql \
+                 AS $$ DECLARE x INT; BEGIN {sql}; END $$"
+            ),
+        )
+        .expect_err(sql);
+        assert!(error.to_string().contains("INTO specified more than once"), "{error}");
+    }
+    let error = Parser::parse_sql(
+        &PostgreSqlDialect {},
         "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql \
-         AS $$ DECLARE r RECORD; BEGIN SELECT INTO r 5, 10, 15; END $$",
-    );
+         AS $$ DECLARE r RECORD; BEGIN FOR r IN SELECT 1 INTO x LOOP NULL; END LOOP; END $$",
+    )
+    .expect_err("INTO in a FOR loop's query");
+    assert!(error.to_string().contains("INTO"), "{error}");
+}
+
+/// `INSERT`, `UPDATE`, `DELETE` and `MERGE ... RETURNING ... INTO targets`
+/// in a body store the returned row; the SQL statement carries no INTO.
+#[test]
+fn returning_into_is_the_statements() {
+    for (sql, printed) in [
+        (
+            "INSERT INTO t VALUES (1) RETURNING a INTO x",
+            "INSERT INTO t VALUES (1) RETURNING a",
+        ),
+        (
+            "UPDATE t SET a = 2 RETURNING a, b INTO STRICT x, r.f",
+            "UPDATE t SET a = 2 RETURNING a, b",
+        ),
+        (
+            "DELETE FROM t WHERE a = 1 RETURNING a INTO x",
+            "DELETE FROM t WHERE a = 1 RETURNING a",
+        ),
+        (
+            "WITH s AS (SELECT 1 AS a) INSERT INTO t SELECT a FROM s RETURNING a INTO x",
+            "WITH s AS (SELECT 1 AS a) INSERT INTO t SELECT a FROM s RETURNING a",
+        ),
+    ] {
+        let statement = pl_statement("x INT; r RECORD;", sql);
+        assert_eq!(statement.to_string(), sql);
+        let Statement::PlStatementInto(PlStatementInto { statement, into }) = statement else {
+            panic!("expected a statement with INTO: {sql}");
+        };
+        assert_eq!(statement.to_string(), printed);
+        assert!(!into.targets.is_empty() && !into.bulk_collect, "{sql}");
+    }
+    // SQL's INTO TEMP / UNLOGGED / TABLE creates a table, in a body too.
+    let statement = pl_statement("x INT;", "SELECT 1 AS a INTO TEMPORARY TABLE scratch");
     let Statement::Query(query) = statement else {
-        panic!("expected SELECT");
+        panic!("expected SELECT INTO TABLE");
     };
     let SetExpr::Select(select) = query.body.as_ref() else {
         panic!("expected SELECT body");
     };
-    assert_eq!(select.into.as_ref().unwrap().name.to_string(), "r");
-    assert_eq!(
-        select
-            .projection
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>(),
-        ["5", "10", "15"]
-    );
-}
-
-/// PL/pgSQL takes INTO wherever the statement writes it, a set operation
-/// included (inv_L L-7). INTO written in a branch stays on that branch's
-/// SELECT; INTO written after the operation's ORDER BY or LIMIT is the INTO of
-/// its last SELECT, where it also lands when written just before ORDER BY, so
-/// the two spellings are one tree.
-#[test]
-fn select_into_in_a_set_operation_has_one_place() {
-    let body = |sql: &str| {
-        only_body_statement(&format!(
-            "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql \
-             AS $$ DECLARE x INT; BEGIN {sql}; END $$"
-        ))
-    };
-    let trailing = body("SELECT 1 UNION SELECT 2 ORDER BY 1 INTO x");
-    let before_order = body("SELECT 1 UNION SELECT 2 INTO x ORDER BY 1");
-    assert_eq!(trailing, before_order);
-    let Statement::Query(query) = &trailing else {
-        panic!("expected SELECT");
-    };
-    let SetExpr::SetOperation { left, right, .. } = query.body.as_ref() else {
-        panic!("expected a set operation");
-    };
-    let SetExpr::Select(last) = right.as_ref() else {
-        panic!("expected the last SELECT");
-    };
-    assert_eq!(last.into.as_ref().unwrap().name.to_string(), "x");
-    let SetExpr::Select(first) = left.as_ref() else {
-        panic!("expected the first SELECT");
-    };
-    assert!(first.into.is_none());
-    let first_branch = body("SELECT 1 INTO x UNION SELECT 2");
-    let Statement::Query(query) = &first_branch else {
-        panic!("expected SELECT");
-    };
-    let SetExpr::SetOperation { left, .. } = query.body.as_ref() else {
-        panic!("expected a set operation");
-    };
-    let SetExpr::Select(first) = left.as_ref() else {
-        panic!("expected the first SELECT");
-    };
-    assert_eq!(first.into.as_ref().unwrap().name.to_string(), "x");
+    assert!(select.into.as_ref().is_some_and(|into| into.temporary && into.table));
 }
 
 // =============================================================================

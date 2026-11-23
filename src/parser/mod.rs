@@ -716,6 +716,73 @@ impl From<bool> for MatchedTrailingBracket {
 
 type OracleModelColumns = (Vec<ExprWithAlias>, Vec<ExprWithAlias>, Vec<ExprWithAlias>);
 
+/// A query body as [`Parser::parse_query_body_parts`] reads it: the body, the
+/// xfODBC row limit of its SELECT block when the body is that one block, and
+/// the procedural `INTO` written anywhere in it.
+type QueryBodyParts = (Box<SetExpr>, Option<TrifoxRowLimit>, Option<PlIntoTargets>);
+
+/// A SELECT block, with what is written in it for the query or statement
+/// around it.
+struct SelectBlock {
+    select: Select,
+    /// The xfODBC row limit written after `SELECT [ALL | DISTINCT]`.
+    row_limit: Option<TrifoxRowLimit>,
+    /// The procedural `INTO` written in the block.
+    pl_into: Option<PlIntoTargets>,
+}
+
+/// The row limit the xfODBC client grammar writes after
+/// `SELECT [ALL | DISTINCT]`: `SKIP m` and `TOP n [PERCENT] [WITH TIES]`. It
+/// limits the rows of the query of its SELECT block, after that query's
+/// `ORDER BY`, as `OFFSET m` and `LIMIT n` (or `FETCH FIRST n [PERCENT]
+/// ROWS {ONLY | WITH TIES}`) do.
+struct TrifoxRowLimit {
+    /// Where it is written.
+    location: Location,
+    top: Option<TrifoxTop>,
+    skip: Option<Expr>,
+}
+
+struct TrifoxTop {
+    quantity: Expr,
+    percent: bool,
+    with_ties: bool,
+}
+
+impl TrifoxRowLimit {
+    /// The `LIMIT`/`OFFSET` or `FETCH` clauses of a query that state it.
+    fn into_clauses(self) -> Result<(Option<Box<LimitClause>>, Option<Box<Fetch>>), ParserError> {
+        match self.top {
+            Some(top) if top.percent || top.with_ties => {
+                if self.skip.is_some() {
+                    return Err(ParserError::at(
+                        "SKIP cannot be combined with TOP ... PERCENT or WITH TIES",
+                        self.location,
+                    ));
+                }
+                let fetch = Fetch {
+                    approximate: false,
+                    with_ties: top.with_ties,
+                    percent: top.percent,
+                    quantity: Some(top.quantity),
+                };
+                Ok((None, Some(Box::new(fetch))))
+            }
+            top => {
+                let limit_clause = LimitClause::LimitOffset {
+                    limit: top.map(|top| LimitValue::Expr(top.quantity)),
+                    offset: self.skip.map(|value| Offset {
+                        value,
+                        rows: OffsetRows::None,
+                    }),
+                    limit_by: vec![],
+                };
+                Ok((Some(Box::new(limit_clause)), None))
+            }
+        }
+    }
+}
+
 /// Options that control how the [`Parser`] parses SQL text
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParserOptions {
@@ -728,6 +795,14 @@ pub struct ParserOptions {
     /// rejects it; clients written against databases where `USER` is an
     /// ordinary function send it. Opt-in, like the bracket identifiers.
     pub user_call_parentheses: bool,
+    /// Read the client grammar Trifox's xfODBC driver sends, over the base
+    /// dialect's: `CONVERT(value, SQL_<type>)` and `TRY_CONVERT(type, value)`
+    /// are casts, ODBC's type keywords naming SQL types; `SKIP m` and
+    /// `TOP n [PERCENT] [WITH TIES]` after `SELECT [ALL | DISTINCT]` are the
+    /// row limit of that query block; `DATETIME` names `TIMESTAMP`; and an
+    /// unquoted, unqualified `NOW` or `SYSDATE` without parentheses is a call
+    /// of that function. Opt-in, like the bracket identifiers.
+    pub trifox_client_grammar: bool,
     /// Controls how literal values are unescaped. See
     /// [`Tokenizer::with_unescape`] for more details.
     pub unescape: bool,
@@ -742,6 +817,7 @@ impl Default for ParserOptions {
             trailing_commas: false,
             bracket_quoted_identifiers: false,
             user_call_parentheses: false,
+            trifox_client_grammar: false,
             unescape: true,
             require_semicolon_stmt_delimiter: true,
         }
@@ -780,6 +856,13 @@ impl ParserOptions {
     /// Set whether `USER()` is accepted as the `USER` value function.
     pub fn with_user_call_parentheses(mut self, enabled: bool) -> Self {
         self.user_call_parentheses = enabled;
+        self
+    }
+
+    /// Set whether the Trifox xfODBC client grammar is read
+    /// ([`ParserOptions::trifox_client_grammar`]).
+    pub fn with_trifox_client_grammar(mut self, enabled: bool) -> Self {
+        self.trifox_client_grammar = enabled;
         self
     }
 
@@ -1765,7 +1848,7 @@ impl<'a> Parser<'a> {
                     | Keyword::FROM
                     | Keyword::TABLE => {
                         self.prev_token();
-                        self.parse_query().map(Statement::Query)
+                        self.parse_query_statement()
                     }
                     Keyword::ABORT => self.parse_abort(),
                     Keyword::TRUNCATE => self.parse_truncate(),
@@ -1894,6 +1977,13 @@ impl<'a> Parser<'a> {
                     {
                         self.prev_token();
                         self.parse_plpgsql_execute()
+                    }
+                    // PL/SQL runs dynamic SQL only with EXECUTE IMMEDIATE
+                    // (PLS-00103 at the word after EXECUTE).
+                    Keyword::EXECUTE
+                        if self.dialect.is::<OracleDialect>() && self.in_plsql_unit() =>
+                    {
+                        self.expected("IMMEDIATE", self.peek_token())
                     }
                     Keyword::EXECUTE | Keyword::EXEC => self.parse_execute(),
                     Keyword::FORALL if self.dialect.is::<OracleDialect>() => {
@@ -2154,7 +2244,7 @@ impl<'a> Parser<'a> {
             }
             BorrowedToken::LParen => {
                 self.prev_token();
-                self.parse_query().map(Statement::Query)
+                self.parse_query_statement()
             }
             _ => self.expected("an SQL statement", next_token),
         }
@@ -6162,6 +6252,11 @@ impl<'a> Parser<'a> {
                 return Ok(Some(expr));
             }
         }
+        if self.options.trifox_client_grammar && self.is_trifox_niladic_word(w) {
+            return Ok(Some(niladic_function_call(ObjectName::from(vec![
+                self.word_to_ident(w.clone(), w_span),
+            ]))));
+        }
         match w.keyword {
             Keyword::TRUE | Keyword::FALSE if self.features.supports_boolean_literals => {
                 self.prev_token();
@@ -6243,7 +6338,9 @@ impl<'a> Parser<'a> {
             }
             Keyword::CASE => Ok(Some(self.parse_case_expr()?)),
             Keyword::CONVERT => Ok(Some(self.parse_convert_expr(false)?)),
-            Keyword::TRY_CONVERT if self.features.supports_try_convert => {
+            Keyword::TRY_CONVERT
+                if self.features.supports_try_convert || self.options.trifox_client_grammar =>
+            {
                 Ok(Some(self.parse_convert_expr(true)?))
             }
             Keyword::CAST => Ok(Some(self.parse_cast_expr(CastKind::Cast)?)),
@@ -6521,6 +6618,20 @@ impl<'a> Parser<'a> {
             }
             _ => Ok(Expr::Identifier(self.word_to_ident(w.clone(), w_span))),
         }
+    }
+
+    /// Whether the word just consumed is xfODBC's `NOW` or `SYSDATE` written
+    /// without parentheses, which the Trifox client grammar reads as a call
+    /// of that function, as Oracle reads `SYSDATE`: unquoted and not
+    /// followed by `.` or `(`. A quoted (`"now"`) or qualified (`t.now`)
+    /// name is the column; `now()` and `sysdate()` are ordinary calls.
+    fn is_trifox_niladic_word(&self, w: &Word) -> bool {
+        w.quote_style.is_none()
+            && (w.value.eq_ignore_ascii_case("NOW") || w.value.eq_ignore_ascii_case("SYSDATE"))
+            && !matches!(
+                self.peek_token_ref().token,
+                BorrowedToken::Period | BorrowedToken::LParen
+            )
     }
 
     /// An Oracle word that is an expression by itself when it is written
@@ -7917,10 +8028,12 @@ impl<'a> Parser<'a> {
     ///  - `CONVERT('héhé', CHAR CHARACTER SET utf8mb4)` (MySQL)
     ///  - `CONVERT(DECIMAL(10, 5), 42)` (MSSQL) - the type comes first
     pub fn parse_convert_expr(&self, is_try: bool) -> Result<Expr, ParserError> {
+        if self.options.trifox_client_grammar {
+            return self.parse_trifox_convert(is_try);
+        }
         if self.features.convert_type_before_value || is_try {
             return self.parse_mssql_convert(is_try);
         }
-        let checkpoint = self.index.get();
         self.expect_token(&BorrowedToken::LParen)?;
         let expr = self.parse_expr()?;
         if self.parse_keyword(Keyword::USING) {
@@ -7937,14 +8050,6 @@ impl<'a> Parser<'a> {
         }
         self.expect_token(&BorrowedToken::Comma)?;
         let data_type = self.parse_data_type()?;
-        // A third argument is unambiguous MSSQL-style CONVERT(type, value,
-        // style). PostgreSQL-dialect consumers such as Gantry accept that
-        // compatibility form alongside the ordinary value-first SQL syntax.
-        if self.features.supports_try_convert && self.peek_token_ref().token == BorrowedToken::Comma
-        {
-            self.index.set(checkpoint);
-            return self.parse_mssql_convert(false);
-        }
         let charset = if self.parse_keywords(&[Keyword::CHARACTER, Keyword::SET]) {
             Some(self.parse_object_name(false)?)
         } else {
@@ -7959,6 +8064,59 @@ impl<'a> Parser<'a> {
             target_before_value: false,
             styles: vec![],
         })
+    }
+
+    /// The conversions of the xfODBC client grammar, which are casts:
+    /// - `CONVERT(value, type)`, the ODBC scalar function;
+    /// - `TRY_CONVERT(type, value)`, a cast that yields NULL where the value
+    ///   does not convert.
+    ///
+    /// The type is one of ODBC's type keywords (`SQL_INTEGER`, ...) or an
+    /// SQL type. A conversion style or character set is not part of the
+    /// grammar: a call with other arguments is an ordinary function call
+    /// (PostgreSQL's `convert(bytes, src, dest)`), read when this reading
+    /// fails.
+    fn parse_trifox_convert(&self, is_try: bool) -> Result<Expr, ParserError> {
+        self.expect_token(&BorrowedToken::LParen)?;
+        let (expr, data_type) = if is_try {
+            let data_type = self.parse_trifox_convert_type()?;
+            self.expect_token(&BorrowedToken::Comma)?;
+            (self.parse_expr()?, data_type)
+        } else {
+            let expr = self.parse_expr()?;
+            self.expect_token(&BorrowedToken::Comma)?;
+            (expr, self.parse_trifox_convert_type()?)
+        };
+        self.expect_token(&BorrowedToken::RParen)?;
+        Ok(Expr::Cast {
+            kind: if is_try {
+                CastKind::TryCast
+            } else {
+                CastKind::Cast
+            },
+            expr: Box::new(expr),
+            data_type,
+            format: None,
+        })
+    }
+
+    /// The target type of an xfODBC conversion: an unquoted ODBC type
+    /// keyword names the SQL type ODBC maps it to; anything else is an SQL
+    /// type.
+    fn parse_trifox_convert_type(&self) -> Result<DataType, ParserError> {
+        let odbc_type = match &self.peek_token_ref().token {
+            BorrowedToken::Word(word) if word.quote_style.is_none() => {
+                odbc_type_keyword(&word.value)
+            }
+            _ => None,
+        };
+        match odbc_type {
+            Some(data_type) => {
+                self.advance_token();
+                Ok(data_type)
+            }
+            None => self.parse_data_type(),
+        }
     }
 
     /// Parse a SQL CAST function e.g. `CAST(expr AS FLOAT)`
@@ -12980,12 +13138,18 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse the value of a string-constant routine or `DO` body as a PL/pgSQL
-    /// block, keeping the value itself as the body's source text.
+    /// block, keeping the value itself as the body's source text. The body is
+    /// read with the options the statement is read with: a client grammar
+    /// the statement is written in is the grammar of the SQL its body runs.
     fn parse_pl_block(&self, source: String) -> Result<PlBlock, ParserError> {
         let dialect = self.dialect;
         let block = {
-            let tokens = Tokenizer::new(dialect, &source).tokenize_with_location()?;
-            let parser = Parser::new(dialect).with_tokens_with_locations(tokens);
+            let tokens = Tokenizer::new(dialect, &source)
+                .with_bracket_quoted_identifiers(self.options.bracket_quoted_identifiers)
+                .tokenize_with_location()?;
+            let parser = Parser::new(dialect)
+                .with_options(self.options.clone())
+                .with_tokens_with_locations(tokens);
             let _procedural = parser.enter_procedural_body();
             parser.parse_sql_psm_block()?
         };
@@ -20288,9 +20452,12 @@ impl<'a> Parser<'a> {
     /// for materialized view refresh schedules.
     fn parse_mv_refresh_schedule(&self) -> Result<MaterializedViewRefreshSchedule, ParserError> {
         self.expect_keyword(Keyword::EVERY)?;
-        let every = self.parse_expr()?;
+        let literal = self.parse_mv_schedule_string()?;
+        let micros = refresh_interval_micros(&literal)
+            .map_err(|message| self.error_at_last(message))?;
+        let every = MaterializedViewRefreshInterval { literal, micros };
         let start_at = if self.parse_keywords(&[Keyword::START, Keyword::AT]) {
-            Some(self.parse_expr()?)
+            Some(self.parse_mv_schedule_string()?)
         } else {
             None
         };
@@ -20310,6 +20477,15 @@ impl<'a> Parser<'a> {
             start_at,
             method,
         })
+    }
+
+    /// The string constant of a refresh schedule's `EVERY` or `START AT`.
+    fn parse_mv_schedule_string(&self) -> Result<String, ParserError> {
+        let token = self.next_token();
+        match token.token {
+            BorrowedToken::SingleQuotedString(value) => Ok(value.into_owned()),
+            _ => self.expected("a string constant", token),
+        }
     }
 
     /// Parse a [Statement::AlterType]
@@ -21640,6 +21816,11 @@ impl<'a> Parser<'a> {
                 Keyword::VARBIT => Ok(DataType::VarBit(self.parse_optional_precision()?)),
                 Keyword::UUID => Ok(DataType::Uuid),
                 Keyword::DATE => Ok(DataType::Date),
+                // The xfODBC client grammar's DATETIME is the SQL timestamp
+                // without time zone, wherever a type is written.
+                Keyword::DATETIME if self.options.trifox_client_grammar => Ok(
+                    DataType::Timestamp(self.parse_optional_precision()?, TimezoneInfo::None),
+                ),
                 Keyword::DATETIME => Ok(DataType::Datetime(self.parse_optional_precision()?)),
                 Keyword::TIMESTAMP => {
                     self.refuse_oracle_string_type_modifier(
@@ -23071,20 +23252,32 @@ impl<'a> Parser<'a> {
     fn parse_delete_setexpr_boxed(
         &self,
         delete_token: TokenWithSpan,
-    ) -> Result<Box<SetExpr>, ParserError> {
-        Ok(Box::new(SetExpr::Delete(Box::new(
-            self.parse_delete(delete_token)?,
-        ))))
+    ) -> Result<(Box<SetExpr>, Option<PlIntoTargets>), ParserError> {
+        let (delete, pl_into) = self.parse_delete_parts(delete_token)?;
+        Ok((Box::new(SetExpr::Delete(Box::new(delete))), pl_into))
     }
 
     /// Parse a MERGE statement, returning a `Box`ed SetExpr
     ///
     /// This is used to reduce the size of the stack frames in debug builds
-    fn parse_merge_setexpr_boxed(&self) -> Result<Box<SetExpr>, ParserError> {
-        Ok(Box::new(SetExpr::Merge(Box::new(self.parse_merge()?))))
+    fn parse_merge_setexpr_boxed(
+        &self,
+    ) -> Result<(Box<SetExpr>, Option<PlIntoTargets>), ParserError> {
+        let (merge, pl_into) = self.parse_merge_parts()?;
+        Ok((Box::new(SetExpr::Merge(Box::new(merge))), pl_into))
     }
 
     pub fn parse_delete(&self, delete_token: TokenWithSpan) -> Result<Statement, ParserError> {
+        let (delete, pl_into) = self.parse_delete_parts(delete_token)?;
+        Ok(with_pl_into(delete, pl_into))
+    }
+
+    /// A DELETE statement, and the procedural `INTO` of its `RETURNING`
+    /// clause in a procedural body.
+    fn parse_delete_parts(
+        &self,
+        delete_token: TokenWithSpan,
+    ) -> Result<(Statement, Option<PlIntoTargets>), ParserError> {
         let _guard = self.enter_context(ParseContext::DeleteStatement);
         let _sql = self.enter_sql_expressions();
         let hints = self.parse_leading_optimizer_hints();
@@ -23122,11 +23315,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let returning = if self.parse_keyword(Keyword::RETURNING) {
-            Some(self.parse_returning_clause()?)
-        } else {
-            None
-        };
+        let (returning, pl_into) = self.parse_optional_returning_clause()?;
         let order_by = if self.parse_keywords(&[Keyword::ORDER, Keyword::BY]) {
             self.parse_comma_separated(Parser::parse_order_by_expr)?
         } else {
@@ -23138,7 +23327,7 @@ impl<'a> Parser<'a> {
             None
         };
 
-        Ok(Statement::Delete(Delete {
+        let delete = Statement::Delete(Delete {
             hints,
             delete_token: delete_token.into(),
             tables,
@@ -23153,7 +23342,8 @@ impl<'a> Parser<'a> {
             returning,
             order_by,
             limit,
-        }))
+        });
+        Ok((delete, pl_into))
     }
 
     // KILL [CONNECTION | QUERY | MUTATION] processlist_id
@@ -23256,8 +23446,27 @@ impl<'a> Parser<'a> {
     /// preceded with some `WITH` CTE declarations and optionally followed
     /// by `ORDER BY`. Unlike some other parse_... methods, this one doesn't
     /// expect the initial keyword to be already consumed
-    #[cfg_attr(feature = "recursive-protection", recursive::recursive)]
+    ///
+    /// A procedural `INTO` is refused: it belongs to a statement of a
+    /// procedural body ([`Statement::PlStatementInto`]), not to a query
+    /// inside another construct.
     pub fn parse_query(&self) -> Result<Box<Query>, ParserError> {
+        let (query, pl_into) = self.parse_query_parts()?;
+        refuse_pl_into(pl_into)?;
+        Ok(query)
+    }
+
+    /// A query statement: in a procedural body, the
+    /// [`Statement::PlStatementInto`] that stores its rows when an `INTO` is
+    /// written in it.
+    fn parse_query_statement(&self) -> Result<Statement, ParserError> {
+        let (query, pl_into) = self.parse_query_parts()?;
+        Ok(with_pl_into(Statement::Query(query), pl_into))
+    }
+
+    /// A query, and the procedural `INTO` written anywhere in it.
+    #[cfg_attr(feature = "recursive-protection", recursive::recursive)]
+    fn parse_query_parts(&self) -> Result<(Box<Query>, Option<PlIntoTargets>), ParserError> {
         let _guard = self.recursion_counter.try_decrease()?;
         let _sql = self.enter_sql_expressions();
         let with = if self.parse_keyword(Keyword::WITH) {
@@ -23301,88 +23510,80 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        if self.parse_keyword(Keyword::INSERT) {
-            Ok(Query {
-                with,
-                body: self.parse_insert_setexpr_boxed(self.get_current_token().clone())?,
-                order_by: None,
-                limit_clause: None,
-                fetch: None,
-                locks: vec![],
-                for_clause: None,
-            }
-            .into())
+        let dml = if self.parse_keyword(Keyword::INSERT) {
+            Some(self.parse_insert_setexpr_boxed(self.get_current_token().clone())?)
         } else if self.parse_keyword(Keyword::UPDATE) {
-            Ok(Query {
-                with,
-                body: self.parse_update_setexpr_boxed(self.get_current_token().clone())?,
-                order_by: None,
-                limit_clause: None,
-                fetch: None,
-                locks: vec![],
-                for_clause: None,
-            }
-            .into())
+            Some(self.parse_update_setexpr_boxed(self.get_current_token().clone())?)
         } else if self.parse_keyword(Keyword::DELETE) {
-            Ok(Query {
-                with,
-                body: self.parse_delete_setexpr_boxed(self.get_current_token().clone())?,
-                limit_clause: None,
-                order_by: None,
-                fetch: None,
-                locks: vec![],
-                for_clause: None,
-            }
-            .into())
+            Some(self.parse_delete_setexpr_boxed(self.get_current_token().clone())?)
         } else if self.parse_keyword(Keyword::MERGE) {
-            Ok(Query {
-                with,
-                body: self.parse_merge_setexpr_boxed()?,
-                limit_clause: None,
-                order_by: None,
-                fetch: None,
-                locks: vec![],
-                for_clause: None,
-            }
-            .into())
+            Some(self.parse_merge_setexpr_boxed()?)
         } else {
-            let mut body = self.parse_query_body(self.dialect.prec_unknown())?;
-
-            let order_by = self.parse_optional_order_by()?;
-            self.parse_procedural_query_into(&mut body)?;
-
-            let limit_clause = self.parse_optional_limit_clause()?.map(Box::new);
-            self.parse_procedural_query_into(&mut body)?;
-
-            let fetch = if self.parse_keyword(Keyword::FETCH) {
-                Some(Box::new(self.parse_fetch()?))
-            } else {
-                None
-            };
-            self.parse_procedural_query_into(&mut body)?;
-
-            let mut for_clause = None;
-            let mut locks = Vec::new();
-            while self.parse_keyword(Keyword::FOR) {
-                if let Some(parsed_for_clause) = self.parse_for_clause()? {
-                    for_clause = Some(parsed_for_clause);
-                    break;
-                } else {
-                    locks.push(self.parse_lock()?);
-                }
-            }
-            self.parse_procedural_query_into(&mut body)?;
-            Ok(Query {
+            None
+        };
+        if let Some((body, pl_into)) = dml {
+            let query = Query {
                 with,
                 body,
-                order_by,
-                limit_clause,
-                fetch,
-                locks,
-                for_clause,
-            }
-            .into())
+                order_by: None,
+                limit_clause: None,
+                fetch: None,
+                locks: vec![],
+                for_clause: None,
+            };
+            return Ok((query.into(), pl_into));
         }
+
+        let (body, row_limit, mut pl_into) =
+            self.parse_query_body_parts(self.dialect.prec_unknown())?;
+
+        let order_by = self.parse_optional_order_by()?;
+        self.parse_plpgsql_query_into(&mut pl_into)?;
+
+        let mut limit_clause = self.parse_optional_limit_clause()?.map(Box::new);
+        self.parse_plpgsql_query_into(&mut pl_into)?;
+
+        let mut fetch = if self.parse_keyword(Keyword::FETCH) {
+            Some(Box::new(self.parse_fetch()?))
+        } else {
+            None
+        };
+        self.parse_plpgsql_query_into(&mut pl_into)?;
+
+        let mut for_clause = None;
+        let mut locks = Vec::new();
+        while self.parse_keyword(Keyword::FOR) {
+            if let Some(parsed_for_clause) = self.parse_for_clause()? {
+                for_clause = Some(parsed_for_clause);
+                break;
+            } else {
+                locks.push(self.parse_lock()?);
+            }
+        }
+        self.parse_plpgsql_query_into(&mut pl_into)?;
+
+        // The xfODBC row limit of the query's only SELECT block limits the
+        // query's rows, after its ORDER BY.
+        if let Some(row_limit) = row_limit {
+            if limit_clause.is_some() || fetch.is_some() {
+                return Err(ParserError::at(
+                    "TOP and SKIP cannot be combined with LIMIT, OFFSET or FETCH",
+                    row_limit.location,
+                ));
+            }
+            (limit_clause, fetch) = row_limit.into_clauses()?;
+        }
+
+        let query = Query {
+            with,
+            body,
+            order_by,
+            limit_clause,
+            fetch,
+            locks,
+            for_clause,
+        };
+        Ok((query.into(), pl_into))
     }
 
     /// Parse a mssql `FOR [XML | JSON | BROWSE]` clause
@@ -23640,13 +23841,40 @@ impl<'a> Parser<'a> {
     ///   subquery ::= query_body [ order_by_limit ]
     ///   set_operation ::= query_body { 'UNION' | 'EXCEPT' | 'INTERSECT' } [ 'ALL' ] query_body
     /// ```
+    ///
+    /// A procedural `INTO` is refused, as by [`Parser::parse_query`]; an
+    /// xfODBC row limit written in the body's only SELECT block makes the
+    /// body a parenthesized query with that limit.
     pub fn parse_query_body(&self, precedence: u8) -> Result<Box<SetExpr>, ParserError> {
+        let (body, row_limit, pl_into) = self.parse_query_body_parts(precedence)?;
+        refuse_pl_into(pl_into)?;
+        match row_limit {
+            Some(row_limit) => Ok(Box::new(limited_query_block(
+                box_into_inner(body),
+                row_limit,
+            )?)),
+            None => Ok(body),
+        }
+    }
+
+    /// A query body, the xfODBC row limit of its SELECT block when the body
+    /// is that one block (the limit of a set operation's operand is the
+    /// operand's own), and the procedural `INTO` written anywhere in it.
+    fn parse_query_body_parts(
+        &self,
+        precedence: u8,
+    ) -> Result<QueryBodyParts, ParserError> {
         // We parse the expression using a Pratt parser, as in `parse_expr()`.
         // Start by parsing a restricted SELECT or a `(subquery)`:
+        let mut row_limit = None;
+        let mut pl_into = None;
         let expr = if self.peek_keyword(Keyword::SELECT)
             || (self.peek_keyword(Keyword::FROM) && self.features.supports_from_first_select)
         {
-            let select = self.parse_select().map(Box::new)?;
+            let block = self.parse_select_block()?;
+            row_limit = block.row_limit;
+            pl_into = block.pl_into;
+            let select = Box::new(block.select);
             if dialect_of!(self is OracleDialect) && self.parse_keyword(Keyword::MODEL) {
                 SetExpr::OracleModel {
                     select,
@@ -23657,7 +23885,8 @@ impl<'a> Parser<'a> {
             }
         } else if self.consume_token(&BorrowedToken::LParen) {
             // CTEs are not allowed here, but the parser currently accepts them
-            let subquery = self.parse_query()?;
+            let (subquery, subquery_into) = self.parse_query_parts()?;
+            pl_into = subquery_into;
             self.expect_token(&BorrowedToken::RParen)?;
             // Parentheses around a bare set operation only group it: the
             // grouping is the tree's shape, which the printer writes back.
@@ -23681,7 +23910,40 @@ impl<'a> Parser<'a> {
             );
         };
 
-        self.parse_remaining_set_exprs(expr, precedence)
+        // A row limit limits its own block: the left operand of a set
+        // operation is a parenthesized query with that limit.
+        let expr = match row_limit.take() {
+            Some(limit) if self.set_operation_follows(precedence) => {
+                limited_query_block(expr, limit)?
+            }
+            limit => {
+                row_limit = limit;
+                expr
+            }
+        };
+        let body = self.parse_remaining_set_exprs(expr, precedence, &mut pl_into)?;
+        Ok((body, row_limit, pl_into))
+    }
+
+    /// Whether the parser is at a set operator that takes the operand just
+    /// read, at binding power `precedence`, as its left operand.
+    fn set_operation_follows(&self, precedence: u8) -> bool {
+        self.parse_set_operator(&self.peek_token_ref().token)
+            .is_some_and(|op| precedence < self.set_operator_precedence(&op))
+    }
+
+    /// The binding power of a set operator.
+    fn set_operator_precedence(&self, op: &SetOperator) -> u8 {
+        match op {
+            // Oracle gives every set operator the same binding power and
+            // evaluates them left to right: `a UNION b INTERSECT c` is
+            // `(a UNION b) INTERSECT c`.
+            _ if self.dialect.is::<OracleDialect>() => 10,
+            // UNION and EXCEPT have the same binding power and evaluate left-to-right
+            SetOperator::Union | SetOperator::Except | SetOperator::Minus => 10,
+            // INTERSECT has higher precedence than UNION/EXCEPT
+            SetOperator::Intersect => 20,
+        }
     }
 
     fn parse_oracle_model_clause(&self) -> Result<OracleModelClause, ParserError> {
@@ -24048,34 +24310,28 @@ impl<'a> Parser<'a> {
         &self,
         mut expr: SetExpr,
         precedence: u8,
+        pl_into: &mut Option<PlIntoTargets>,
     ) -> Result<Box<SetExpr>, ParserError> {
-        loop {
-            // The query can be optionally followed by a set operator:
-            let op = self.parse_set_operator(&self.peek_token().token);
-            let next_precedence = match op {
-                // Oracle gives every set operator the same binding power and
-                // evaluates them left to right: `a UNION b INTERSECT c` is
-                // `(a UNION b) INTERSECT c`.
-                Some(_) if self.dialect.is::<OracleDialect>() => 10,
-                // UNION and EXCEPT have the same binding power and evaluate left-to-right
-                Some(SetOperator::Union) | Some(SetOperator::Except) | Some(SetOperator::Minus) => {
-                    10
-                }
-                // INTERSECT has higher precedence than UNION/EXCEPT
-                Some(SetOperator::Intersect) => 20,
-                // Unexpected token or EOF => stop parsing the query body
-                None => break,
-            };
+        // The query can be optionally followed by a set operator; an
+        // unexpected token or EOF stops the query body.
+        while let Some(op) = self.parse_set_operator(&self.peek_token_ref().token) {
+            let next_precedence = self.set_operator_precedence(&op);
             if precedence >= next_precedence {
                 break;
             }
             self.advance_token(); // skip past the set operator
-            let set_quantifier = self.parse_set_quantifier(&op);
+            let set_quantifier = self.parse_set_quantifier(&Some(op));
+            let (right, right_limit, right_into) = self.parse_query_body_parts(next_precedence)?;
+            let right = match right_limit {
+                Some(limit) => Box::new(limited_query_block(box_into_inner(right), limit)?),
+                None => right,
+            };
+            merge_pl_into(pl_into, right_into)?;
             expr = SetExpr::SetOperation {
                 left: Box::new(expr),
-                op: op.unwrap(),
+                op,
                 set_quantifier,
-                right: self.parse_query_body(next_precedence)?,
+                right,
             };
         }
 
@@ -24123,14 +24379,31 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse a restricted `SELECT` statement (no CTEs / `UNION` / `ORDER BY`)
+    ///
+    /// An xfODBC row limit or a procedural `INTO` is refused: each belongs to
+    /// the query or statement around the block ([`Parser::parse_query`]).
     pub fn parse_select(&self) -> Result<Select, ParserError> {
+        let block = self.parse_select_block()?;
+        if let Some(row_limit) = block.row_limit {
+            return Err(ParserError::at(
+                "TOP and SKIP are not allowed here",
+                row_limit.location,
+            ));
+        }
+        refuse_pl_into(block.pl_into)?;
+        Ok(block.select)
+    }
+
+    /// A SELECT block, with the xfODBC row limit and the procedural `INTO`
+    /// written in it.
+    fn parse_select_block(&self) -> Result<SelectBlock, ParserError> {
         let mut from_first = None;
 
         if self.features.supports_from_first_select && self.peek_keyword(Keyword::FROM) {
             let from_token = self.expect_keyword(Keyword::FROM)?;
             let from = self.parse_table_with_joins()?;
             if !self.peek_keyword(Keyword::SELECT) {
-                return Ok(Select {
+                let select = Select {
                     select_token: AttachedToken::from(from_token),
                     distinct: None,
                     top: None,
@@ -24146,6 +24419,11 @@ impl<'a> Parser<'a> {
                     connect_by: None,
                     flavor: SelectFlavor::FromFirstNoSelect,
                     hints: Vec::new(),
+                };
+                return Ok(SelectBlock {
+                    select,
+                    row_limit: None,
+                    pl_into: None,
                 });
             }
             from_first = Some(from);
@@ -24161,28 +24439,19 @@ impl<'a> Parser<'a> {
             top_before_distinct = true;
         }
         let distinct = self.parse_all_or_distinct()?;
-        if !self.features.supports_top_before_distinct {
-            if let Some(skip) = self.parse_select_skip()? {
-                if self.parse_keyword(Keyword::TOP) {
-                    top = Some(Box::new(self.parse_top()?));
-                }
-                let top = top.get_or_insert_with(|| Box::new(Top::empty()));
-                top.skip = Some(skip);
-                top.skip_before_top = true;
-            } else if self.parse_keyword(Keyword::TOP) {
-                top = Some(Box::new(self.parse_top()?));
-                top.as_mut().expect("TOP was just parsed").skip = self.parse_select_skip()?;
-            }
-        }
-
-        let mut into = if self.features.supports_plpgsql
-            && self.in_procedural_body()
-            && self.parse_keyword(Keyword::INTO)
-        {
-            Some(self.parse_select_into()?)
+        let row_limit = if self.options.trifox_client_grammar {
+            self.parse_trifox_row_limit()?
         } else {
             None
         };
+
+        // SQL's `SELECT ... INTO table` and a procedural body's
+        // `SELECT ... INTO targets`.
+        let mut into = None;
+        let mut pl_into = None;
+        if self.reads_plpgsql_into() && self.parse_keyword(Keyword::INTO) {
+            self.parse_select_into_clause(false, &mut into, &mut pl_into)?;
+        }
 
         let projection =
             if self.features.supports_empty_projections && self.peek_empty_target_list() {
@@ -24192,15 +24461,13 @@ impl<'a> Parser<'a> {
             };
 
         if self.parse_keyword(Keyword::INTO) {
-            if into.is_some() {
-                return self.expected("a single INTO clause", self.peek_token());
-            }
-            into = Some(self.parse_select_into()?);
-        } else if self.dialect.is::<OracleDialect>() && self.parse_keyword(Keyword::BULK) {
-            self.expect_keywords(&[Keyword::COLLECT, Keyword::INTO])?;
-            let mut target = self.parse_select_into()?;
-            target.bulk_collect = true;
-            into = Some(target);
+            self.parse_select_into_clause(false, &mut into, &mut pl_into)?;
+        } else if self.dialect.is::<OracleDialect>()
+            && self.in_procedural_statement()
+            && self.parse_keywords(&[Keyword::BULK, Keyword::COLLECT])
+        {
+            self.expect_keyword_is(Keyword::INTO)?;
+            self.parse_select_into_clause(true, &mut into, &mut pl_into)?;
         }
 
         // Note that for keywords to be properly handled here, they need to be
@@ -24215,26 +24482,26 @@ impl<'a> Parser<'a> {
         } else {
             (vec![], false)
         };
-        self.parse_procedural_select_into(&mut into)?;
+        self.parse_plpgsql_select_into(&mut into, &mut pl_into)?;
 
         let selection = if self.parse_keyword(Keyword::WHERE) {
             Some(Box::new(self.parse_expr()?))
         } else {
             None
         };
-        self.parse_procedural_select_into(&mut into)?;
+        self.parse_plpgsql_select_into(&mut into, &mut pl_into)?;
 
         let group_by = self
             .parse_optional_group_by()?
             .unwrap_or_else(|| GroupByExpr::Expressions(vec![], vec![]));
-        self.parse_procedural_select_into(&mut into)?;
+        self.parse_plpgsql_select_into(&mut into, &mut pl_into)?;
 
         let having = if self.parse_keyword(Keyword::HAVING) {
             Some(Box::new(self.parse_expr()?))
         } else {
             None
         };
-        self.parse_procedural_select_into(&mut into)?;
+        self.parse_plpgsql_select_into(&mut into, &mut pl_into)?;
 
         let qualify = if self.dialect.is::<OracleDialect>() && self.parse_keyword(Keyword::QUALIFY)
         {
@@ -24260,12 +24527,9 @@ impl<'a> Parser<'a> {
             None
         };
 
-        // PL/pgSQL allows `SELECT ... FROM ... INTO target`.
-        if into.is_none() && self.parse_keyword(Keyword::INTO) {
-            into = Some(self.parse_select_into()?);
-        }
+        self.parse_plpgsql_select_into(&mut into, &mut pl_into)?;
 
-        Ok(Select {
+        let select = Select {
             hints,
             select_token: AttachedToken::from(select_token),
             distinct,
@@ -24285,6 +24549,11 @@ impl<'a> Parser<'a> {
             } else {
                 SelectFlavor::Standard
             },
+        };
+        Ok(SelectBlock {
+            select,
+            row_limit,
+            pl_into,
         })
     }
 
@@ -27274,11 +27543,18 @@ impl<'a> Parser<'a> {
         self.expect_keyword_is(Keyword::FOR)?;
         let value_column = if self.peek_token_ref().token == BorrowedToken::LParen {
             self.parse_parenthesized_column_list_inner(Mandatory, false, |p| {
-                p.parse_subexpr(self.dialect.prec_value(Precedence::Between))
+                p.parse_pivot_for_column()
             })?
         } else {
-            vec![self.parse_subexpr(self.dialect.prec_value(Precedence::Between))?]
+            vec![self.parse_pivot_for_column()?]
         };
+        if self.dialect.is::<OracleDialect>() && !self.peek_keyword(Keyword::IN) {
+            return Err(oracle_rejection(
+                OracleErrorCode::Ora(1738),
+                "missing IN keyword",
+                self.peek_token_ref().span.start,
+            ));
+        }
         self.expect_keyword_is(Keyword::IN)?;
 
         self.expect_token(&BorrowedToken::LParen)?;
@@ -27311,15 +27587,25 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let default_on_null =
-            if self.parse_keywords(&[Keyword::DEFAULT, Keyword::ON, Keyword::NULL]) {
-                self.expect_token(&BorrowedToken::LParen)?;
-                let expr = self.parse_expr()?;
-                self.expect_token(&BorrowedToken::RParen)?;
-                Some(expr)
-            } else {
-                None
-            };
+        // `DEFAULT ON NULL` is not Oracle PIVOT syntax: under Oracle the
+        // closing parenthesis is expected where it starts.
+        if self.dialect.is::<OracleDialect>() && self.peek_keyword(Keyword::DEFAULT) {
+            return Err(oracle_rejection(
+                OracleErrorCode::Ora(907),
+                "missing right parenthesis",
+                self.peek_token_ref().span.start,
+            ));
+        }
+        let default_on_null = if !self.dialect.is::<OracleDialect>()
+            && self.parse_keywords(&[Keyword::DEFAULT, Keyword::ON, Keyword::NULL])
+        {
+            self.expect_token(&BorrowedToken::LParen)?;
+            let expr = self.parse_expr()?;
+            self.expect_token(&BorrowedToken::RParen)?;
+            Some(expr)
+        } else {
+            None
+        };
 
         self.expect_token(&BorrowedToken::RParen)?;
         let alias = self.maybe_parse_table_alias()?;
@@ -27350,10 +27636,14 @@ impl<'a> Parser<'a> {
         self.expect_token(&BorrowedToken::LParen)?;
         let value = self.parse_expr()?;
         self.expect_keyword_is(Keyword::FOR)?;
-        let name = self.parse_identifier()?;
+        let names = if self.peek_token_ref().token == BorrowedToken::LParen {
+            self.parse_parenthesized_column_list(Mandatory, false)?
+        } else {
+            vec![self.parse_identifier()?]
+        };
         self.expect_keyword_is(Keyword::IN)?;
         let columns = self.parse_parenthesized_column_list_inner(Mandatory, false, |p| {
-            p.parse_expr_with_alias()
+            p.parse_unpivot_in_entry()
         })?;
         self.expect_token(&BorrowedToken::RParen)?;
         let alias = self.maybe_parse_table_alias()?;
@@ -27361,10 +27651,40 @@ impl<'a> Parser<'a> {
             table: Box::new(table),
             value,
             null_inclusion,
-            name,
+            names,
             columns,
             alias,
         })
+    }
+
+    /// A PIVOT FOR column. Oracle names columns, never expressions: in
+    /// `FOR LOWER(cat) IN` the parenthesis stands where IN is expected
+    /// (ORA-01738); a qualified name is kept for the planner to refuse
+    /// (ORA-01748).
+    fn parse_pivot_for_column(&self) -> Result<Expr, ParserError> {
+        if !self.dialect.is::<OracleDialect>() {
+            return self.parse_subexpr(self.dialect.prec_value(Precedence::Between));
+        }
+        let mut parts = self.parse_period_separated(|p| p.parse_identifier())?;
+        Ok(if parts.len() == 1 {
+            Expr::Identifier(parts.remove(0))
+        } else {
+            Expr::CompoundIdentifier(parts)
+        })
+    }
+
+    /// One UNPIVOT IN entry `column [AS label]`. The label is an expression:
+    /// Oracle's constants (a string, number, date literal, bind, or a
+    /// parenthesised tuple of them for several FOR columns), or the
+    /// identifier other dialects name the entry with.
+    fn parse_unpivot_in_entry(&self) -> Result<UnpivotInEntry, ParserError> {
+        let expr = self.parse_expr()?;
+        let alias = if self.parse_keyword(Keyword::AS) {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        Ok(UnpivotInEntry { expr, alias })
     }
 
     pub fn parse_join_constraint(&self, natural: bool) -> Result<JoinConstraint, ParserError> {
@@ -28073,12 +28393,12 @@ impl<'a> Parser<'a> {
             );
         }
 
-        let mut insert = self.parse_insert(replace_token)?;
+        let (mut insert, pl_into) = self.parse_insert_parts(replace_token)?;
         if let Statement::Insert(Insert { replace_into, .. }) = &mut insert {
             *replace_into = true;
         }
 
-        Ok(insert)
+        Ok(with_pl_into(insert, pl_into))
     }
 
     /// Parse an INSERT statement, returning a `Box`ed SetExpr
@@ -28087,10 +28407,9 @@ impl<'a> Parser<'a> {
     fn parse_insert_setexpr_boxed(
         &self,
         insert_token: TokenWithSpan,
-    ) -> Result<Box<SetExpr>, ParserError> {
-        Ok(Box::new(SetExpr::Insert(Box::new(
-            self.parse_insert(insert_token)?,
-        ))))
+    ) -> Result<(Box<SetExpr>, Option<PlIntoTargets>), ParserError> {
+        let (insert, pl_into) = self.parse_insert_parts(insert_token)?;
+        Ok((Box::new(SetExpr::Insert(Box::new(insert))), pl_into))
     }
 
     /// Parse an INSERT statement
@@ -28152,13 +28471,23 @@ impl<'a> Parser<'a> {
     }
 
     pub fn parse_insert(&self, insert_token: TokenWithSpan) -> Result<Statement, ParserError> {
+        let (insert, pl_into) = self.parse_insert_parts(insert_token)?;
+        Ok(with_pl_into(insert, pl_into))
+    }
+
+    /// An INSERT statement, and the procedural `INTO` of its `RETURNING`
+    /// clause in a procedural body.
+    fn parse_insert_parts(
+        &self,
+        insert_token: TokenWithSpan,
+    ) -> Result<(Statement, Option<PlIntoTargets>), ParserError> {
         let _guard = self.enter_context(ParseContext::InsertStatement);
         let _sql = self.enter_sql_expressions();
         let hints = self.parse_leading_optimizer_hints();
         if self.dialect.is::<OracleDialect>()
             && (self.peek_keyword(Keyword::ALL) || self.peek_keyword(Keyword::FIRST))
         {
-            return self.parse_oracle_multitable_insert();
+            return Ok((self.parse_oracle_multitable_insert()?, None));
         }
         let priority = if !dialect_of!(self is MySqlDialect | PostgreSqlDialect) {
             None
@@ -28335,14 +28664,10 @@ impl<'a> Parser<'a> {
             None
         };
 
-        let returning = if self.parse_keyword(Keyword::RETURNING) {
-            Some(self.parse_returning_clause()?)
-        } else {
-            None
-        };
+        let (returning, pl_into) = self.parse_optional_returning_clause()?;
         let error_logging = self.parse_oracle_error_logging_clause()?;
 
-        Ok(Statement::Insert(Insert {
+        let insert = Statement::Insert(Insert {
             hints,
             insert_token: insert_token.into(),
             table: table_object,
@@ -28365,7 +28690,8 @@ impl<'a> Parser<'a> {
             priority,
             insert_alias,
             error_logging,
-        }))
+        });
+        Ok((insert, pl_into))
     }
 
     fn parse_oracle_multitable_insert(&self) -> Result<Statement, ParserError> {
@@ -28470,13 +28796,22 @@ impl<'a> Parser<'a> {
     fn parse_update_setexpr_boxed(
         &self,
         update_token: TokenWithSpan,
-    ) -> Result<Box<SetExpr>, ParserError> {
-        Ok(Box::new(SetExpr::Update(Box::new(
-            self.parse_update(update_token)?,
-        ))))
+    ) -> Result<(Box<SetExpr>, Option<PlIntoTargets>), ParserError> {
+        let (update, pl_into) = self.parse_update_parts(update_token)?;
+        Ok((Box::new(SetExpr::Update(Box::new(update))), pl_into))
     }
 
     pub fn parse_update(&self, update_token: TokenWithSpan) -> Result<Statement, ParserError> {
+        let (update, pl_into) = self.parse_update_parts(update_token)?;
+        Ok(with_pl_into(update, pl_into))
+    }
+
+    /// An UPDATE statement, and the procedural `INTO` of its `RETURNING`
+    /// clause in a procedural body.
+    fn parse_update_parts(
+        &self,
+        update_token: TokenWithSpan,
+    ) -> Result<(Statement, Option<PlIntoTargets>), ParserError> {
         let _guard = self.enter_context(ParseContext::UpdateStatement);
         let _sql = self.enter_sql_expressions();
         let hints = self.parse_leading_optimizer_hints();
@@ -28513,18 +28848,14 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let returning = if self.parse_keyword(Keyword::RETURNING) {
-            Some(self.parse_returning_clause()?)
-        } else {
-            None
-        };
+        let (returning, pl_into) = self.parse_optional_returning_clause()?;
         let error_logging = self.parse_oracle_error_logging_clause()?;
         let limit = if self.parse_keyword(Keyword::LIMIT) {
             Some(self.parse_expr()?)
         } else {
             None
         };
-        Ok(Update {
+        let update = Update {
             hints,
             update_token: update_token.into(),
             table,
@@ -28535,8 +28866,8 @@ impl<'a> Parser<'a> {
             returning,
             limit,
             error_logging,
-        }
-        .into())
+        };
+        Ok((update.into(), pl_into))
     }
 
     /// Oracle PL/SQL's record update, `SET ROW = record`, the one assignment
@@ -28571,23 +28902,72 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    fn parse_returning_clause(&self) -> Result<ReturningClause, ParserError> {
+    /// An optional `RETURNING` clause, and in a procedural body the `INTO`
+    /// that stores what it returns.
+    fn parse_optional_returning_clause(
+        &self,
+    ) -> Result<(Option<ReturningClause>, Option<PlIntoTargets>), ParserError> {
+        if !self.parse_keyword(Keyword::RETURNING) {
+            return Ok((None, None));
+        }
+        let (returning, pl_into) = self.parse_returning_clause()?;
+        Ok((Some(returning), pl_into))
+    }
+
+    /// A `RETURNING` clause, its keyword read, and in a procedural body the
+    /// `[BULK COLLECT] INTO targets` after its list, which stores the
+    /// returned rows. Outside a body, Oracle SQL's `INTO` names the binds of
+    /// a dynamic statement and belongs to the clause.
+    fn parse_returning_clause(
+        &self,
+    ) -> Result<(ReturningClause, Option<PlIntoTargets>), ParserError> {
         let row_aliases = self.parse_returning_row_aliases()?;
         let expressions = self.parse_comma_separated(Parser::parse_select_item)?;
         let bulk_collect = self.dialect.is::<OracleDialect>()
             && self.parse_keywords(&[Keyword::BULK, Keyword::COLLECT]);
-        let into = if (self.dialect.is::<OracleDialect>() || self.in_procedural_body())
-            && self.parse_keyword(Keyword::INTO)
-        {
+        if self.in_procedural_statement() {
+            let pl_into = if bulk_collect || self.parse_keyword(Keyword::INTO) {
+                if bulk_collect {
+                    self.expect_keyword_is(Keyword::INTO)?;
+                }
+                Some(self.parse_pl_returning_into(bulk_collect)?)
+            } else {
+                None
+            };
+            let returning = ReturningClause {
+                expressions,
+                bulk_collect: false,
+                into: None,
+                row_aliases,
+            };
+            return Ok((returning, pl_into));
+        }
+        let into = if self.dialect.is::<OracleDialect>() && self.parse_keyword(Keyword::INTO) {
             Some(self.parse_comma_separated(Parser::parse_expr)?)
         } else {
             None
         };
-        Ok(ReturningClause {
+        let returning = ReturningClause {
             expressions,
             bulk_collect,
             into,
             row_aliases,
+        };
+        Ok((returning, None))
+    }
+
+    /// The targets of a procedural `RETURNING ... [BULK COLLECT] INTO`, its
+    /// `INTO` read: any expression the body may assign to, a bind of a
+    /// trigger body included.
+    fn parse_pl_returning_into(&self, bulk_collect: bool) -> Result<PlIntoTargets, ParserError> {
+        let into_token = self.attached_token_from_current();
+        let strict = self.features.supports_plpgsql && self.parse_keyword(Keyword::STRICT);
+        let targets = self.parse_comma_separated(Parser::parse_expr)?;
+        Ok(PlIntoTargets {
+            into_token,
+            bulk_collect,
+            strict,
+            targets,
         })
     }
 
@@ -29593,27 +29973,73 @@ impl<'a> Parser<'a> {
             with_ties,
             percent,
             quantity,
-            skip: None,
-            skip_before_top: false,
         })
     }
 
-    /// Recognize the unambiguous Synergy `SKIP <integer>` SELECT modifier.
-    /// `SKIP` is also an ordinary projection name: in particular `skip(...)`
-    /// must remain a function call, even after TOP or with a single argument.
-    /// TOP's parenthesized quantity grammar cannot disambiguate those calls.
-    fn parse_select_skip(&self) -> Result<Option<TopQuantity>, ParserError> {
-        if self.peek_keyword(Keyword::SKIP)
-            && matches!(
+    /// The xfODBC row limit after `SELECT [ALL | DISTINCT]`: `SKIP m` and
+    /// `TOP n [PERCENT] [WITH TIES]`, in either order, each at most once.
+    ///
+    /// `SKIP` is also an ordinary name, `skip(...)` a function call: the word
+    /// starts the clause only before a number or a bind. `TOP` starts it
+    /// before a number, a bind or a parenthesized expression.
+    fn parse_trifox_row_limit(&self) -> Result<Option<TrifoxRowLimit>, ParserError> {
+        let location = self.peek_token_ref().span.start;
+        let mut skip = self.parse_trifox_skip()?;
+        let top = self.parse_trifox_top()?;
+        if skip.is_none() && top.is_some() {
+            skip = self.parse_trifox_skip()?;
+        }
+        if skip.is_none() && top.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(TrifoxRowLimit {
+            location,
+            top,
+            skip,
+        }))
+    }
+
+    /// `SKIP m`, `m` a number or a bind.
+    fn parse_trifox_skip(&self) -> Result<Option<Expr>, ParserError> {
+        if !self.peek_keyword(Keyword::SKIP)
+            || !matches!(
                 self.peek_nth_token_ref(1).token,
-                BorrowedToken::Number(_, _)
+                BorrowedToken::Number(_, _) | BorrowedToken::Placeholder(_)
             )
         {
-            self.advance_token();
-            Ok(Some(self.parse_top_quantity()?))
-        } else {
-            Ok(None)
+            return Ok(None);
         }
+        self.advance_token();
+        self.parse_prefix().map(Some)
+    }
+
+    /// `TOP n [PERCENT] [WITH TIES]`, `n` a number, a bind or a parenthesized
+    /// expression.
+    fn parse_trifox_top(&self) -> Result<Option<TrifoxTop>, ParserError> {
+        if !self.peek_keyword(Keyword::TOP) {
+            return Ok(None);
+        }
+        let quantity = match self.peek_nth_token_ref(1).token {
+            BorrowedToken::Number(_, _) | BorrowedToken::Placeholder(_) => {
+                self.advance_token();
+                self.parse_prefix()?
+            }
+            BorrowedToken::LParen => {
+                self.advance_token();
+                self.advance_token();
+                let quantity = self.parse_expr()?;
+                self.expect_token(&BorrowedToken::RParen)?;
+                quantity
+            }
+            _ => return Ok(None),
+        };
+        let percent = self.parse_keyword(Keyword::PERCENT);
+        let with_ties = self.parse_keywords(&[Keyword::WITH, Keyword::TIES]);
+        Ok(Some(TrifoxTop {
+            quantity,
+            percent,
+            with_ties,
+        }))
     }
 
     fn parse_top_quantity(&self) -> Result<TopQuantity, ParserError> {
@@ -29681,10 +30107,12 @@ impl<'a> Parser<'a> {
                 BorrowedToken::Plus | BorrowedToken::Minus => self.parse_number()?,
                 _ => self.parse_prefix()?,
             };
-            // `PERCENT` is Oracle's row-limiting clause; PostgreSQL has none,
-            // so under any other dialect the word is not part of the clause.
-            let percent =
-                self.dialect.is::<OracleDialect>() && self.parse_keyword(Keyword::PERCENT);
+            // `PERCENT` is Oracle's row-limiting clause, and the xfODBC
+            // client grammar's (`TOP n PERCENT`); PostgreSQL has none, so
+            // under any other grammar the word is not part of the clause.
+            let percent = (self.dialect.is::<OracleDialect>()
+                || self.options.trifox_client_grammar)
+                && self.parse_keyword(Keyword::PERCENT);
             let _ = self.parse_one_of_keywords(&[Keyword::ROW, Keyword::ROWS]);
             (Some(quantity), percent)
         };
@@ -30570,9 +30998,7 @@ impl<'a> Parser<'a> {
             })? {
                 // This is SQL/PSM dynamic SQL: EXECUTE expr [INTO [STRICT] ...] [USING ...]
                 let into = if self.parse_keyword(Keyword::INTO) {
-                    let strict = self.parse_keyword(Keyword::STRICT);
-                    let targets = self.parse_comma_separated(Self::parse_identifier)?;
-                    Some(ExecuteInto { strict, targets })
+                    Some(self.parse_pl_into_targets(false)?)
                 } else {
                     None
                 };
@@ -30859,7 +31285,12 @@ impl<'a> Parser<'a> {
         Ok(clauses)
     }
 
-    fn parse_output(&self, start_keyword: Keyword) -> Result<OutputClause, ParserError> {
+    /// A MERGE's `OUTPUT` or `RETURNING` clause, and in a procedural body the
+    /// `INTO` after a `RETURNING` list, which stores the returned rows.
+    fn parse_output(
+        &self,
+        start_keyword: Keyword,
+    ) -> Result<(OutputClause, Option<PlIntoTargets>), ParserError> {
         let row_aliases = if start_keyword == Keyword::RETURNING {
             self.parse_returning_row_aliases()?
         } else {
@@ -30873,63 +31304,54 @@ impl<'a> Parser<'a> {
             None
         };
 
-        Ok(if start_keyword == Keyword::OUTPUT {
-            OutputClause::Output {
+        if start_keyword == Keyword::OUTPUT {
+            let output = OutputClause::Output {
                 select_items,
                 into_table,
-            }
-        } else {
-            // As for INSERT, UPDATE and DELETE (`parse_returning_clause`), a
-            // procedural body may store the returned row with `INTO`.
-            let into = if self.in_procedural_body() && self.parse_keyword(Keyword::INTO) {
-                Some(self.parse_comma_separated(Parser::parse_expr)?)
-            } else {
-                None
             };
-            OutputClause::Returning {
-                select_items,
-                row_aliases,
-                into,
-            }
-        })
+            return Ok((output, None));
+        }
+        // As for INSERT, UPDATE and DELETE (`parse_returning_clause`).
+        let (into, pl_into) = if self.in_procedural_statement() && self.parse_keyword(Keyword::INTO)
+        {
+            (None, Some(self.parse_pl_returning_into(false)?))
+        } else if self.dialect.is::<OracleDialect>() && self.parse_keyword(Keyword::INTO) {
+            (Some(self.parse_comma_separated(Parser::parse_expr)?), None)
+        } else {
+            (None, None)
+        };
+        let returning = OutputClause::Returning {
+            select_items,
+            row_aliases,
+            into,
+        };
+        Ok((returning, pl_into))
     }
 
+    /// SQL's `INTO [TEMPORARY | UNLOGGED] [TABLE] name`, its `INTO` read.
     fn parse_select_into(&self) -> Result<SelectInto, ParserError> {
         let temporary = self
             .parse_one_of_keywords(&[Keyword::TEMP, Keyword::TEMPORARY])
             .is_some();
         let unlogged = self.parse_keyword(Keyword::UNLOGGED);
         let table = self.parse_keyword(Keyword::TABLE);
-        // PL/pgSQL STRICT modifier: SELECT ... INTO STRICT var
-        let strict = if !temporary && !unlogged && !table {
-            self.parse_keyword(Keyword::STRICT)
-        } else {
-            false
-        };
         let name = self.parse_object_name(false)?;
-        let mut additional_targets = vec![];
-
-        if !temporary && !unlogged && !table {
-            // PL/pgSQL variable lists:
-            //   SELECT ... INTO var1, var2, var3 ...
-            while self.consume_token(&BorrowedToken::Comma) {
-                let next_name = self.parse_object_name(false)?;
-                additional_targets.push(next_name);
-            }
-        }
-
         Ok(SelectInto {
-            bulk_collect: false,
             temporary,
             unlogged,
             table,
-            strict,
             name,
-            additional_targets,
         })
     }
 
     pub fn parse_merge(&self) -> Result<Statement, ParserError> {
+        let (merge, pl_into) = self.parse_merge_parts()?;
+        Ok(with_pl_into(merge, pl_into))
+    }
+
+    /// A MERGE statement, and the procedural `INTO` of its `RETURNING`
+    /// clause in a procedural body.
+    fn parse_merge_parts(&self) -> Result<(Statement, Option<PlIntoTargets>), ParserError> {
         let _sql = self.enter_sql_expressions();
         let merge_token = self.attached_token_from_current();
         let hints = self.parse_leading_optimizer_hints();
@@ -30943,13 +31365,17 @@ impl<'a> Parser<'a> {
         self.expect_keyword_is(Keyword::ON)?;
         let on = self.parse_expr()?;
         let clauses = self.parse_merge_clauses()?;
-        let output = match self.parse_one_of_keywords(&[Keyword::OUTPUT, Keyword::RETURNING]) {
-            Some(start_keyword) => Some(self.parse_output(start_keyword)?),
-            None => None,
-        };
+        let (output, pl_into) =
+            match self.parse_one_of_keywords(&[Keyword::OUTPUT, Keyword::RETURNING]) {
+                Some(start_keyword) => {
+                    let (output, pl_into) = self.parse_output(start_keyword)?;
+                    (Some(output), pl_into)
+                }
+                None => (None, None),
+            };
         let error_logging = self.parse_oracle_error_logging_clause()?;
 
-        Ok(Statement::Merge {
+        let merge = Statement::Merge {
             hints,
             merge_token,
             into,
@@ -30960,7 +31386,8 @@ impl<'a> Parser<'a> {
             clauses,
             output,
             error_logging,
-        })
+        };
+        Ok((merge, pl_into))
     }
 
     // PRAGMA [schema-name '.'] pragma-name [('=' pragma-value) | '(' pragma-value ')']
@@ -33120,6 +33547,130 @@ fn niladic_function_call(name: ObjectName) -> Expr {
         null_treatment: None,
         over: None,
         within_group: vec![],
+    })
+}
+
+/// A query block, the operand of a set operation, limited by the xfODBC row
+/// limit written in it: the parenthesized query `(block LIMIT ...)`.
+fn limited_query_block(block: SetExpr, row_limit: TrifoxRowLimit) -> Result<SetExpr, ParserError> {
+    let (limit_clause, fetch) = row_limit.into_clauses()?;
+    Ok(SetExpr::Query(Box::new(Query {
+        with: None,
+        body: Box::new(block),
+        order_by: None,
+        limit_clause,
+        fetch,
+        locks: vec![],
+        for_clause: None,
+    })))
+}
+
+/// `statement`, or with the procedural `INTO` written in it, the
+/// [`Statement::PlStatementInto`] that stores its rows.
+fn with_pl_into(statement: Statement, pl_into: Option<PlIntoTargets>) -> Statement {
+    match pl_into {
+        Some(into) => Statement::PlStatementInto(PlStatementInto {
+            statement: Box::new(statement),
+            into,
+        }),
+        None => statement,
+    }
+}
+
+/// Record `into`, written in a part of a statement, as the statement's
+/// procedural `INTO`, of which it has at most one.
+fn merge_pl_into(
+    pl_into: &mut Option<PlIntoTargets>,
+    into: Option<PlIntoTargets>,
+) -> Result<(), ParserError> {
+    let Some(into) = into else {
+        return Ok(());
+    };
+    if pl_into.is_some() {
+        return Err(ParserError::at(
+            "INTO specified more than once",
+            into.into_token.0.start,
+        ));
+    }
+    *pl_into = Some(into);
+    Ok(())
+}
+
+/// Refuse a procedural `INTO` written in a query that is not a statement of
+/// a procedural body: a subquery, a cursor's query, a CTE.
+fn refuse_pl_into(pl_into: Option<PlIntoTargets>) -> Result<(), ParserError> {
+    match pl_into {
+        Some(into) => Err(ParserError::at(
+            "INTO is not allowed here",
+            into.into_token.0.start,
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The microseconds the interval constant of a refresh schedule names
+/// ([`MaterializedViewRefreshInterval`]), or why it names none.
+fn refresh_interval_micros(literal: &str) -> Result<i64, String> {
+    let trimmed = literal.trim();
+    if trimmed.is_empty() {
+        return Err("REFRESH SCHEDULE interval cannot be empty".to_string());
+    }
+    if let Ok(micros) = trimmed.parse::<i64>() {
+        return Ok(micros);
+    }
+    let invalid = || format!("invalid REFRESH SCHEDULE interval '{literal}'");
+    let lower = trimmed.to_ascii_lowercase();
+    let split_at = lower
+        .find(|ch: char| !(ch.is_ascii_digit() || ch == '.'))
+        .ok_or_else(invalid)?;
+    let (amount, unit) = lower.split_at(split_at);
+    if amount.contains('.') {
+        return Err(format!(
+            "fractional REFRESH SCHEDULE interval '{literal}' is not supported"
+        ));
+    }
+    let amount = amount.parse::<i64>().map_err(|_| invalid())?;
+    let micros_per_unit: i64 = match unit.trim() {
+        "us" | "microsecond" | "microseconds" => 1,
+        "ms" | "millisecond" | "milliseconds" => 1_000,
+        "s" | "sec" | "second" | "seconds" => 1_000_000,
+        "m" | "min" | "minute" | "minutes" => 60 * 1_000_000,
+        "h" | "hour" | "hours" => 60 * 60 * 1_000_000,
+        "d" | "day" | "days" => 24 * 60 * 60 * 1_000_000,
+        other => {
+            return Err(format!(
+                "unsupported REFRESH SCHEDULE interval unit '{other}'; use microseconds, \
+                 milliseconds, seconds, minutes, hours, or days"
+            ));
+        }
+    };
+    amount
+        .checked_mul(micros_per_unit)
+        .ok_or_else(|| format!("REFRESH SCHEDULE interval '{literal}' is out of range"))
+}
+
+/// The SQL type an ODBC type keyword names in an xfODBC conversion, or
+/// `None` for a word that is not one of them.
+fn odbc_type_keyword(word: &str) -> Option<DataType> {
+    let lower = word.to_ascii_lowercase();
+    Some(match lower.as_str() {
+        "sql_bigint" => DataType::BigInt(None),
+        "sql_bit" => DataType::Boolean,
+        "sql_char" => DataType::Char(None),
+        "sql_date" | "sql_type_date" => DataType::Date,
+        "sql_decimal" => DataType::Decimal(ExactNumberInfo::None),
+        "sql_double" => DataType::DoublePrecision,
+        "sql_float" => DataType::Float(ExactNumberInfo::None),
+        "sql_integer" => DataType::Integer(None),
+        "sql_longvarchar" => DataType::Text,
+        "sql_numeric" => DataType::Numeric(ExactNumberInfo::None),
+        "sql_real" => DataType::Real,
+        "sql_smallint" => DataType::SmallInt(None),
+        "sql_time" | "sql_type_time" => DataType::Time(None, TimezoneInfo::None),
+        "sql_timestamp" | "sql_type_timestamp" => DataType::Timestamp(None, TimezoneInfo::None),
+        "sql_tinyint" => DataType::TinyInt(None),
+        "sql_varchar" => DataType::Varchar(None),
+        _ => return None,
     })
 }
 

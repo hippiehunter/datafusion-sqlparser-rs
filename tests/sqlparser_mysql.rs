@@ -1501,6 +1501,7 @@ fn parse_escaped_quote_identifiers_with_no_escape() {
             trailing_commas: false,
             bracket_quoted_identifiers: false,
             user_call_parentheses: false,
+            trifox_client_grammar: false,
             unescape: false,
             require_semicolon_stmt_delimiter: true,
         },

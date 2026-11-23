@@ -61,11 +61,37 @@ pub struct Query {
 
 impl fmt::Display for Query {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.fmt_parts(f, None)
+    }
+}
+
+impl Query {
+    /// The query written with the procedural `INTO` of the
+    /// [`PlStatementInto`] around it: after the select list of the query's
+    /// first SELECT block, where PL/pgSQL and PL/SQL both read it, or when
+    /// the query does not start with a SELECT block, after the whole query,
+    /// where PL/pgSQL reads it.
+    pub(crate) fn fmt_with_pl_into(
+        &self,
+        f: &mut fmt::Formatter,
+        into: &PlIntoTargets,
+    ) -> fmt::Result {
+        if self.body.leads_with_select() {
+            self.fmt_parts(f, Some(into))
+        } else {
+            self.fmt_parts(f, None)?;
+            write!(f, " {into}")
+        }
+    }
+
+    /// `pl_into` is written after the select list of the first SELECT block
+    /// of a body that [`SetExpr::leads_with_select`].
+    fn fmt_parts(&self, f: &mut fmt::Formatter, pl_into: Option<&PlIntoTargets>) -> fmt::Result {
         if let Some(ref with) = self.with {
             with.fmt(f)?;
             SpaceOrNewline.fmt(f)?;
         }
-        self.body.fmt(f)?;
+        self.body.fmt_parts(f, pl_into)?;
         if let Some(ref order_by) = self.order_by {
             f.write_str(" ")?;
             order_by.fmt(f)?;
@@ -144,12 +170,33 @@ impl SetExpr {
 
 impl fmt::Display for SetExpr {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.fmt_parts(f, None)
+    }
+}
+
+impl SetExpr {
+    /// Whether the first query block of this body is a SELECT.
+    fn leads_with_select(&self) -> bool {
         match self {
-            SetExpr::Select(s) => s.fmt(f),
-            SetExpr::OracleModel { select, model } => write!(f, "{select} {model}"),
+            SetExpr::Select(_) | SetExpr::OracleModel { .. } => true,
+            SetExpr::Query(query) => query.body.leads_with_select(),
+            SetExpr::SetOperation { left, .. } => left.leads_with_select(),
+            _ => false,
+        }
+    }
+
+    /// `pl_into` is written after the select list of the first SELECT block
+    /// of a body that [`SetExpr::leads_with_select`].
+    fn fmt_parts(&self, f: &mut fmt::Formatter, pl_into: Option<&PlIntoTargets>) -> fmt::Result {
+        match self {
+            SetExpr::Select(s) => s.fmt_parts(f, pl_into),
+            SetExpr::OracleModel { select, model } => {
+                select.fmt_parts(f, pl_into)?;
+                write!(f, " {model}")
+            }
             SetExpr::Query(q) => {
                 f.write_str("(")?;
-                q.fmt(f)?;
+                q.fmt_parts(f, pl_into)?;
                 f.write_str(")")
             }
             SetExpr::Values(v) => v.fmt(f),
@@ -168,6 +215,7 @@ impl fmt::Display for SetExpr {
                 SetOperand {
                     operand: left,
                     parenthesized: left_set_operand_needs_parentheses(op, left),
+                    pl_into,
                 }
                 .fmt(f)?;
                 SpaceOrNewline.fmt(f)?;
@@ -187,6 +235,7 @@ impl fmt::Display for SetExpr {
                 SetOperand {
                     operand: right,
                     parenthesized: matches!(right.as_ref(), SetExpr::SetOperation { .. }),
+                    pl_into: None,
                 }
                 .fmt(f)
             }
@@ -211,16 +260,19 @@ impl fmt::Display for SetExpr {
 struct SetOperand<'a> {
     operand: &'a SetExpr,
     parenthesized: bool,
+    /// The procedural `INTO` written in the left operand
+    /// ([`SetExpr::fmt_parts`]).
+    pl_into: Option<&'a PlIntoTargets>,
 }
 
 impl fmt::Display for SetOperand<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         if self.parenthesized {
             f.write_str("(")?;
-            self.operand.fmt(f)?;
+            self.operand.fmt_parts(f, self.pl_into)?;
             f.write_str(")")
         } else {
-            self.operand.fmt(f)
+            self.operand.fmt_parts(f, self.pl_into)
         }
     }
 }
@@ -783,6 +835,14 @@ pub struct Select {
 
 impl fmt::Display for Select {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.fmt_parts(f, None)
+    }
+}
+
+impl Select {
+    /// `pl_into`, the procedural `INTO` of the statement around the block,
+    /// is written after the select list.
+    fn fmt_parts(&self, f: &mut fmt::Formatter, pl_into: Option<&PlIntoTargets>) -> fmt::Result {
         match self.flavor {
             SelectFlavor::Standard => {
                 write!(f, "SELECT")?;
@@ -818,6 +878,10 @@ impl fmt::Display for Select {
         }
 
         if let Some(ref into) = self.into {
+            f.write_str(" ")?;
+            into.fmt(f)?;
+        }
+        if let Some(into) = pl_into {
             f.write_str(" ")?;
             into.fmt(f)?;
         }
@@ -1469,6 +1533,32 @@ impl fmt::Display for ExprWithAlias {
     }
 }
 
+/// One entry of an UNPIVOT IN list: the column, or parenthesised columns,
+/// it reads, and the label written after `AS`.
+///
+/// Example:
+/// ```sql
+/// (q1, q2) AS ('h1', 1)
+/// ```
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub struct UnpivotInEntry {
+    pub expr: Expr,
+    pub alias: Option<Expr>,
+}
+
+impl fmt::Display for UnpivotInEntry {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let UnpivotInEntry { expr, alias } = self;
+        write!(f, "{expr}")?;
+        if let Some(alias) = alias {
+            write!(f, " AS {alias}")?;
+        }
+        Ok(())
+    }
+}
+
 /// An expression optionally followed by an alias and order by options.
 ///
 /// Example:
@@ -1754,14 +1844,19 @@ pub enum TableFactor {
     ///
     /// Syntax:
     /// ```sql
-    /// table UNPIVOT [ { INCLUDE | EXCLUDE } NULLS ] (value FOR name IN (column1, [ column2, ... ])) [ alias ]
+    /// table UNPIVOT [ { INCLUDE | EXCLUDE } NULLS ]
+    ///     (value FOR { name | (name1, name2, ...) } IN (column1 [AS label], ...)) [ alias ]
     /// ```
     ///
+    /// Oracle writes several label columns `FOR (k1, k2)` and labels as
+    /// constant expressions (`a AS 1`, `a AS DATE '2024-01-01'`,
+    /// `(a, b) AS ('x', 1)`); other dialects write a label as an identifier,
+    /// held as `Expr::Identifier`.
     Unpivot {
         table: Box<TableFactor>,
         value: Expr,
-        name: Ident,
-        columns: Vec<ExprWithAlias>,
+        names: Vec<Ident>,
+        columns: Vec<UnpivotInEntry>,
         null_inclusion: Option<NullInclusion>,
         alias: Option<TableAlias>,
     },
@@ -3107,7 +3202,7 @@ impl fmt::Display for TableFactor {
                 table,
                 null_inclusion,
                 value,
-                name,
+                names,
                 columns,
                 alias,
             } => {
@@ -3115,13 +3210,13 @@ impl fmt::Display for TableFactor {
                 if let Some(null_inclusion) = null_inclusion {
                     write!(f, " {null_inclusion} ")?;
                 }
-                write!(
-                    f,
-                    "({} FOR {} IN ({}))",
-                    value,
-                    name,
-                    display_comma_separated(columns)
-                )?;
+                write!(f, "({value} FOR ")?;
+                if names.len() == 1 {
+                    write!(f, "{}", names[0])?;
+                } else {
+                    write!(f, "({})", display_comma_separated(names))?;
+                }
+                write!(f, " IN ({}))", display_comma_separated(columns))?;
                 if let Some(alias) = alias {
                     write!(f, " AS {alias}")?;
                 }
@@ -4091,10 +4186,6 @@ pub struct Top {
     /// MSSQL only.
     pub percent: bool,
     pub quantity: Option<TopQuantity>,
-    /// Synergy/Trifox `SKIP n`, semantically equivalent to `OFFSET n`.
-    pub skip: Option<TopQuantity>,
-    /// Preserve whether `SKIP` appeared before `TOP` for lossless formatting.
-    pub skip_before_top: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
@@ -4107,25 +4198,8 @@ pub enum TopQuantity {
     Constant(u64),
 }
 
-impl Top {
-    pub(crate) fn empty() -> Self {
-        Self {
-            with_ties: false,
-            percent: false,
-            quantity: None,
-            skip: None,
-            skip_before_top: false,
-        }
-    }
-}
-
 impl fmt::Display for Top {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        if self.skip_before_top {
-            if let Some(skip) = &self.skip {
-                write!(f, "SKIP {skip} ")?;
-            }
-        }
         let extension = if self.with_ties { " WITH TIES" } else { "" };
         if let Some(ref quantity) = self.quantity {
             let percent = if self.percent { " PERCENT" } else { "" };
@@ -4135,25 +4209,8 @@ impl fmt::Display for Top {
                     write!(f, "TOP {quantity}{percent}{extension}")
                 }
             }
-        } else if self.skip.is_none() {
-            write!(f, "TOP{extension}")
         } else {
-            Ok(())
-        }?;
-        if !self.skip_before_top {
-            if let Some(skip) = &self.skip {
-                write!(f, " SKIP {skip}")?;
-            }
-        }
-        Ok(())
-    }
-}
-
-impl fmt::Display for TopQuantity {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            TopQuantity::Expr(quantity) => write!(f, "({quantity})"),
-            TopQuantity::Constant(quantity) => write!(f, "{quantity}"),
+            write!(f, "TOP{extension}")
         }
     }
 }
@@ -4189,20 +4246,18 @@ impl fmt::Display for Values {
     }
 }
 
+/// SQL's `SELECT ... INTO [TEMPORARY | UNLOGGED] [TABLE] name`, which
+/// creates the table `name` from the query's rows. A procedural `INTO`, which
+/// stores the rows in variables, is not one: it is the
+/// [`crate::ast::PlStatementInto`] around the query.
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub struct SelectInto {
-    pub bulk_collect: bool,
     pub temporary: bool,
     pub unlogged: bool,
     pub table: bool,
-    /// PL/pgSQL STRICT modifier: `SELECT ... INTO STRICT var ...`
-    pub strict: bool,
     pub name: ObjectName,
-    /// Additional PL/pgSQL variable targets for:
-    /// `SELECT ... INTO var1, var2, ...`
-    pub additional_targets: Vec<ObjectName>,
 }
 
 impl fmt::Display for SelectInto {
@@ -4210,20 +4265,7 @@ impl fmt::Display for SelectInto {
         let temporary = if self.temporary { " TEMPORARY" } else { "" };
         let unlogged = if self.unlogged { " UNLOGGED" } else { "" };
         let table = if self.table { " TABLE" } else { "" };
-        let strict = if self.strict { " STRICT" } else { "" };
-
-        if self.bulk_collect {
-            write!(f, "BULK COLLECT ")?;
-        }
-        write!(
-            f,
-            "INTO{}{}{}{} {}",
-            temporary, unlogged, table, strict, self.name
-        )?;
-        for target in &self.additional_targets {
-            write!(f, ", {target}")?;
-        }
-        Ok(())
+        write!(f, "INTO{temporary}{unlogged}{table} {}", self.name)
     }
 }
 
