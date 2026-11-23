@@ -40,7 +40,7 @@ fn custom_prefix_parser() -> Result<(), ParserError> {
         }
 
         fn parse_prefix(&self, parser: &Parser) -> Option<Result<Expr, ParserError>> {
-            if parser.consume_token(&Token::Number("1".to_string(), false)) {
+            if parser.consume_token(&Token::Number("1".into(), false)) {
                 Some(Ok(Expr::Value(Value::Null.with_empty_span())))
             } else {
                 None

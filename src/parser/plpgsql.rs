@@ -34,7 +34,8 @@ use crate::{
         ForLoopVariant, FunctionArguments, FunctionBehavior, FunctionCalledOnNull,
         FunctionParallel, Ident, ObjectName, PlIntoTargets, PlpgsqlAssert, Query,
         ReturnStatementValue, RoutineAttribute, SelectInto, SetExpr, SqlPsmAssignment,
-        SqlPsmDataType, SqlPsmQueryAssignment, Statement, Value, ValueWithSpan,
+        SqlPsmDataType, SqlPsmQueryAssignment, Statement, Subscript, SubscriptDelimiter, Value,
+        ValueWithSpan,
     },
     dialect::Precedence,
     keywords::Keyword,
@@ -47,7 +48,9 @@ type CaseWhenArms = (Vec<ConditionalStatementBlock>, Vec<Option<Vec<Expr>>>);
 
 /// Whether `target` names something a PL/SQL `INTO` can store in: a
 /// variable or bind, a field of one, an element of a collection
-/// (`c(i)`, `r.c(i)`) and a field of an element (`c(i).f`).
+/// (`c(i)`, `r.c(i)`), an element of a collection of collections
+/// (`m(i)(j)`, which only an Oracle PL/SQL unit reads) and a field of an
+/// element (`c(i).f`, `rr(i)(j).f`).
 fn is_plsql_into_target(target: &Expr) -> bool {
     match target {
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
@@ -64,9 +67,16 @@ fn is_plsql_into_target(target: &Expr) -> bool {
         }
         Expr::CompoundFieldAccess { root, access_chain } => {
             is_plsql_into_target(root)
-                && access_chain
-                    .iter()
-                    .all(|access| matches!(access, AccessExpr::Dot(Expr::Identifier(_))))
+                && access_chain.iter().all(|access| {
+                    matches!(
+                        access,
+                        AccessExpr::Dot(Expr::Identifier(_))
+                            | AccessExpr::Subscript(Subscript::Index {
+                                delimiter: SubscriptDelimiter::Parentheses,
+                                ..
+                            })
+                    )
+                })
         }
         _ => false,
     }

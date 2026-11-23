@@ -381,7 +381,7 @@ impl Parser<'_> {
             }
             BorrowedToken::Word(word) => word.value.to_string(),
             BorrowedToken::SingleQuotedString(text) => text.to_string(),
-            BorrowedToken::Number(digits, _) => digits.clone(),
+            BorrowedToken::Number(digits, _) => digits.to_string(),
             token => token.to_string(),
         }
     }

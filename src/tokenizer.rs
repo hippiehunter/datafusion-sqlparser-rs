@@ -56,8 +56,10 @@ pub enum BorrowedToken<'a> {
     EOF,
     /// A keyword (like SELECT) or an optionally quoted SQL identifier
     Word(Word<'a>),
-    /// An unsigned numeric literal
-    Number(String, bool),
+    /// An unsigned numeric literal exactly as written, borrowed from the
+    /// source, and whether it is a long (`BIGINT`) literal. No supported
+    /// dialect writes a long literal, so the tokenizer never sets the flag.
+    Number(Cow<'a, str>, bool),
     /// A character that could not be tokenized
     Char(char),
     /// Single quoted string: i.e: 'string'
@@ -73,6 +75,8 @@ pub enum BorrowedToken<'a> {
     NationalStringLiteral(String),
     /// Alternative quoted string: i.e: q'[string]'
     AlternativeQuotedString(AlternativeQuotedString),
+    /// National alternative quoted string: i.e: nq'[string]'
+    NationalAlternativeQuotedString(AlternativeQuotedString),
     /// "escaped" string literal, which are an extension to the SQL standard: i.e: e'first \n second' or E 'first \n second'
     EscapedStringLiteral(String),
     /// Unicode string literal: i.e: U&'first \000A second'
@@ -273,6 +277,7 @@ impl<'a> fmt::Display for BorrowedToken<'a> {
             BorrowedToken::DollarQuotedString(ref s) => write!(f, "{s}"),
             BorrowedToken::NationalStringLiteral(ref s) => write!(f, "N'{s}'"),
             BorrowedToken::AlternativeQuotedString(ref s) => write!(f, "{s}"),
+            BorrowedToken::NationalAlternativeQuotedString(ref s) => write!(f, "N{s}"),
             BorrowedToken::EscapedStringLiteral(ref s) => write!(f, "E'{s}'"),
             BorrowedToken::UnicodeStringLiteral(ref s) => write!(f, "U&'{s}'"),
             BorrowedToken::HexStringLiteral(ref s) => write!(f, "X'{s}'"),
@@ -374,7 +379,7 @@ impl<'a> BorrowedToken<'a> {
                 quote_style: w.quote_style,
                 keyword: w.keyword,
             }),
-            BorrowedToken::Number(n, l) => BorrowedToken::Number(n, l),
+            BorrowedToken::Number(n, l) => BorrowedToken::Number(Cow::Owned(n.into_owned()), l),
             BorrowedToken::Char(c) => BorrowedToken::Char(c),
             BorrowedToken::SingleQuotedString(s) => {
                 BorrowedToken::SingleQuotedString(Cow::Owned(s.into_owned()))
@@ -386,6 +391,9 @@ impl<'a> BorrowedToken<'a> {
             }
             BorrowedToken::NationalStringLiteral(s) => BorrowedToken::NationalStringLiteral(s),
             BorrowedToken::AlternativeQuotedString(s) => BorrowedToken::AlternativeQuotedString(s),
+            BorrowedToken::NationalAlternativeQuotedString(s) => {
+                BorrowedToken::NationalAlternativeQuotedString(s)
+            }
             BorrowedToken::EscapedStringLiteral(s) => BorrowedToken::EscapedStringLiteral(s),
             BorrowedToken::UnicodeStringLiteral(s) => BorrowedToken::UnicodeStringLiteral(s),
             BorrowedToken::HexStringLiteral(s) => BorrowedToken::HexStringLiteral(s),
@@ -595,7 +603,7 @@ pub enum Whitespace<'a> {
 /// Oracle gives such a comment meaning, so the tokenizer keeps it even when it
 /// drops the surrounding whitespace: a statement's hints are part of what the
 /// statement says, not commentary on it.
-pub(crate) fn is_optimizer_hint(trivia: &Whitespace<'_>) -> bool {
+pub fn is_optimizer_hint(trivia: &Whitespace<'_>) -> bool {
     matches!(trivia, Whitespace::MultiLineComment(comment) if comment.starts_with('+'))
 }
 
@@ -944,6 +952,44 @@ impl State<'_> {
     }
 }
 
+impl<'a> State<'a> {
+    /// The source text from byte `start` up to the current position.
+    fn written_since(&self, start: usize) -> &'a str {
+        &self.source[start..self.byte_pos]
+    }
+}
+
+/// What scanning a number needs to know of the token scanned before it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviousToken {
+    Word,
+    Period,
+    /// Any other token, trivia included, or none at the start of the text.
+    Other,
+}
+
+impl PreviousToken {
+    fn of(token: &BorrowedToken<'_>) -> Self {
+        match token {
+            BorrowedToken::Word(_) => Self::Word,
+            BorrowedToken::Period => Self::Period,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Whether the tokens [`Tokenizer::visit_parser_tokens`] visited are the
+/// parser's whole input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParserTokenStream {
+    /// The visited tokens are what the parser reads.
+    Complete,
+    /// The text holds a `COPY` keyword. A `COPY` statement's inline payload
+    /// is read from tabs, newlines and spaces, so the parser reads the full
+    /// stream of [`Tokenizer::tokenize_with_location`] instead.
+    WhitespaceSignificant,
+}
+
 /// Settings for tokenizing a quoted string literal.
 struct TokenizeQuotedStringSettings {
     /// The character used to quote the string.
@@ -1071,46 +1117,73 @@ impl<'a> Tokenizer<'a> {
         &mut self,
         buf: &mut Vec<TokenWithSpan<'a>>,
     ) -> Result<(), TokenizerError> {
-        self.tokenize_with_location_into_buf_internal(buf, false)
+        self.visit_tokens(false, |token| buf.push(token))
     }
 
-    /// Tokenize for the SQL parser, omitting trivia that the grammar normally
-    /// skips. COPY statements retain the full token stream because their
-    /// inline payload parser consumes tabs, newlines, and spaces as data.
+    /// Tokenize for the SQL parser: the tokens of
+    /// [`Self::visit_parser_tokens`], or, for a text holding a `COPY`
+    /// statement, the full token stream, because its inline payload parser
+    /// consumes tabs, newlines, and spaces as data.
     ///
-    /// An optimizer hint is never trivia — it is retained by
-    /// [`Self::tokenize_with_location_into_buf_internal`] even when the rest of
-    /// the whitespace is dropped. The returned flag reports whether the stream
-    /// holds any whitespace token at all, because the parser's token cursor
-    /// takes a no-whitespace fast path when it does not.
-    pub(crate) fn tokenize_for_parser(
+    /// The returned flag reports whether the stream holds any whitespace
+    /// token at all (an optimizer hint is one), because the parser's token
+    /// cursor takes a no-whitespace fast path when it does not.
+    pub fn tokenize_for_parser(
         &mut self,
     ) -> Result<(Vec<TokenWithSpan<'a>>, bool), TokenizerError> {
         let mut tokens = Vec::new();
-        self.tokenize_with_location_into_buf_internal(&mut tokens, true)?;
-
-        let mut has_copy = false;
         let mut includes_whitespace = false;
-        for token in &tokens {
-            match &token.token {
-                BorrowedToken::Word(word) if word.keyword == Keyword::COPY => has_copy = true,
-                BorrowedToken::Whitespace(_) => includes_whitespace = true,
-                _ => {}
+        let stream = self.visit_parser_tokens(|token| {
+            includes_whitespace |= matches!(token.token, BorrowedToken::Whitespace(_));
+            tokens.push(token);
+        })?;
+        match stream {
+            ParserTokenStream::Complete => Ok((tokens, includes_whitespace)),
+            ParserTokenStream::WhitespaceSignificant => {
+                tokens.clear();
+                self.visit_tokens(false, |token| tokens.push(token))?;
+                Ok((tokens, true))
             }
         }
-        if has_copy {
-            tokens.clear();
-            self.tokenize_with_location_into_buf_internal(&mut tokens, false)?;
-            return Ok((tokens, true));
-        }
-
-        Ok((tokens, includes_whitespace))
     }
 
-    fn tokenize_with_location_into_buf_internal(
+    /// Visit, in order and without collecting them, the tokens the parser
+    /// reads for this text: every token except whitespace and comments, an
+    /// optimizer hint ([`is_optimizer_hint`]) excepted, which is kept. Each
+    /// token carries its span in the source, which for a literal is the span
+    /// of the [`ValueWithSpan`](crate::ast::ValueWithSpan) the parser makes of
+    /// it. A number's text and a string without escapes borrow the source.
+    ///
+    /// Scanning stops at the first error, the one
+    /// [`Self::tokenize_with_location`] and [`Self::tokenize_for_parser`]
+    /// report for the same text; the tokens before it have been visited.
+    ///
+    /// The result says whether the visited tokens are the parser's whole
+    /// input ([`ParserTokenStream`]). They are the tokens
+    /// [`Parser::try_with_sql`](crate::parser::Parser::try_with_sql) reads
+    /// when this tokenizer has the parser's `unescape` and
+    /// `bracket_quoted_identifiers` options.
+    pub fn visit_parser_tokens(
         &self,
-        buf: &mut Vec<TokenWithSpan<'a>>,
-        skip_whitespace: bool,
+        mut f: impl FnMut(TokenWithSpan<'a>),
+    ) -> Result<ParserTokenStream, TokenizerError> {
+        let mut stream = ParserTokenStream::Complete;
+        self.visit_tokens(true, |token| {
+            if matches!(&token.token, BorrowedToken::Word(word) if word.keyword == Keyword::COPY) {
+                stream = ParserTokenStream::WhitespaceSignificant;
+            }
+            f(token);
+        })?;
+        Ok(stream)
+    }
+
+    /// Scan the text, handing each token with its span to `f`. With
+    /// `skip_trivia`, whitespace and comments other than optimizer hints are
+    /// scanned but not handed on; what a token scans as never depends on it.
+    fn visit_tokens(
+        &self,
+        skip_trivia: bool,
+        mut f: impl FnMut(TokenWithSpan<'a>),
     ) -> Result<(), TokenizerError> {
         let mut state = State {
             peekable: self.query.chars().peekable(),
@@ -1121,36 +1194,24 @@ impl<'a> Tokenizer<'a> {
         };
 
         let mut location = state.location();
-        let whitespace = BorrowedToken::Whitespace(Whitespace::Space);
-        let mut skipped_whitespace = false;
+        let mut previous = PreviousToken::Other;
         let mut after_storage_size_keyword = false;
-        loop {
-            let previous = if skipped_whitespace {
-                Some(&whitespace)
-            } else {
-                buf.last().map(|token| &token.token)
-            };
-            let Some(token) =
-                self.next_token(&mut state, previous, after_storage_size_keyword)?
-            else {
-                break;
-            };
+        while let Some(token) = self.next_token(&mut state, previous, after_storage_size_keyword)? {
             let span = location.span_to(state.location());
             location = state.location();
+            previous = PreviousToken::of(&token);
             if !matches!(token, BorrowedToken::Whitespace(_)) {
                 after_storage_size_keyword = matches!(&token, BorrowedToken::Word(word)
                     if word.quote_style.is_none()
                         && matches!(word.keyword, Keyword::SIZE | Keyword::MAXSIZE));
             }
 
-            if skip_whitespace
+            if skip_trivia
                 && matches!(&token, BorrowedToken::Whitespace(trivia) if !is_optimizer_hint(trivia))
             {
-                skipped_whitespace = true;
                 continue;
             }
-            skipped_whitespace = false;
-            buf.push(TokenWithSpan { token, span });
+            f(TokenWithSpan { token, span });
         }
         Ok(())
     }
@@ -1170,29 +1231,24 @@ impl<'a> Tokenizer<'a> {
 
         // TODO: implement parsing of exponent here
         if word.chars().all(|x| x.is_ascii_digit() || x == '.') {
-            let mut inner_state = State {
-                peekable: word.chars().peekable(),
-                source: word,
-                line: 0,
-                col: 0,
-                byte_pos: 0,
-            };
-            let mut s = peeking_take_while(&mut inner_state, |ch| matches!(ch, '0'..='9' | '.'));
-            let s2 = peeking_take_while(chars, |ch| matches!(ch, '0'..='9' | '.'));
-            s += s2.as_str();
-            return Ok(Some(Token::Number(s, false)));
+            peeking_take_while_ref(chars, |ch| matches!(ch, '0'..='9' | '.'));
+            return Ok(Some(BorrowedToken::Number(
+                Cow::Borrowed(chars.written_since(first_char_byte_pos)),
+                false,
+            )));
         }
 
         Ok(Some(BorrowedToken::make_word_borrowed(word, None)))
     }
 
-    /// Get the next token or return None. `after_storage_size_keyword` is
-    /// whether the last token other than whitespace is an unquoted `SIZE` or
-    /// `MAXSIZE`, after which a number may carry a unit (`SIZE 4G`).
+    /// Get the next token or return None. `prev_token` is the kind of the
+    /// token scanned before it, trivia included. `after_storage_size_keyword`
+    /// is whether the last token other than whitespace is an unquoted `SIZE`
+    /// or `MAXSIZE`, after which a number may carry a unit (`SIZE 4G`).
     fn next_token(
         &self,
         chars: &mut State<'a>,
-        prev_token: Option<&BorrowedToken<'a>>,
+        prev_token: PreviousToken,
         after_storage_size_keyword: bool,
     ) -> Result<Option<BorrowedToken<'a>>, TokenizerError> {
         match chars.peek() {
@@ -1226,7 +1282,17 @@ impl<'a> Tokenizer<'a> {
                 }
                 // Some dialects use lower case n for national string literal
                 n @ 'N' | n @ 'n' => {
+                    let starting_loc = chars.location();
                     chars.next(); // consume, to check the next char
+                    // nq'[...]' - Oracle's national alternative quoting
+                    if self.features.supports_alternative_quoted_string_literal
+                        && matches!(chars.peek(), Some('q' | 'Q'))
+                        && chars.peek_nth(1) == Some('\'')
+                    {
+                        chars.next(); // consume the q
+                        let value = self.tokenize_alternative_quoted_string(starting_loc, chars)?;
+                        return Ok(Some(Token::NationalAlternativeQuotedString(value)));
+                    }
                     match chars.peek() {
                         Some('\'') => {
                             // N'...' - a <national character string literal>
@@ -1438,7 +1504,7 @@ impl<'a> Tokenizer<'a> {
                     // if the prev token is not a word, then this is not a valid sql
                     // word or number.
                     if ch == '.' && chars.peek_nth(1) == Some('_') {
-                        if let Some(&BorrowedToken::Word(_)) = prev_token {
+                        if prev_token == PreviousToken::Word {
                             chars.next();
                             return Ok(Some(Token::Period));
                         }
@@ -1460,6 +1526,9 @@ impl<'a> Tokenizer<'a> {
                     // (`trailing junk after numeric literal at or near
                     // "1__000"`).
                     let literal_start = chars.location();
+                    // The token's text is the source from here to wherever
+                    // the literal ends, an `L` suffix excluded.
+                    let literal_start_byte = chars.byte_pos;
 
                     // Some dialects support underscore as number separator
                     // There can only be one at a time and it must be followed by another digit
@@ -1469,18 +1538,18 @@ impl<'a> Tokenizer<'a> {
                             && next_char.is_some_and(|next_ch| next_ch.is_ascii_hexdigit())
                     };
 
-                    let mut s = peeking_next_take_while(chars, |ch, next_ch| {
+                    peeking_take_while_next_ref(chars, |ch, next_ch| {
                         ch.is_ascii_digit() || is_number_separator(ch, next_ch)
                     });
 
                     // PostgreSQL non-decimal integer literals: `0x`/`0o`/`0b`
                     // followed by digits of the matching radix, optionally
                     // separated by single underscores.
-                    if s == "0"
+                    if chars.written_since(literal_start_byte) == "0"
                         && self.features.supports_radix_numeric_literals
                         && matches!(chars.peek(), Some('x' | 'X' | 'o' | 'O' | 'b' | 'B'))
                     {
-                        let Some(literal) = tokenize_radix_integer(chars) else {
+                        if !tokenize_radix_integer(chars) {
                             // A prefix with no digit after it (`0x`, `0o_`)
                             // is an invalid integer of its radix; a prefix
                             // running into other characters (`0o8`, `0x__1`)
@@ -1501,8 +1570,7 @@ impl<'a> Tokenizer<'a> {
                                 }
                             };
                             return self.tokenizer_error(literal_start, message);
-                        };
-                        s += literal.as_str();
+                        }
                         if self.features.requires_numeric_literal_delimiter {
                             match chars.peek().copied() {
                                 Some(next) if self.dialect.is_identifier_part(next) => {
@@ -1522,11 +1590,14 @@ impl<'a> Tokenizer<'a> {
                                 _ => {}
                             }
                         }
-                        return Ok(Some(Token::Number(s, false)));
+                        return Ok(Some(BorrowedToken::Number(
+                            Cow::Borrowed(chars.written_since(literal_start_byte)),
+                            false,
+                        )));
                     }
 
                     // match binary literal that starts with 0x
-                    if s == "0"
+                    if chars.written_since(literal_start_byte) == "0"
                         && chars.peek() == Some(&'x')
                         && !self.features.supports_radix_numeric_literals
                     {
@@ -1542,9 +1613,11 @@ impl<'a> Tokenizer<'a> {
                         if chars.peek_nth(1) == Some('.') {
                             // `..` follows digits — return the digits as a number;
                             // the `..` will be tokenized as DoubleDot on the next call.
-                            return Ok(Some(Token::Number(s, false)));
+                            return Ok(Some(BorrowedToken::Number(
+                                Cow::Borrowed(chars.written_since(literal_start_byte)),
+                                false,
+                            )));
                         }
-                        s.push('.');
                         chars.next();
                     }
 
@@ -1553,24 +1626,26 @@ impl<'a> Tokenizer<'a> {
                     // If so, what follows is definitely not part of a decimal number and
                     // we should yield the dot as a dedicated token so compound identifiers
                     // starting with digits can be parsed correctly.
-                    if s == "." && self.features.supports_numeric_prefix {
-                        if let Some(&BorrowedToken::Word(_)) = prev_token {
-                            return Ok(Some(Token::Period));
-                        }
+                    if chars.written_since(literal_start_byte) == "."
+                        && self.features.supports_numeric_prefix
+                        && prev_token == PreviousToken::Word
+                    {
+                        return Ok(Some(Token::Period));
                     }
 
                     // Consume fractional digits.
-                    s += &peeking_next_take_while(chars, |ch, next_ch| {
+                    peeking_take_while_next_ref(chars, |ch, next_ch| {
                         ch.is_ascii_digit() || is_number_separator(ch, next_ch)
                     });
 
                     // No fraction -> Token::Period
-                    if s == "." {
+                    if chars.written_since(literal_start_byte) == "." {
                         return Ok(Some(Token::Period));
                     }
 
                     // Parse exponent as number
                     let mut saw_exponent_prefix = false;
+                    let mut has_exponent = false;
                     if chars.peek() == Some(&'e') || chars.peek() == Some(&'E') {
                         // Validate exponent pattern e[+-]?\d using peek_nth before advancing
                         let (has_sign, digit_pos) = match chars.peek_nth(1) {
@@ -1582,16 +1657,15 @@ impl<'a> Tokenizer<'a> {
                             .is_some_and(|c| c.is_ascii_digit());
 
                         if is_exponent {
-                            // Pattern validated, now consume and build exponent
-                            let mut exponent_part = String::new();
-                            exponent_part.push(chars.next().unwrap()); // 'e' or 'E'
+                            // Pattern validated, now consume the exponent
+                            chars.next(); // 'e' or 'E'
                             if has_sign {
-                                exponent_part.push(chars.next().unwrap()); // '+' or '-'
+                                chars.next(); // '+' or '-'
                             }
-                            exponent_part += &peeking_next_take_while(chars, |ch, next_ch| {
+                            peeking_take_while_next_ref(chars, |ch, next_ch| {
                                 ch.is_ascii_digit() || is_number_separator(ch, next_ch)
                             });
-                            s += exponent_part.as_str();
+                            has_exponent = true;
                         }
                         // Track that we saw 'e'/'E' even if it wasn't a valid exponent,
                         // to prevent supports_numeric_prefix from consuming it
@@ -1605,22 +1679,30 @@ impl<'a> Tokenizer<'a> {
                         if !saw_exponent_prefix {
                             // If it is not a number with an exponent, it may be
                             // an identifier starting with digits.
-                            let word =
-                                peeking_take_while(chars, |ch| self.dialect.is_identifier_part(ch));
+                            let word = peeking_take_while_ref(chars, |ch| {
+                                self.dialect.is_identifier_part(ch)
+                            });
 
                             if !word.is_empty() {
-                                s += word.as_str();
-                                return Ok(Some(Token::make_word(s.as_str(), None)));
+                                return Ok(Some(BorrowedToken::make_word_borrowed(
+                                    chars.written_since(literal_start_byte),
+                                    None,
+                                )));
                             }
-                        } else if matches!(prev_token, Some(&BorrowedToken::Period)) {
+                        } else if prev_token == PreviousToken::Period {
                             // If the previous token was a period, thus not belonging to a number,
                             // the value we have is part of an identifier.
-                            return Ok(Some(Token::make_word(s.as_str(), None)));
+                            return Ok(Some(BorrowedToken::make_word_borrowed(
+                                chars.written_since(literal_start_byte),
+                                None,
+                            )));
                         }
                     }
 
                     if self.features.supports_numeric_literal_underscores
-                        && !numeric_literal_underscores_are_valid(&s)
+                        && !numeric_literal_underscores_are_valid(
+                            chars.written_since(literal_start_byte),
+                        )
                     {
                         return self.tokenizer_error(
                             literal_start,
@@ -1628,15 +1710,20 @@ impl<'a> Tokenizer<'a> {
                         );
                     }
 
-                    // Only an identifier *start* character is trailing junk.
-                    // `$` continues an identifier but cannot begin one, so it
-                    // opens a dollar-quoted string instead: `0$tag$$tag$1` is
-                    // three tokens in PostgreSQL, not a malformed literal.
+                    // PostgreSQL's scanner takes the longest match, and a
+                    // numeral followed by an identifier is trailing junk. An
+                    // identifier begins at an identifier *start* character:
+                    // `$` continues an identifier but cannot begin one, so
+                    // after plain digits it opens a dollar-quoted string
+                    // instead (`0$tag$$tag$1` is three tokens). After an
+                    // exponent the identifier is the one that begins at the
+                    // `e`, so any identifier character continues it: `1e5$`
+                    // is `1` and the identifier `e5$`, trailing junk.
                     if self.features.requires_numeric_literal_delimiter
-                        && chars
-                            .peek()
-                            .copied()
-                            .is_some_and(|next| self.dialect.is_identifier_start(next))
+                        && chars.peek().copied().is_some_and(|next| {
+                            self.dialect.is_identifier_start(next)
+                                || (has_exponent && self.dialect.is_identifier_part(next))
+                        })
                     {
                         // The size of a datafile is the one place a number
                         // carries a unit: right after `SIZE` or `MAXSIZE`,
@@ -1675,18 +1762,16 @@ impl<'a> Tokenizer<'a> {
                     if self.dialect.is::<OracleDialect>()
                         && matches!(chars.peek(), Some('f' | 'F' | 'd' | 'D'))
                     {
-                        if let Some(suffix) = chars.next() {
-                            s.push(suffix);
-                        }
+                        chars.next();
                     }
 
-                    let long = if chars.peek() == Some(&'L') {
-                        chars.next();
-                        true
-                    } else {
-                        false
-                    };
-                    Ok(Some(Token::Number(s, long)))
+                    // An `L` after the digits is not part of the numeral:
+                    // Oracle 23ai reads `SELECT 1L FROM dual` as `1` named
+                    // `L`, and PostgreSQL refuses it as trailing junk above.
+                    Ok(Some(BorrowedToken::Number(
+                        Cow::Borrowed(chars.written_since(literal_start_byte)),
+                        false,
+                    )))
                 }
                 // punctuation
                 '(' => self.consume_and_return(chars, Token::LParen),
@@ -2220,15 +2305,15 @@ impl<'a> Tokenizer<'a> {
         {
             let parameter_start = chars.byte_pos;
             peeking_take_while_ref(chars, |ch| ch.is_ascii_digit());
+            // PostgreSQL refuses a parameter that runs into an identifier at
+            // the parameter's start (`trailing junk after parameter at or
+            // near "$1a"`).
             if chars
                 .peek()
                 .copied()
                 .is_some_and(|next| self.dialect.is_identifier_start(next))
             {
-                return self.tokenizer_error(
-                    chars.location(),
-                    "Invalid character after positional parameter",
-                );
+                return self.tokenizer_error(starting_loc, "trailing junk after parameter");
             }
             let parameter =
                 self.safe_slice(chars.source, parameter_start, chars.byte_pos, starting_loc)?;
@@ -3370,16 +3455,18 @@ pub(crate) fn operator_run_length(prefix: &str, trailing: &str) -> usize {
 /// located at the literal's start.
 const TRAILING_JUNK_AFTER_NUMERIC_LITERAL: &str = "trailing junk after numeric literal";
 
-/// Tokenize the radix marker and digits of a PostgreSQL non-decimal integer
-/// literal, positioned just after the leading `0`. Returns `None` (consuming
-/// nothing) when what follows is not such a literal.
-fn tokenize_radix_integer(chars: &mut State<'_>) -> Option<String> {
-    let radix = chars.peek().copied()?;
+/// Consume the radix marker and digits of a PostgreSQL non-decimal integer
+/// literal, positioned just after the leading `0`. Returns whether it did;
+/// nothing is consumed when what follows is not such a literal.
+fn tokenize_radix_integer(chars: &mut State<'_>) -> bool {
+    let Some(radix) = chars.peek().copied() else {
+        return false;
+    };
     let is_digit: fn(char) -> bool = match radix {
         'x' | 'X' => |c: char| c.is_ascii_hexdigit(),
         'o' | 'O' => |c: char| c.is_digit(8),
         'b' | 'B' => |c: char| c.is_digit(2),
-        _ => return None,
+        _ => return false,
     };
     let starts_digits = match chars.peek_nth(1) {
         Some('_') => chars.peek_nth(2).is_some_and(is_digit),
@@ -3387,15 +3474,13 @@ fn tokenize_radix_integer(chars: &mut State<'_>) -> Option<String> {
         None => false,
     };
     if !starts_digits {
-        return None;
+        return false;
     }
-    let mut literal = String::new();
-    literal.push(radix);
     chars.next();
-    literal += &peeking_next_take_while(chars, |ch, next_ch| {
+    peeking_take_while_next_ref(chars, |ch, next_ch| {
         is_digit(ch) || (ch == '_' && next_ch.is_some_and(is_digit))
     });
-    Some(literal)
+    true
 }
 
 fn numeric_literal_underscores_are_valid(literal: &str) -> bool {
@@ -4023,7 +4108,7 @@ mod tests {
         let expected = vec![
             Token::make_keyword("SELECT"),
             Token::Whitespace(Whitespace::Space),
-            Token::Number("10_000".to_string(), false),
+            Token::Number("10_000".to_string().into(), false),
         ];
         compare(expected, tokens);
 
@@ -4047,8 +4132,7 @@ mod tests {
         }
     }
 
-    /// The numeric spellings PostgreSQL 18 accepts and refuses
-    /// (astrm/ora/LANE_S/s4_grammar_batch_pg): every accepted one is one
+    /// The numeric spellings PostgreSQL 18 accepts and refuses: every accepted one is one
     /// number token as written; every refused one is refused at the
     /// literal's start, except a second constant right after a radix
     /// integer (`0x1F.5`), refused at its `.`. Other dialects keep their own
@@ -4085,7 +4169,7 @@ mod tests {
                 vec![
                     Token::make_keyword("SELECT"),
                     Token::Whitespace(Whitespace::Space),
-                    Token::Number(literal.to_string(), false),
+                    Token::Number(literal.to_string().into(), false),
                 ],
                 tokens,
             );
@@ -4116,8 +4200,7 @@ mod tests {
             ("1x", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
             ("1e5x", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
             ("0x1Fg", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
-            // A size unit outside a datafile size (astrm/ora/LANE_PB5/
-            // 01_block_options 26).
+            // A size unit outside a datafile size.
             ("1G", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
             ("1K", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
             ("1.5M", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
@@ -4147,16 +4230,16 @@ mod tests {
         );
         compare(
             vec![
-                Token::Number("1.2".to_string(), false),
-                Token::Number(".3".to_string(), false),
+                Token::Number("1.2".to_string().into(), false),
+                Token::Number(".3".to_string().into(), false),
             ],
             Tokenizer::new(&dialect, "1.2.3").tokenize().unwrap(),
         );
         compare(
             vec![
-                Token::Number("1".to_string(), false),
+                Token::Number("1".to_string().into(), false),
                 Token::DoubleDot,
-                Token::Number("2".to_string(), false),
+                Token::Number("2".to_string().into(), false),
             ],
             Tokenizer::new(&dialect, "1..2").tokenize().unwrap(),
         );
@@ -4180,7 +4263,7 @@ mod tests {
             assert_eq!(
                 tokens[1..],
                 [
-                    Token::Number(number.to_string(), false),
+                    Token::Number(number.to_string().into(), false),
                     Token::make_word(unit, None),
                 ],
                 "{sql}"
@@ -4201,7 +4284,7 @@ mod tests {
         // SQL Server reads `1_000` as the number 1 aliased `_000`, as before.
         compare(
             vec![
-                Token::Number("1".to_string(), false),
+                Token::Number("1".to_string().into(), false),
                 Token::make_word("_000", None),
             ],
             Tokenizer::new(&MsSqlDialect {}, "1_000").tokenize().unwrap(),
@@ -4217,18 +4300,18 @@ mod tests {
         let expected = vec![
             Token::make_keyword("SELECT"),
             Token::Whitespace(Whitespace::Space),
-            Token::Number(String::from("1e10"), false),
+            Token::Number(Cow::from("1e10"), false),
             Token::Comma,
             Token::Whitespace(Whitespace::Space),
-            Token::Number(String::from("1e-10"), false),
+            Token::Number(Cow::from("1e-10"), false),
             Token::Comma,
             Token::Whitespace(Whitespace::Space),
-            Token::Number(String::from("1e+10"), false),
+            Token::Number(Cow::from("1e+10"), false),
             Token::Comma,
             Token::Whitespace(Whitespace::Space),
-            Token::Number(String::from("1e-10"), false),
+            Token::Number(Cow::from("1e-10"), false),
             Token::Minus,
-            Token::Number(String::from("10"), false),
+            Token::Number(Cow::from("10"), false),
         ];
 
         compare(expected, tokens);
@@ -4252,7 +4335,7 @@ mod tests {
             Token::Whitespace(Whitespace::Space),
             Token::make_word("sqrt", None),
             Token::LParen,
-            Token::Number(String::from("1"), false),
+            Token::Number(Cow::from("1"), false),
             Token::RParen,
         ];
 
@@ -4360,11 +4443,11 @@ mod tests {
             Token::Whitespace(Whitespace::Space),
             Token::Eq,
             Token::Whitespace(Whitespace::Space),
-            Token::Number(String::from("1"), false),
+            Token::Number(Cow::from("1"), false),
             Token::Whitespace(Whitespace::Space),
             Token::make_keyword("LIMIT"),
             Token::Whitespace(Whitespace::Space),
-            Token::Number(String::from("5"), false),
+            Token::Number(Cow::from("5"), false),
         ];
 
         compare(expected, tokens);
@@ -4393,7 +4476,7 @@ mod tests {
             Token::Whitespace(Whitespace::Space),
             Token::Eq,
             Token::Whitespace(Whitespace::Space),
-            Token::Number(String::from("1"), false),
+            Token::Number(Cow::from("1"), false),
         ];
 
         compare(expected, tokens);
@@ -4424,7 +4507,7 @@ mod tests {
             Token::Whitespace(Whitespace::Space),
             Token::Eq,
             Token::Whitespace(Whitespace::Space),
-            Token::Number(String::from("1"), false),
+            Token::Number(Cow::from("1"), false),
         ];
 
         compare(expected, tokens);
@@ -4737,35 +4820,35 @@ mod tests {
             (
                 String::from("0--this is a comment\n1"),
                 vec![
-                    Token::Number("0".to_string(), false),
+                    Token::Number("0".to_string().into(), false),
                     Token::Whitespace(Whitespace::SingleLineComment {
                         prefix: "--".to_string().into(),
                         comment: "this is a comment\n".to_string().into(),
                     }),
-                    Token::Number("1".to_string(), false),
+                    Token::Number("1".to_string().into(), false),
                 ],
             ),
             (
                 String::from("0--this is a comment\r1"),
                 vec![
-                    Token::Number("0".to_string(), false),
+                    Token::Number("0".to_string().into(), false),
                     Token::Whitespace(Whitespace::SingleLineComment {
                         prefix: "--".to_string().into(),
                         comment: "this is a comment\r".to_string().into(),
                     }),
-                    Token::Number("1".to_string(), false),
+                    Token::Number("1".to_string().into(), false),
                 ],
             ),
             (
                 String::from("0--this is a comment\r\n1"),
                 vec![
-                    Token::Number("0".to_string(), false),
+                    Token::Number("0".to_string().into(), false),
                     Token::Whitespace(Whitespace::SingleLineComment {
                         prefix: "--".to_string().into(),
                         comment: "this is a comment\r".to_string().into(),
                     }),
                     Token::Whitespace(Whitespace::Newline),
-                    Token::Number("1".to_string(), false),
+                    Token::Number("1".to_string().into(), false),
                 ],
             ),
         ];
@@ -4785,12 +4868,12 @@ mod tests {
         let dialect = PostgreSqlDialect {};
         let tokens = Tokenizer::new(&dialect, &sql).tokenize().unwrap();
         let expected = vec![
-            Token::Number("1".to_string(), false),
+            Token::Number("1".to_string().into(), false),
             Token::Whitespace(Whitespace::SingleLineComment {
                 prefix: "--".to_string().into(),
                 comment: "\r".to_string().into(),
             }),
-            Token::Number("0".to_string(), false),
+            Token::Number("0".to_string().into(), false),
         ];
         compare(expected, tokens);
     }
@@ -4815,11 +4898,11 @@ mod tests {
         let dialect = PostgreSqlDialect {};
         let tokens = Tokenizer::new(&dialect, &sql).tokenize().unwrap();
         let expected = vec![
-            Token::Number("0".to_string(), false),
+            Token::Number("0".to_string().into(), false),
             Token::Whitespace(Whitespace::MultiLineComment(
                 "multi-line\n* /comment".to_string().into(),
             )),
-            Token::Number("1".to_string(), false),
+            Token::Number("1".to_string().into(), false),
         ];
         compare(expected, tokens);
     }
@@ -4829,7 +4912,7 @@ mod tests {
         all_dialects_where(|d| d.supports_nested_comments()).tokenizes_to(
             "0/*multi-line\n* \n/* comment \n /*comment*/*/ */ /comment* /1",
             vec![
-                Token::Number("0".to_string(), false),
+                Token::Number("0".to_string().into(), false),
                 Token::Whitespace(Whitespace::MultiLineComment(
                     "multi-line\n* \n/* comment \n /*comment*/*/ ".into(),
                 )),
@@ -4843,18 +4926,18 @@ mod tests {
                 Token::Mul,
                 Token::Whitespace(Whitespace::Space),
                 Token::Div,
-                Token::Number("1".to_string(), false),
+                Token::Number("1".to_string().into(), false),
             ],
         );
 
         all_dialects_where(|d| d.supports_nested_comments()).tokenizes_to(
             "0/*multi-line\n* \n/* comment \n /*comment/**/ */ /comment*/*/1",
             vec![
-                Token::Number("0".to_string(), false),
+                Token::Number("0".to_string().into(), false),
                 Token::Whitespace(Whitespace::MultiLineComment(
                     "multi-line\n* \n/* comment \n /*comment/**/ */ /comment*/".into(),
                 )),
-                Token::Number("1".to_string(), false),
+                Token::Number("1".to_string().into(), false),
             ],
         );
 
@@ -4863,11 +4946,11 @@ mod tests {
             vec![
                 Token::make_keyword("SELECT"),
                 Token::Whitespace(Whitespace::Space),
-                Token::Number("1".to_string(), false),
+                Token::Number("1".to_string().into(), false),
                 Token::Whitespace(Whitespace::MultiLineComment(
                     " a /* b */ c ".to_string().into(),
                 )),
-                Token::Number("0".to_string(), false),
+                Token::Number("0".to_string().into(), false),
             ],
         );
     }
@@ -4879,9 +4962,9 @@ mod tests {
             vec![
                 Token::make_keyword("select"),
                 Token::Whitespace(Whitespace::Space),
-                Token::Number("1".to_string(), false),
+                Token::Number("1".to_string().into(), false),
                 Token::Whitespace(Whitespace::MultiLineComment("/**/".to_string().into())),
-                Token::Number("0".to_string(), false),
+                Token::Number("0".to_string().into(), false),
             ],
         );
     }
@@ -4893,13 +4976,13 @@ mod tests {
             vec![
                 Token::make_keyword("SELECT"),
                 Token::Whitespace(Whitespace::Space),
-                Token::Number("1".to_string(), false),
+                Token::Number("1".to_string().into(), false),
                 Token::Whitespace(Whitespace::MultiLineComment(
                     "/* nested comment ".to_string().into(),
                 )),
                 Token::Mul,
                 Token::Div,
-                Token::Number("0".to_string(), false),
+                Token::Number("0".to_string().into(), false),
             ],
         );
     }
@@ -4979,7 +5062,7 @@ mod tests {
             Token::Whitespace(Whitespace::Space),
             Token::make_keyword("TOP"),
             Token::Whitespace(Whitespace::Space),
-            Token::Number(String::from("5"), false),
+            Token::Number(Cow::from("5"), false),
             Token::Whitespace(Whitespace::Space),
             Token::make_word("bar", Some('[')),
             Token::Whitespace(Whitespace::Space),
@@ -5093,7 +5176,7 @@ mod tests {
     #[test]
     fn tokenize_pg_operator_runs_ending_in_a_sign() {
         let dialect = PostgreSqlDialect {};
-        let number = |digits: &str| Token::Number(digits.to_string(), false);
+        let number = |digits: &str| Token::Number(digits.to_string().into(), false);
         let custom = |operator: &str| Token::CustomBinaryOperator(operator.to_string());
         for (sql, operator) in [
             ("2^-3", vec![custom("^-")]),
@@ -5539,7 +5622,7 @@ mod tests {
             .tokenizes_to("123abc", vec![Token::make_word("123abc", None)]);
 
         all_dialects_where(|dialect| dialect.supports_numeric_prefix())
-            .tokenizes_to("12e34", vec![Token::Number("12e34".to_string(), false)]);
+            .tokenizes_to("12e34", vec![Token::Number("12e34".to_string().into(), false)]);
 
         all_dialects_where(|dialect| dialect.supports_numeric_prefix()).tokenizes_to(
             "t.12e34",

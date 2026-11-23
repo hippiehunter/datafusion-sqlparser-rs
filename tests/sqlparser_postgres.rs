@@ -2267,7 +2267,7 @@ fn copy_options(sql: &str, canonical: &str) -> Vec<CopyOption> {
 
 /// PostgreSQL's pre-9.0 option words read into the options their modern
 /// spelling names, in the order written (PostgreSQL 18 accepts each of
-/// these: astrm/ora/LANE_S/s4_copy_legacy_pg).
+/// these).
 #[test]
 fn parse_copy_before_v9_0() {
     let columns =
@@ -2378,8 +2378,8 @@ fn parse_copy_before_v9_0() {
     );
 }
 
-/// What PostgreSQL 18 refuses as a syntax error, at the word it reports
-/// (astrm/ora/LANE_S/s4_copy_legacy_pg): the Redshift options, the modern
+/// What PostgreSQL 18 refuses as a syntax error, at the word it reports:
+/// the Redshift options, the modern
 /// option names written unparenthesized, option values the old spelling
 /// does not take, OIDS, and the old spelling after the parenthesized one.
 #[test]
@@ -3656,7 +3656,8 @@ fn parse_array_index_expr() {
         &Expr::CompoundFieldAccess {
             root: Box::new(Expr::Identifier(Ident::new("foo"))),
             access_chain: vec![AccessExpr::Subscript(Subscript::Index {
-                index: num[0].clone()
+                index: num[0].clone(),
+                delimiter: SubscriptDelimiter::Brackets,
             })],
         },
         expr_from_projection(only(&select.projection)),
@@ -3669,10 +3670,12 @@ fn parse_array_index_expr() {
             root: Box::new(Expr::Identifier(Ident::new("foo"))),
             access_chain: vec![
                 AccessExpr::Subscript(Subscript::Index {
-                    index: num[0].clone()
+                    index: num[0].clone(),
+                    delimiter: SubscriptDelimiter::Brackets,
                 }),
                 AccessExpr::Subscript(Subscript::Index {
-                    index: num[0].clone()
+                    index: num[0].clone(),
+                    delimiter: SubscriptDelimiter::Brackets,
                 })
             ],
         },
@@ -3686,21 +3689,24 @@ fn parse_array_index_expr() {
             root: Box::new(Expr::Identifier(Ident::new("bar"))),
             access_chain: vec![
                 AccessExpr::Subscript(Subscript::Index {
-                    index: num[0].clone()
+                    index: num[0].clone(),
+                    delimiter: SubscriptDelimiter::Brackets,
                 }),
                 AccessExpr::Subscript(Subscript::Index {
                     index: Expr::Identifier(Ident {
                         value: "baz".to_string(),
                         quote_style: Some('"'),
                         span: Span::empty(),
-                    })
+                    }),
+                    delimiter: SubscriptDelimiter::Brackets,
                 }),
                 AccessExpr::Subscript(Subscript::Index {
                     index: Expr::Identifier(Ident {
                         value: "fooz".to_string(),
                         quote_style: Some('"'),
                         span: Span::empty(),
-                    })
+                    }),
+                    delimiter: SubscriptDelimiter::Brackets,
                 }),
             ],
         },
@@ -3731,10 +3737,12 @@ fn parse_array_index_expr() {
             }))),
             access_chain: vec![
                 AccessExpr::Subscript(Subscript::Index {
-                    index: num[1].clone()
+                    index: num[1].clone(),
+                    delimiter: SubscriptDelimiter::Brackets,
                 }),
                 AccessExpr::Subscript(Subscript::Index {
-                    index: num[2].clone()
+                    index: num[2].clone(),
+                    delimiter: SubscriptDelimiter::Brackets,
                 }),
             ],
         },
@@ -3759,12 +3767,14 @@ fn parse_array_subscript() {
             "(ARRAY[1, 2, 3, 4, 5, 6])[2]",
             Subscript::Index {
                 index: Expr::value(number("2")),
+                delimiter: SubscriptDelimiter::Brackets,
             },
         ),
         (
             "(ARRAY[1, 2, 3, 4, 5, 6])[foo]",
             Subscript::Index {
                 index: Expr::Identifier(Ident::new("foo")),
+                delimiter: SubscriptDelimiter::Brackets,
             },
         ),
         (
@@ -3859,6 +3869,7 @@ fn parse_array_multi_subscript() {
                 }),
                 AccessExpr::Subscript(Subscript::Index {
                     index: Expr::value(number("2")),
+                    delimiter: SubscriptDelimiter::Brackets,
                 }),
             ],
         },
@@ -7083,7 +7094,7 @@ fn parse_create_table_tablespace_beside_storage_parameters() {
             panic!("{sql} is not a CREATE TABLE");
         };
         assert_eq!(
-            create.tablespace.as_ref().map(|tablespace| tablespace.name.as_str()),
+            create.tablespace.as_ref().map(|tablespace| tablespace.name.value.as_str()),
             Some("fast"),
             "{sql}"
         );
@@ -7097,6 +7108,39 @@ fn parse_create_table_tablespace_beside_storage_parameters() {
         "CREATE TEMPORARY TABLE t (c INT) TABLESPACE fast ON COMMIT DROP TABLESPACE slow",
     ] {
         assert!(pg().parse_sql_statements(sql).is_err(), "{sql}");
+    }
+}
+
+/// A table's tablespace is an identifier: an unquoted name takes the fold, a
+/// quoted one keeps its spelling and its quotes when it prints back.
+#[test]
+fn parse_create_table_tablespace_is_an_identifier() {
+    for (sql, canonical, name) in [
+        (
+            "CREATE TABLE t (c INT) TABLESPACE Fast",
+            "CREATE TABLE t (c INT) TABLESPACE fast",
+            "fast",
+        ),
+        (
+            "CREATE TABLE t (c INT) TABLESPACE \"Fast Disk\"",
+            "CREATE TABLE t (c INT) TABLESPACE \"Fast Disk\"",
+            "Fast Disk",
+        ),
+        (
+            "CREATE TABLE t (c INT) TABLESPACE \"my.\"\"space\"\"\"",
+            "CREATE TABLE t (c INT) TABLESPACE \"my.\"\"space\"\"\"",
+            "my.\"space\"",
+        ),
+    ] {
+        let statement = pg().one_statement_parses_to(sql, canonical);
+        let Statement::CreateTable(create) = &statement else {
+            panic!("{sql} is not a CREATE TABLE");
+        };
+        assert_eq!(
+            create.tablespace.as_ref().map(|tablespace| tablespace.name.value.as_str()),
+            Some(name),
+            "{sql}"
+        );
     }
 }
 
@@ -9939,7 +9983,7 @@ fn parse_load_library() {
 }
 
 /// PostgreSQL's `INTERVAL(p) 'value'` is a literal of the type `INTERVAL(p)`:
-/// the precision stays in the tree for the type's input to apply (inv_D D-1),
+/// the precision stays in the tree for the type's input to apply,
 /// in every expression position, and the text reads back to the same tree.
 /// Without a precision the literal keeps its qualifier grammar.
 #[test]
@@ -10160,7 +10204,7 @@ fn parse_interval_prefix_precision_refuses_everything_but_iconst_and_sconst() {
     }
 
     // Quoted or qualified, `interval(...)` is an ordinary call (PostgreSQL
-    // 18.6, astrm/ora/W0C4/pg_interval_qualified): the literal rule belongs
+    // 18.6): the literal rule belongs
     // to the unquoted, unqualified keyword at the start of an expression.
     for (call, name) in [
         ("\"interval\"('1 second')", "\"interval\""),
@@ -10392,8 +10436,7 @@ fn parse_set_operation_precedence_and_grouping() {
 /// PREPARED` and `ROLLBACK PREPARED` is a string constant (`Sconst`) in any of
 /// its spellings, newline-continued ones included; the statement prints it as
 /// a plain string literal. A number, a name, a parameter, a typed or bit
-/// string, NULL or an expression is a syntax error (PostgreSQL 18.6,
-/// astrm/ora/W0C3/12_pg_sconst P1-P21).
+/// string, NULL or an expression is a syntax error (PostgreSQL 18.6).
 #[test]
 fn parse_two_phase_commit_gid_is_a_string_constant() {
     let prepare = PreparedTransactionAction::Prepare;
@@ -10455,8 +10498,7 @@ fn parse_two_phase_commit_gid_is_a_string_constant() {
 
 /// PostgreSQL's keywords that are no `BareColLabel` (`pg_get_keywords()`
 /// with `barelabel` false) name a select list item only after `AS`; the
-/// postfix operators `ISNULL` and `NOTNULL` stay operators (W0C5/pg_keywords,
-/// pg_alias A1, A2, A5).
+/// postfix operators `ISNULL` and `NOTNULL` stay operators.
 #[test]
 fn parse_non_bare_label_keywords_need_as_for_column_aliases() {
     for word in [
@@ -10494,7 +10536,7 @@ fn parse_non_bare_label_keywords_need_as_for_column_aliases() {
 
 /// A PostgreSQL table alias is a `ColId`, with `AS` or without: no reserved
 /// keyword and no type or function name keyword, while unreserved and column
-/// name keywords alias a table (W0C5/pg_alias A3, A4, A6).
+/// name keywords alias a table.
 #[test]
 fn parse_table_aliases_are_col_ids() {
     for sql in [
@@ -10535,8 +10577,7 @@ fn parse_table_aliases_are_col_ids() {
 
 /// PostgreSQL's interval literal is `INTERVAL Sconst`: only a string
 /// constant after the word begins it. Before a number or a sign the word is
-/// the column `interval`, and `INTERVAL 1 DAY` is a syntax error
-/// (W0C4/pg_interval_value_token, W0C5/pg_interval_alias).
+/// the column `interval`, and `INTERVAL 1 DAY` is a syntax error.
 #[test]
 fn parse_interval_literal_needs_a_string_constant() {
     for (sql, op) in [
@@ -10593,8 +10634,8 @@ fn parse_interval_literal_needs_a_string_constant() {
 }
 
 /// XMLTABLE keeps a PASSING mechanism written before or after its
-/// argument, a DEFAULT namespace (which the planner refuses, FACTS_BATCH2_PG
-/// F-23 3), and column options in any order, each at most once; COLUMNS is
+/// argument, a DEFAULT namespace (which the planner refuses), and column
+/// options in any order, each at most once; COLUMNS is
 /// required.
 #[test]
 fn parse_xmltable_passing_namespaces_and_column_options() {

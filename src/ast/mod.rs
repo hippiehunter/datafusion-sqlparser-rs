@@ -1729,13 +1729,29 @@ impl Expr {
     }
 }
 
+/// How an index subscript is written.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum SubscriptDelimiter {
+    /// `a[i]`
+    Brackets,
+    /// Oracle's element of a collection a call returns, or of a collection
+    /// of collections: the `(j)` of `f(i)(j)` and `m(i)(j)`.
+    Parentheses,
+}
+
 /// The contents inside the `[` and `]` in a subscript expression.
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub enum Subscript {
-    /// Accesses the element of the array at the given index.
-    Index { index: Expr },
+    /// Accesses the element of the array at the given index, written between
+    /// the delimiters `delimiter` names.
+    Index {
+        index: Expr,
+        delimiter: SubscriptDelimiter,
+    },
 
     /// Accesses multiple dimensions in an Oracle model cell reference.
     IndexList { indexes: Vec<Expr> },
@@ -1780,7 +1796,7 @@ pub enum Subscript {
 impl fmt::Display for Subscript {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Subscript::Index { index } => write!(f, "{index}"),
+            Subscript::Index { index, .. } => write!(f, "{index}"),
             Subscript::IndexList { indexes } => display_comma_separated(indexes).fmt(f),
             Subscript::Slice {
                 lower_bound,
@@ -1813,7 +1829,9 @@ impl fmt::Display for Subscript {
 pub enum AccessExpr {
     /// Accesses a field using dot notation, e.g. `foo.bar.baz`.
     Dot(Expr),
-    /// Accesses a field or array element using bracket notation, e.g. `foo['bar']`.
+    /// Accesses a field or array element using bracket notation, e.g.
+    /// `foo['bar']`, or an Oracle collection element in parentheses,
+    /// `f(1)(2)` ([`SubscriptDelimiter::Parentheses`]).
     Subscript(Subscript),
 }
 
@@ -1821,6 +1839,10 @@ impl fmt::Display for AccessExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AccessExpr::Dot(expr) => write!(f, ".{expr}"),
+            AccessExpr::Subscript(Subscript::Index {
+                index,
+                delimiter: SubscriptDelimiter::Parentheses,
+            }) => write!(f, "({index})"),
             AccessExpr::Subscript(subscript) => write!(f, "[{subscript}]"),
         }
     }
@@ -16068,7 +16090,8 @@ pub enum StorageType {
 /// MySql TableSpace option
 /// <https://dev.mysql.com/doc/refman/8.4/en/create-table.html>
 pub struct TablespaceOption {
-    pub name: String,
+    /// The tablespace's name, with the quoting it was written with.
+    pub name: Ident,
     pub storage: Option<StorageType>,
 }
 

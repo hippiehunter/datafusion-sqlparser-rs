@@ -151,6 +151,9 @@ pub enum Value {
     NationalStringLiteral(String),
     /// q'<delimiter>string value<delimiter>'
     AlternativeQuotedString(AlternativeQuotedString),
+    /// nq'<delimiter>string value<delimiter>', Oracle's national character
+    /// literal in alternative quoting, the same NCHAR value as N'string value'
+    NationalAlternativeQuotedString(AlternativeQuotedString),
     /// X'hex value'
     HexStringLiteral(String),
 
@@ -183,7 +186,9 @@ impl Value {
             | Value::UnicodeStringLiteral(s)
             | Value::NationalStringLiteral(s)
             | Value::HexStringLiteral(s) => Some(s),
-            Value::AlternativeQuotedString(s) => Some(s.value),
+            Value::AlternativeQuotedString(s) | Value::NationalAlternativeQuotedString(s) => {
+                Some(s.value)
+            }
             Value::DollarQuotedString(s) => Some(s.value),
             _ => None,
         }
@@ -235,6 +240,7 @@ impl fmt::Display for Value {
             Value::UnicodeStringLiteral(v) => write!(f, "U&'{}'", escape_unicode_string(v)),
             Value::NationalStringLiteral(v) => write!(f, "N'{v}'"),
             Value::AlternativeQuotedString(v) => write!(f, "{v}"),
+            Value::NationalAlternativeQuotedString(v) => write!(f, "N{v}"),
             Value::HexStringLiteral(v) => write!(f, "X'{v}'"),
             Value::Boolean(v) => write!(f, "{v}"),
             Value::SingleQuotedByteStringLiteral(v) => write!(f, "B'{v}'"),

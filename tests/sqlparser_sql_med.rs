@@ -1177,8 +1177,7 @@ fn parse_import_foreign_schema_full() {
 }
 
 /// The LIMIT TO and EXCEPT names are relation names of up to three parts,
-/// quoted or not, with PostgreSQL's ignored `ONLY` and `*` (FACTS_BATCH2_PG
-/// SD-4 4; astrm/ora/LANE_PB5/03_import_relation_expr).
+/// quoted or not, with PostgreSQL's ignored `ONLY` and `*`.
 #[test]
 fn parse_import_foreign_schema_qualified_names() {
     let tables = |sql: &str| match pg_and_generic().verified_stmt(sql) {

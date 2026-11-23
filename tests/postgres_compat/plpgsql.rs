@@ -371,7 +371,7 @@ fn pl_statement(declare: &str, sql: &str) -> Statement {
     statement
 }
 
-/// EXECUTE's command is any expression (inv_L L-20): a record field, a
+/// EXECUTE's command is any expression: a record field, a
 /// concatenation, a function call; INTO stores in variables or record fields.
 #[test]
 fn test_execute_command_is_an_expression() {
@@ -424,8 +424,7 @@ fn test_execute_into_strict() {
 
 /// PL/pgSQL stores an INTO in variables and record fields only: an array
 /// element or slice is a syntax error at its `[`, in SELECT, EXECUTE and
-/// FETCH alike, where an assignment does write one (PostgreSQL 18,
-/// astrm/ora/LANE_S/s4_grammar_batch_pg).
+/// FETCH alike, where an assignment does write one (PostgreSQL 18).
 #[test]
 fn test_into_targets_are_no_array_elements() {
     let function = |sql: &str| {
@@ -538,9 +537,9 @@ fn select_into_placements_preserve_projection_and_targets() {
 }
 
 /// PL/pgSQL takes INTO wherever the statement writes it, a set operation
-/// included (inv_L L-7): in any branch, before or after the operation's
+/// included: in any branch, before or after the operation's
 /// ORDER BY. The INTO is the statement's, and the query has none, so every
-/// spelling is one tree (FACTS: Oracle accepts `SELECT 1 INTO v FROM dual
+/// spelling is one tree (Oracle accepts `SELECT 1 INTO v FROM dual
 /// UNION SELECT 1 FROM dual`).
 #[test]
 fn select_into_in_a_set_operation_has_one_place() {
@@ -1570,8 +1569,7 @@ fn test_perform_rejects_unconsumed_query_tokens() {
 // =============================================================================
 
 /// The `#` compile options a body writes before its outermost block, kept
-/// typed in written order; the last of a kind wins (PostgreSQL 18,
-/// astrm/ora/LANE_PB5/01_block_options 1-5, 13, 16, 17, 22).
+/// typed in written order; the last of a kind wins (PostgreSQL 18).
 #[test]
 fn test_compile_options_before_the_outermost_block() {
     let body_block = |source: &str| {
@@ -1657,8 +1655,7 @@ fn test_compile_options_before_the_outermost_block() {
 
 /// A compile option anywhere but before the outermost block, an unknown
 /// option or value, and a quoted option name are refused at the token
-/// PostgreSQL 18 names, positioned in the body
-/// (astrm/ora/LANE_PB5/01_block_options 6-11, 15, 18, 20, 21, 23).
+/// PostgreSQL 18 names, positioned in the body.
 #[test]
 fn test_compile_option_errors_are_positioned() {
     for (source, line, column, message) in [
@@ -1709,7 +1706,7 @@ fn test_compile_option_errors_are_positioned() {
 
 /// `FETCH ... INTO` stores in a list of targets, each a name or a qualified
 /// one, as `SELECT ... INTO` does; `STRICT`, an element and an empty list
-/// item are refused (astrm/ora/LANE_PB5/02_fetch_into 1-5).
+/// item are refused.
 #[test]
 fn test_fetch_into_a_target_list() {
     let function = |sql: &str| {

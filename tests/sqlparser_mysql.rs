@@ -1192,7 +1192,7 @@ fn parse_create_table_with_all_table_options() {
             ))));
             assert!(
                 plain_options.contains(&SqlOption::TableSpace(TablespaceOption {
-                    name: "my_tablespace".to_string(),
+                    name: Ident::new("my_tablespace"),
                     storage: Some(StorageType::Disk),
                 }))
             );

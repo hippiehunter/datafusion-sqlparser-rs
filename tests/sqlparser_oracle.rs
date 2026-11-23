@@ -128,7 +128,7 @@ fn oracle_real_and_double_precision_are_float_number_subtypes() {
 /// grammar admits it as any modifier of a named type: the type's modifier
 /// list carries `"*"` in the position it was written, and the text reads back
 /// to the same tree. Which positions a type accepts it in is the type's rule
-/// (Oracle 23.26, astrm/ora/W0C4: `VECTOR(*, *)`, `VECTOR(3, *)`,
+/// (Oracle 23.26: `VECTOR(*, *)`, `VECTOR(3, *)`,
 /// `VECTOR(*, *, *)`, `VECTOR(16, BINARY, *)` and `NUMBER(*, 2)` create;
 /// `NUMBER(5, *)` and `NUMBER(*, *)` are refused by the type with ORA-01728,
 /// not by the grammar). The list itself is comma-separated: juxtaposed or
@@ -164,7 +164,7 @@ fn oracle_star_type_modifier_in_any_position() {
         ("VECTOR(-*, FLOAT32)", "VECTOR", &["-*", "FLOAT32"][..]),
         // A string literal modifier keeps its quotes: the type refuses it by
         // its own rule, naming it quoted (`VECTOR('3', FLOAT32)`: ORA-51801
-        // `('3')`; `NUMBER(5, '2')`: ORA-01728; W0C4/ora_quoted_modifiers).
+        // `('3')`; `NUMBER(5, '2')`: ORA-01728).
         ("VECTOR('3', FLOAT32)", "VECTOR", &["'3'", "FLOAT32"][..]),
         ("NUMBER(5, '2')", "NUMBER", &["5", "'2'"][..]),
     ] {
@@ -297,7 +297,7 @@ fn oracle_default_on_null_column_default_parses_as_its_words() {
 }
 
 /// A collection's `EXISTS` method is a qualified call in PL/SQL. SQL reserves
-/// the word and refuses it as a qualified name part (W0C3/04 F2: ORA-01747).
+/// the word and refuses it as a qualified name part (ORA-01747).
 #[test]
 fn oracle_collection_exists_method_is_a_qualified_call() {
     parse_one("BEGIN IF keys.EXISTS('c') THEN NULL; END IF; END;");
@@ -378,7 +378,7 @@ fn postgres_decode_does_not_acquire_oracle_argument_semantics() {
 /// Oracle's `op ANY | SOME | ALL (e1, ...)` with a parenthesized operand that
 /// is not a subquery is an expression list, however many elements it has: a
 /// one-element list whose element is an expression, a column or a bind is
-/// still a list (FACTS F-42 QL1: `3 = ANY (1+2)` and `3 > ALL (dummy_n)` are
+/// still a list (`3 = ANY (1+2)` and `3 > ALL (dummy_n)` are
 /// true). A subquery operand stays the subquery form.
 #[test]
 fn oracle_quantified_comparison_accepts_a_value_list() {
@@ -1165,7 +1165,7 @@ fn oracle_bulk_collect_clauses_are_typed() {
         if update.returning.as_ref().is_some_and(|returning| returning.into.is_none())));
     assert!(!into.bulk_collect);
     // The INTO prints after the RETURNING list, before LOG ERRORS, as PL/SQL
-    // reads it (astrm/ora/LANE_S/l7_returning_log_errors.out).
+    // reads it.
     assert_eq!(
         block.statements[1].to_string().to_ascii_uppercase(),
         "UPDATE EMPLOYEES SET ACTIVE = TRUE RETURNING EMPLOYEE_ID INTO CHANGED_ID \
@@ -1174,7 +1174,7 @@ fn oracle_bulk_collect_clauses_are_typed() {
     assert_eq!(parse_one(&statement.to_string()), statement);
 
     // PL/SQL takes the INTO only after the select list (ORA-03048 after
-    // WHERE; astrm/ora/LANE_S/l20_execute_name.out).
+    // WHERE).
     assert!(Parser::parse_sql(
         &OracleDialect {},
         "BEGIN SELECT 2 FROM dual WHERE 1 = 1 INTO n; END;"
@@ -4621,9 +4621,9 @@ fn oracle_session_administers_named_databases() {
 
 /// PL/SQL's `**` is [`BinaryOperator::PlSqlExponent`] in a PL/SQL
 /// expression, binding tighter than unary minus and `*`; a signed exponent
-/// and a chain of `**` are refused (FACTS F-18 EX3-EX5). Its rendering parses
+/// and a chain of `**` are refused. Its rendering parses
 /// back to the same expression. An SQL expression has no such operator
-/// (ORA-00936, EX1).
+/// (ORA-00936).
 #[test]
 fn oracle_exponent_operator() {
     let plsql = |sql: &str| {
@@ -4662,8 +4662,7 @@ fn oracle_exponent_operator() {
 
 /// `**` is an operator of PL/SQL expressions only. Every SQL statement, the
 /// ones a PL/SQL unit embeds included, and every SQL expression a DDL
-/// statement holds refuses it (FACTS F-18 EX1, EX2, EX6, EX7; F-42 EXD1-EXD5;
-/// F-37 TR2); a PL/SQL declaration, parameter default and statement accepts
+/// statement holds refuses it; a PL/SQL declaration, parameter default and statement accepts
 /// it, also after an embedded SQL statement in the same block.
 #[test]
 fn oracle_exponent_is_plsql_only() {
@@ -4696,7 +4695,7 @@ fn oracle_exponent_is_plsql_only() {
     }
     let error = parse("SELECT 2**3 FROM dual").unwrap_err().to_string();
     assert!(error.contains("ORA-00936"), "{error}");
-    // `**` inside a string or a comment is no operator (EX2).
+    // `**` inside a string or a comment is no operator.
     parse("SELECT '2**3' s /* a**b */ FROM dual").unwrap();
     for accepted in [
         "BEGIN n := 2**3; n := -2**2; n := 2*3**2; END;",
@@ -4765,7 +4764,7 @@ fn parse_query_in(dialect: &dyn sqlparser::dialect::Dialect, sql: &str) -> Query
 }
 
 /// Oracle evaluates UNION, UNION ALL, INTERSECT, MINUS and EXCEPT with one
-/// precedence, left to right, parentheses overriding (FACTS F-03 T1-T8); the
+/// precedence, left to right, parentheses overriding; the
 /// SQL standard and PostgreSQL bind INTERSECT tighter. Each shape is printed
 /// with the parentheses it needs, so the text reads back to the same shape
 /// under both dialects (a stored view keeps its meaning whichever reads it).
@@ -5040,8 +5039,7 @@ fn assert_oracle_round_trip(sql: &str) -> Statement {
 }
 
 /// `CONNECT_BY_ROOT` is a prefix operator wherever an expression is read,
-/// binding as tightly as unary minus (FACTS F-02 C5; W0C/01 M3-M5d:
-/// `CONNECT_BY_ROOT id || nm` is `(CONNECT_BY_ROOT id) || nm`), with an
+/// binding as tightly as unary minus (`CONNECT_BY_ROOT id || nm` is `(CONNECT_BY_ROOT id) || nm`), with an
 /// alias written with or without `AS`. Oracle does not reserve the word: with
 /// no operand after it, it is a name.
 #[test]
@@ -5101,8 +5099,8 @@ fn oracle_connect_by_root_is_a_prefix_operator() {
 }
 
 /// `PRIOR` is Oracle's reserved operator in the select list, `WHERE` and
-/// `ORDER BY` as well as `CONNECT BY` (W0C/01 M1, M2, M2b), binding as
-/// tightly as unary minus (W0C/02 Q4, Q5: `PRIOR (nm) || 'x'` concatenates
+/// `ORDER BY` as well as `CONNECT BY`, binding as
+/// tightly as unary minus (`PRIOR (nm) || 'x'` concatenates
 /// after `PRIOR`; `PRIOR id + 10` adds after it).
 #[test]
 fn oracle_prior_is_a_prefix_operator_everywhere() {
@@ -5136,8 +5134,8 @@ fn oracle_prior_is_a_prefix_operator_everywhere() {
 }
 
 /// Unquoted, unqualified `LEVEL`, `CONNECT_BY_ISLEAF` and `CONNECT_BY_ISCYCLE`
-/// are the pseudocolumns even where a column of the name is in scope (W0C/01
-/// M8, M8g); quoted or qualified they are names (W0C/01 M8f, W0C/02 Q1, Q3).
+/// are the pseudocolumns even where a column of the name is in scope; quoted
+/// or qualified they are names.
 #[test]
 fn oracle_hierarchical_pseudocolumns_are_typed() {
     for (sql, expected) in [
@@ -5226,9 +5224,9 @@ fn oracle_hierarchical_clauses_round_trip() {
     assert!(matches!(&relationships[0], Expr::BinaryOp { left, .. } if matches!(left.as_ref(), Expr::Prior(_))));
 }
 
-/// Oracle's vector distance operators are typed by their metric (FACTS F-21)
-/// and bind looser than `+`, `*` and `||` and tighter than the comparisons
-/// (W0C/03 V2-V5, V8, V9); a chain associates to the left.
+/// Oracle's vector distance operators are typed by their metric
+/// and bind looser than `+`, `*` and `||` and tighter than the comparisons;
+/// a chain associates to the left.
 #[test]
 fn oracle_vector_distance_operators_are_typed() {
     let operator_of = |expr: &Expr| match expr {
@@ -5327,7 +5325,7 @@ fn oracle_call_arguments(sql: &str) -> Vec<Arg> {
 /// the element format and storage as keywords; `VECTOR_DISTANCE` takes its
 /// metric as a keyword. A keyword is a keyword even where a column of that
 /// name is in scope; a quoted name, a string or an expression in its place is
-/// refused (W0C/03 K1-K16).
+/// refused.
 #[test]
 fn oracle_vector_function_keywords_are_typed() {
     let keyword = |keyword| Arg::OracleVectorKeyword(keyword);
@@ -5442,7 +5440,7 @@ fn oracle_vector_function_keywords_are_typed() {
 }
 
 /// `*` as the dimension count or the element format of `TO_VECTOR` /
-/// `VECTOR` leaves that property unconstrained (W0C/03 K2, K10). It is a
+/// `VECTOR` leaves that property unconstrained. It is a
 /// keyword of its position, not the `*` of `COUNT(*)`, and the position is
 /// part of it: the same token means a different property in each.
 #[test]
@@ -5499,7 +5497,7 @@ fn oracle_vector_star_is_typed_by_position() {
         assert!(!debug.contains("OracleVectorKeyword"), "{sql}: {debug}");
         assert!(debug.contains("Wildcard"), "{sql}: {debug}");
     }
-    // `*` in the storage position leaves the storage DENSE (PY1V/02 T1, T2).
+    // `*` in the storage position leaves the storage DENSE.
     let storage = Arg::OracleVectorKeyword(OracleVectorKeyword::Unconstrained(
         VectorUnconstrainedPosition::Storage,
     ));
@@ -5531,8 +5529,7 @@ fn oracle_vector_star_is_typed_by_position() {
 }
 
 /// A value Oracle refuses in a vector keyword position is the error Oracle
-/// raises for it, naming what was written (PY1V/01, W0C/03 K3, K5, K8, K9,
-/// W1G/01 W1, W2, W11).
+/// raises for it, naming what was written.
 #[test]
 fn oracle_vector_keyword_positions_refuse_with_oracle_errors() {
     for (sql, expected) in [
@@ -5583,8 +5580,8 @@ fn oracle_vector_keyword_positions_refuse_with_oracle_errors() {
 }
 
 /// Oracle has no SUBSTRING and no `FROM` / `FOR` argument syntax: `SUBSTR`
-/// and `SUBSTRING` are plain calls of whatever function the name resolves to
-/// (W0C/02 U1-U4); a qualified `DBMS_LOB.SUBSTR` is a packaged call (U5, U6).
+/// and `SUBSTRING` are plain calls of whatever function the name resolves to;
+/// a qualified `DBMS_LOB.SUBSTR` is a packaged call.
 #[test]
 fn oracle_substr_and_substring_are_plain_calls() {
     for (sql, name) in [
@@ -5626,8 +5623,7 @@ fn oracle_substr_and_substring_are_plain_calls() {
 /// `SESSIONTIMEZONE`, `DBTIMEZONE`, `USER`, `UID`) are calls and its
 /// floating-point constants are literals when written unquoted and
 /// unqualified, even where a column of the name is in scope; quoted or
-/// qualified they are names (FACTS F-13 S1a, S2, S3, S4, K1-K3; W0C/02
-/// R1-R7, R14-R17).
+/// qualified they are names.
 #[test]
 fn oracle_reserved_values_are_typed() {
     for (sql, name) in [
@@ -5690,7 +5686,7 @@ fn oracle_reserved_values_are_typed() {
 }
 
 /// The words Oracle AI Database 23ai reserves: `V$RESERVED_WORDS` rows with
-/// `RESERVED` or `RES_SEMI` set (astrm/ora/W0C3/00_reserved).
+/// `RESERVED` or `RES_SEMI` set.
 const ORACLE_RESERVED_WORDS: [&str; 109] = [
     "ACCESS", "ADD", "ALL", "ALTER", "AND", "ANY", "AS", "ASC", "AUDIT", "BETWEEN", "BY", "CHAR",
     "CHECK", "CLUSTER", "COLUMN", "COMMENT", "COMPRESS", "CONNECT", "CREATE", "CURRENT", "DATE",
@@ -5726,7 +5722,7 @@ fn reserved_column_specification(word: &str) -> String {
 /// ORDER BY, a derived table, a CTE (ORA-03050), or a call (ORA-01747);
 /// `ROWID` reads the pseudocolumn. A write target refuses `ROWID` too, and an
 /// UPDATE target refuses the word unqualified as well. Quoted, each is a
-/// name (W0C3/01, 02 P15, 04, 05).
+/// name.
 #[test]
 fn oracle_reserved_words_are_no_qualified_name_parts() {
     for word in ORACLE_RESERVED_WORDS {
@@ -5734,7 +5730,7 @@ fn oracle_reserved_words_are_no_qualified_name_parts() {
         let mixed = format!("{}{}", &word[..1], &lower[1..]);
         for spelling in [word.to_string(), lower, mixed] {
             // `SET ROW = ...` is PL/SQL's record update: SQL finds an
-            // expression missing at `ROW` (W0C3/11 R1, W0C5/02 R22).
+            // expression missing at `ROW`.
             assert_oracle_refuses(
                 &format!("UPDATE t SET {spelling} = 1"),
                 &if word == "ROW" {
@@ -5788,8 +5784,7 @@ fn oracle_reserved_words_are_no_qualified_name_parts() {
     }
 }
 
-/// The measured positions of a reserved word in a qualified name (FACTS
-/// S1b, A26; W0C/02 Q2, R5, R6; W0C3/02-10).
+/// The measured positions of a reserved word in a qualified name.
 #[test]
 fn oracle_reserved_qualified_name_part_positions() {
     for (sql, word) in [
@@ -5872,7 +5867,7 @@ fn oracle_reserved_qualified_name_part_positions() {
     ] {
         assert_oracle_refuses(sql, &reserved_column_specification(word));
     }
-    // Names Oracle reads (P3c, P4d, P14, P15, P19, M7-M10, T2, T4, F8, F11).
+    // Names Oracle reads.
     for sql in [
         "SELECT t.\"USER\", t.\"UID\", t.\"LEVEL\", t.\"SYSDATE\", t.\"SELECT\" FROM w0c3_t t",
         "SELECT t.systimestamp, t.sessiontimezone FROM (SELECT 1 systimestamp, 2 sessiontimezone FROM dual) t",
@@ -5894,11 +5889,11 @@ fn oracle_reserved_qualified_name_part_positions() {
     let (expr, _) = first_select_item("SELECT t.\"LEVEL\" FROM w0c3_t t");
     assert!(matches!(expr, Expr::CompoundIdentifier(_)), "{expr:?}");
     // PL/SQL reserves its own words: a record field named SYSDATE, LEVEL,
-    // USER, UID or ROWNUM is read and written in PL/SQL (W0C3/03 L1, L2, L5),
+    // USER, UID or ROWNUM is read and written in PL/SQL,
     // and so is one an embedded SQL statement names, which PL/SQL resolves
-    // before SQL reads the statement (W0C3/09 E1-E3). Whether such a
+    // before SQL reads the statement. Whether such a
     // reference names a PL/SQL variable or a column of a table the statement
-    // reads (W0C3/10 W4, W6: ORA-03050) is decided once its names are
+    // reads (ORA-03050) is decided once its names are
     // resolved.
     for sql in [
         "DECLARE r w0c3_t%ROWTYPE; v NUMBER; BEGIN r.sysdate := 11; v := r.sysdate; END;",
@@ -5928,7 +5923,7 @@ fn oracle_reserved_qualified_name_part_positions() {
 }
 
 /// The reserved words measured in every name position: value words, clause
-/// words, type words and operators (W0C5/01).
+/// words, type words and operators.
 const RESERVED_SAMPLE: [&str; 24] = [
     "SYSDATE", "USER", "UID", "LEVEL", "ROWNUM", "ROWID", "NULL", "SELECT", "FROM", "WHERE", "GROUP",
     "ORDER", "TABLE", "INDEX", "NUMBER", "DATE", "CHAR", "VARCHAR2", "AND", "OR", "NOT", "IN",
@@ -5946,8 +5941,7 @@ fn plsql_block_statements(sql: &str) -> Vec<Statement> {
 /// An unquoted reserved word is no select list item's alias, with `AS` or
 /// without: ORA-00923 at the word, in SQL a PL/SQL unit embeds as well. A
 /// `(` after an item is ORA-00923 at the `(`. An `AS` before what follows a
-/// select list names nothing (W0C5/01 P01, P02, L03; W0C5/02 N00-N15;
-/// W0C5/04 E09, E10).
+/// select list names nothing.
 #[test]
 fn oracle_reserved_words_are_no_select_item_aliases() {
     let item_words = [
@@ -5983,8 +5977,8 @@ fn oracle_reserved_words_are_no_select_item_aliases() {
             "ORA-00923: FROM keyword not found where expected at Line: 1, Column: 13",
         );
     }
-    // `AS` before the FROM clause names nothing (P01 AS); the FROM clause
-    // after it then reads `from` as a table name (P02 FROM: ORA-00903).
+    // `AS` before the FROM clause names nothing; the FROM clause
+    // after it then reads `from` as a table name (ORA-00903).
     let (_, alias) = first_select_item("SELECT 1 AS FROM dual");
     assert_eq!(alias, None);
     assert_oracle_refuses(
@@ -5992,7 +5986,7 @@ fn oracle_reserved_words_are_no_select_item_aliases() {
         "ORA-00903: invalid table name at Line: 1, Column: 18",
     );
     // A `(` after an item or its alias: a niladic function written with
-    // parentheses ends at the function (W0C5/02 N00-N15, W0C5/03 N07).
+    // parentheses ends at the function.
     for (sql, column) in [
         ("SELECT sysdate() FROM dual", 15),
         ("SELECT user() FROM dual", 12),
@@ -6013,8 +6007,8 @@ fn oracle_reserved_words_are_no_select_item_aliases() {
             &format!("ORA-00923: FROM keyword not found where expected at Line: 1, Column: {column}"),
         );
     }
-    // Quoted, and for words Oracle does not reserve, an alias (P01 controls,
-    // T29); PL/SQL's own words alias an item of the SQL it embeds (L03).
+    // Quoted, and for words Oracle does not reserve, an alias; PL/SQL's own
+    // words alias an item of the SQL it embeds.
     let statement = assert_oracle_round_trip(
         "SELECT 1 \"SYSDATE\", 2 AS \"LEVEL\", 3 systimestamp, 4 AS nextval, 5 type FROM dual",
     );
@@ -6034,7 +6028,7 @@ fn oracle_reserved_words_are_no_select_item_aliases() {
 /// PL/SQL calls its STANDARD functions with an empty list, in the SQL it
 /// embeds too; SQL gives `SYSTIMESTAMP`, `CURRENT_TIMESTAMP` and
 /// `LOCALTIMESTAMP` a precision, refusing an empty one with ORA-30088 at the
-/// `)` (W0C5/02 N01-N11, NP00-NP06; W0C5/03 N05, N06, N08, N09).
+/// `)`.
 #[test]
 fn oracle_niladic_functions_take_no_empty_parentheses_in_sql() {
     for (sql, column) in [
@@ -6066,8 +6060,7 @@ fn oracle_niladic_functions_take_no_empty_parentheses_in_sql() {
 /// string, ORA-03047 for a number, ORA-03048 for a reserved word or a
 /// symbol, ORA-03049 for another word, quoting at most the last 30
 /// characters before the token from a token's start. A reserved word is no
-/// table alias, so it is such a token (W0C3/02 P6; W0C5/01 P03, P04;
-/// W0C5/02 T00-T28; W0C5/03 A02, N02, N13, N15, N16; W0C5/04).
+/// table alias, so it is such a token.
 #[test]
 fn oracle_reports_the_token_a_complete_statement_cannot_read() {
     for (sql, expected) in [
@@ -6189,7 +6182,7 @@ fn oracle_reports_the_token_a_complete_statement_cannot_read() {
     }
     // A reserved word is no alias in UPDATE either (ORA-00971 in Oracle).
     assert!(Parser::parse_sql(&OracleDialect {}, "UPDATE c5_base sysdate SET c = 1").is_err());
-    // Quoted, it is one (T30), and other words are (P03 controls).
+    // Quoted, it is one, and other words are.
     for sql in [
         "SELECT 1 FROM dual \"SYSDATE\"",
         "SELECT 1 FROM dual systimestamp",
@@ -6201,9 +6194,7 @@ fn oracle_reports_the_token_a_complete_statement_cannot_read() {
 }
 
 /// A column a statement defines, renames, modifies, drops or names in a
-/// view's or a CTE's column list is no unquoted reserved word: ORA-03050
-/// (W0C3/02 P11, W0C3/03 M11, M12; W0C5/01 P05-P07, P15, P16; W0C5/03 A03-A06,
-/// A38).
+/// view's or a CTE's column list is no unquoted reserved word: ORA-03050.
 #[test]
 fn oracle_reserved_words_are_no_defined_column_names() {
     for word in [
@@ -6241,8 +6232,7 @@ fn oracle_reserved_words_are_no_defined_column_names() {
 /// The name of a table (wherever a statement names one, in any part), a
 /// CTE, a view, a materialized view, a sequence, an index, a synonym, a
 /// PL/SQL unit or a trigger is no unquoted reserved word, each with its
-/// error (W0C3/02 P4, P4c, P5, P12; W0C5/01 P08-P11, P14, P20; W0C5/03
-/// A11-A25, A32, A34-A37, A45-A48).
+/// error.
 #[test]
 fn oracle_reserved_words_are_no_object_names() {
     for word in RESERVED_SAMPLE {
@@ -6321,10 +6311,9 @@ fn oracle_reserved_words_are_no_object_names() {
 }
 
 /// The column an INSERT or MERGE ... INSERT column list names, in its first
-/// part, is no unquoted reserved word: ORA-00928 and ORA-00947 (W0C3/02
-/// P9b, P9c; W0C3/06 T3, T6; W0C5/01 P12, P13; W0C5/03 A30), and a later
-/// column is an invalid identifier, ORA-03050 (W0C5/03 A39; W0C5/05). A bind
-/// variable is not named with one either: ORA-01745 (W0C5/01 P17).
+/// part, is no unquoted reserved word: ORA-00928 and ORA-00947, and a later
+/// column is an invalid identifier, ORA-03050. A bind
+/// variable is not named with one either: ORA-01745.
 #[test]
 fn oracle_reserved_words_are_no_insert_columns_or_binds() {
     for word in RESERVED_SAMPLE {
@@ -6377,8 +6366,7 @@ fn oracle_reserved_words_are_no_insert_columns_or_binds() {
 /// constant, parameter or record field, and, where a statement begins, a
 /// label or a FOR loop index, which also refuse the collection method names
 /// CURRENT, DELETE and PRIOR: PLS-00103. SQL's reserved words LEVEL, USER,
-/// SYSDATE, UID, ROWNUM, DATE and COMMENT name a PL/SQL variable
-/// (W0C5/01 L01, L02, L04-L06).
+/// SYSDATE, UID, ROWNUM, DATE and COMMENT name a PL/SQL variable.
 #[test]
 fn plsql_declarations_refuse_plsql_reserved_words() {
     const PLSQL_RESERVED: [&str; 81] = [
@@ -6436,7 +6424,7 @@ fn plsql_declarations_refuse_plsql_reserved_words() {
 }
 
 /// An expression list with an element missing before its `)`: ORA-00936 at
-/// the `)` (PY1/drop_if_exists; W0C5/02 Q00-Q09; W0C5/03 Q01).
+/// the `)`.
 #[test]
 fn oracle_empty_expression_lists_miss_an_expression() {
     for (sql, column) in [
@@ -6458,8 +6446,7 @@ fn oracle_empty_expression_lists_miss_an_expression() {
 }
 
 /// Oracle 23ai drops and creates every kind of object `IF [NOT] EXISTS`,
-/// and refuses `OR REPLACE` with `IF NOT EXISTS`: ORA-11541 (PY1/
-/// drop_if_exists; W0C5/02 I-TABLE ... I-ROLE).
+/// and refuses `OR REPLACE` with `IF NOT EXISTS`: ORA-11541.
 #[test]
 fn oracle_if_exists_and_if_not_exists_forms() {
     for sql in [
@@ -6566,7 +6553,7 @@ fn oracle_if_exists_and_if_not_exists_forms() {
 /// PL/SQL's record DML: `INSERT INTO t VALUES record` and
 /// `UPDATE t SET ROW = record`, each its own node, the record any
 /// expression (a variable, `recs(i)` in FORALL). SQL has neither form:
-/// ORA-03001 and ORA-00936 (W0C3/11; W0C5/02 R01-R23).
+/// ORA-03001 and ORA-00936.
 #[test]
 fn plsql_record_dml_is_typed() {
     let statements = plsql_block_statements(
@@ -6627,7 +6614,7 @@ fn plsql_record_dml_is_typed() {
         let text = assert_oracle_round_trip(sql).to_string().to_ascii_uppercase();
         assert!(text.contains(form), "{sql}: {text}");
     }
-    // A parenthesized record is an ordinary VALUES row (R02: ORA-00947 once
+    // A parenthesized record is an ordinary VALUES row (ORA-00947 once
     // the record's type is known).
     let statements =
         plsql_block_statements("DECLARE r c5_rec%ROWTYPE; BEGIN INSERT INTO c5_rec VALUES (r); END;");
@@ -6646,7 +6633,7 @@ fn plsql_record_dml_is_typed() {
     ] {
         assert_oracle_refuses(sql, expected);
     }
-    // ROW is the UPDATE's one assignment (R07).
+    // ROW is the UPDATE's one assignment.
     assert!(Parser::parse_sql(
         &OracleDialect {},
         "DECLARE r c5_rec%ROWTYPE; BEGIN UPDATE c5_rec SET ROW = r, a = 1; END;"
@@ -6656,7 +6643,7 @@ fn plsql_record_dml_is_typed() {
 
 /// Oracle names an INSERT's target with an alias written without `AS`,
 /// before a column list, VALUES, a record or a query; `AS` there, or a
-/// reserved word, is ORA-00926 (W0C5/02 T27; W0C5/07; W0C5G/01 R08).
+/// reserved word, is ORA-00926.
 #[test]
 fn oracle_insert_target_alias() {
     for sql in [
@@ -6712,7 +6699,7 @@ fn oracle_insert_target_alias() {
 }
 
 /// A reserved word is refused as every part of an object's name, its
-/// qualifier included: `user.t`, `level.t` as `t` (W0C5/06, W0C5/08). PUBLIC
+/// qualifier included: `user.t`, `level.t` as `t`. PUBLIC
 /// is this dialect's one exception as a qualifier (see
 /// `oracle_public_is_a_schema_qualifier`). SYS and SYSTEM are no reserved
 /// words; quoted, every word names a schema.
@@ -6793,7 +6780,7 @@ fn oracle_reserved_words_are_no_name_qualifiers() {
 /// PUBLIC is a schema in this engine's Oracle-compatible databases, so the
 /// dialect admits it as a schema qualifier, the non-final part of a name,
 /// in every position that refuses reserved name parts (Oracle itself refuses
-/// `public.t`, W0C5/06). As an object's own name, a column, an alias, a bind
+/// `public.t`). As an object's own name, a column, an alias, a bind
 /// or a one-part name it stays refused; other reserved qualifiers stay
 /// refused; `PUBLIC SYNONYM` and `TO PUBLIC` keep their meaning.
 #[test]
@@ -6842,7 +6829,7 @@ fn oracle_public_is_a_schema_qualifier() {
             assert_oracle_round_trip(&sql);
         }
         // As an object's own name, a column, an alias or a bind, PUBLIC is
-        // the reserved word it is (W0C5/01).
+        // the reserved word it is.
         for (sql, expected) in [
             (format!("SELECT c FROM {public}"), "ORA-00903".to_string()),
             (format!("SELECT c FROM s.{public}"), "ORA-00903".to_string()),
@@ -6898,7 +6885,7 @@ fn oracle_rejection(sql: &str) -> (String, u64) {
 /// may name a PL/SQL record field there, and PL/SQL calls `SYSTIMESTAMP()`).
 const ORACLE_REFUSED_EXPRESSIONS: [(&str, &str, u64, bool); 26] = [
     // A bare `*` argument outside `COUNT(*)`, `APPROX_COUNT(*, ...)` and
-    // `JSON_OBJECT(*)` (astrm/ora/UNKFN/11, UNKFN/12, UNKFN/13, UNKFN/14);
+    // `JSON_OBJECT(*)`;
     // APPROX_RANK's is refused at its name.
     ("approx_rank(*)", "ORA-00907: missing right parenthesis", 0, true),
     ("\"APPROX_RANK\"(*)", "ORA-00907: missing right parenthesis", 0, true),
@@ -6994,7 +6981,7 @@ fn assert_refusals_surface(
 /// failing as a subquery, a derived table read as a join) neither discards
 /// it nor replaces it with its own failure, and a complete-looking prefix of
 /// the statement is not reported as followed by an unexpected token
-/// (ORA-03046 to ORA-03049) in its place (W0C L5; W0C5/02 Q00-Q09).
+/// (ORA-03046 to ORA-03049) in its place.
 #[test]
 fn oracle_refusals_surface_through_every_nesting() {
     let (message, column) =
@@ -7049,8 +7036,7 @@ fn oracle_refusals_surface_through_every_nesting() {
 /// spelling, alone or after ALL, as an aggregate, an analytic function, a
 /// KEEP aggregate and nested in another call, APPROX_COUNT with or without
 /// more arguments, and unquoted JSON_OBJECT before its clauses; PostgreSQL's
-/// grammar keeps reading `*` in any call (astrm/ora/UNKFN/11 S1, S2, S4, S10,
-/// S12, S20, S25, S26; UNKFN/12 T1, T2, T10, T12, T13; UNKFN/13 U1, U6).
+/// grammar keeps reading `*` in any call.
 #[test]
 fn oracle_star_argument_is_read_by_count_and_approx_count() {
     for sql in [
@@ -7084,7 +7070,7 @@ fn oracle_star_argument_is_read_by_count_and_approx_count() {
 }
 
 /// A built-in type's modifier written as a string literal is refused by the
-/// type's own range rule at the literal (astrm/ora/W0C4/ora_quoted_modifiers.out).
+/// type's own range rule at the literal.
 #[test]
 fn oracle_string_modifiers_of_built_in_types_are_refused_by_the_type() {
     let length = "ORA-00910: specified length too long for its datatype";
@@ -7111,7 +7097,7 @@ fn oracle_string_modifiers_of_built_in_types_are_refused_by_the_type() {
 /// A created PL/SQL unit records where its unit keyword and the `IF` of
 /// `IF NOT EXISTS` stand, as written, past `OR REPLACE`, `EDITIONABLE` and
 /// comments, on any line: the places Oracle's dictionary text of the unit is
-/// cut from (astrm/ora/E1/su_user_source*.out).
+/// cut from.
 #[test]
 fn oracle_created_units_record_their_unit_and_if_tokens() {
     let at = |line, column| sqlparser::tokenizer::Location::new(line, column);
@@ -7547,8 +7533,7 @@ fn row_pattern_semantics(expr: &Expr) -> (RowPatternSemantics, String) {
 
 /// RUNNING and FINAL qualify the call after them in MEASURES and DEFINE, at
 /// any nesting, binding like unary minus; before anything else they are
-/// names, as Oracle reads them (astrm/ora/LANE_S/s4_match_recognize_grammar
-/// G8, G12; FACTS_BATCH2 F-26 fact 110).
+/// names, as Oracle reads them.
 #[test]
 fn oracle_match_recognize_running_and_final_qualify_calls() {
     let (measures, _, _, symbols) = match_recognize_clause(
@@ -7619,8 +7604,7 @@ fn oracle_match_recognize_running_and_final_qualify_calls() {
 
 /// The pattern grammar: one quantifier per primary pattern with its own
 /// reluctance mark, the exclusion of any pattern, and `SKIP TO v` recorded
-/// as written (astrm/ora/LANE_S/s4_match_recognize_grammar G2-G7, G18, G19;
-/// FACTS_BATCH2 F-26 facts 103, 107, 111).
+/// as written.
 #[test]
 fn oracle_match_recognize_pattern_grammar() {
     let (_, skip, pattern, _) = match_recognize_clause(
@@ -7688,9 +7672,7 @@ fn oracle_match_recognize_pattern_grammar() {
     assert_eq!(skip, Some(AfterMatchSkip::ToFirst(Ident::new("B"))));
 }
 
-/// Where Oracle refuses a MATCH_RECOGNIZE clause, at the token it reports
-/// (astrm/ora/LANE_S/s4_match_recognize_grammar G1, G3, G9, G10, G13, G14,
-/// G17, G20; astrm/ora/LANE_R/F26/01_unknowns E7).
+/// Where Oracle refuses a MATCH_RECOGNIZE clause, at the token it reports.
 #[test]
 fn oracle_match_recognize_refusals_are_located() {
     let clause = |measures: &str, pattern: &str| {
@@ -7751,7 +7733,7 @@ fn oracle_match_recognize_refusals_are_located() {
 }
 
 /// A PL/SQL INTO stores in variables, fields, collection elements and
-/// fields of elements (astrm/ora/LANE_P1/f42_into O13, O14), read as the
+/// fields of elements, read as the
 /// targets of an assignment are.
 #[test]
 fn oracle_into_targets_are_assignable_expressions() {
@@ -7814,7 +7796,7 @@ fn oracle_into_targets_are_assignable_expressions() {
 /// RETURNING INTO store in collection elements and fields of them as a
 /// SELECT INTO does; EXECUTE IMMEDIATE keeps each USING argument's mode and
 /// takes Oracle's clause orders, `RETURN` spelling and `RETURNING BULK
-/// COLLECT INTO` (astrm/ora/LANE_PB5/04_oracle_dynamic 1-14).
+/// COLLECT INTO`.
 #[test]
 fn oracle_fetch_and_dynamic_sql_targets_and_binds_are_typed() {
     let statement = parse_one(
@@ -7901,7 +7883,7 @@ fn oracle_fetch_and_dynamic_sql_targets_and_binds_are_typed() {
 
     // An INTO and a RETURNING INTO together are PLS-00429 at the statement;
     // a clause out of Oracle's order, a non-target and a RETURNING list are
-    // refused at the token Oracle names (04_oracle_dynamic 3, 4, 5, 10, 11, 13).
+    // refused at the token Oracle names.
     match Parser::parse_sql(
         &OracleDialect {},
         "BEGIN EXECUTE IMMEDIATE 'SELECT v FROM t' INTO x USING 1 RETURNING INTO y; END;",
@@ -7930,7 +7912,7 @@ fn oracle_fetch_and_dynamic_sql_targets_and_binds_are_typed() {
 /// A bind with a field, `:NEW.col`, `:OLD.col`, a REFERENCING alias's
 /// `:n.col` and a quoted field, is the placeholder with an ordinary field
 /// access, wherever it is written: an assignment target, an operand, a
-/// SELECT list (astrm/ora/LANE_PB5/04_oracle_dynamic 15).
+/// SELECT list.
 #[test]
 fn oracle_bind_field_is_a_placeholder_with_field_access() {
     let bind_field = |expr: &Expr, bind: &str, field: &str, quoted: bool| {
@@ -8005,8 +7987,7 @@ fn oracle_alter_operation(sql: &str) -> AlterTableOperation {
 
 /// Oracle's column drops, `SET UNUSED`, the drop of unused columns, and a
 /// constraint's state change are typed operations; a parenthesized list is
-/// one operation holding every column (astrm/ora/LANE_S/sx16_oracle_alter_forms
-/// D1-D4, U1; LANE_PB5/05_oracle_alter_forms, 06_oracle_unused_online).
+/// one operation holding every column.
 #[test]
 fn oracle_alter_table_drop_unused_and_constraint_state_are_typed() {
     use sqlparser::ast::{
@@ -8237,8 +8218,7 @@ fn oracle_alter_table_drop_unused_and_constraint_state_are_typed() {
         }
     ));
 
-    // Refusals, at the token Oracle names (05_oracle_alter_forms D4, D5, D7,
-    // U3, C5; 06_oracle_unused_online O2, O6, O7, O8).
+    // Refusals, at the token Oracle names.
     for (sql, code, column) in [
         ("ALTER TABLE T DROP (D) CASCADE", Some(OracleErrorCode::Ora(2000)), 31),
         ("ALTER TABLE T DROP (D) INVALIDATE INVALIDATE", Some(OracleErrorCode::Ora(12990)), 35),

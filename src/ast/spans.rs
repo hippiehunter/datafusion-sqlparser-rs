@@ -2106,7 +2106,7 @@ impl Spanned for Expr {
 impl Spanned for Subscript {
     fn span(&self) -> Span {
         match self {
-            Subscript::Index { index } => index.span(),
+            Subscript::Index { index, .. } => index.span(),
             Subscript::IndexList { indexes } => union_spans(indexes.iter().map(Spanned::span)),
             Subscript::Slice {
                 lower_bound,

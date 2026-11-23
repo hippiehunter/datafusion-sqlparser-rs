@@ -281,7 +281,7 @@ fn test_collate_records_its_keyword() {
 /// PostgreSQL's grammar folds a unary minus into the numeric constant it
 /// negates (`doNegate`), so `-2147483648` is an integer constant. The parser
 /// keeps the minus and the constant as written; the planner applies the
-/// fold. Measured on PostgreSQL 18 (astrm/ora/LANE_S/s4_grammar_batch_pg):
+/// fold. Measured on PostgreSQL 18:
 /// `pg_typeof(-2147483648)`, `- 2147483648`, `-(2147483648)`, `(-2)` and
 /// `- -2` are `integer`; `-(-2147483648)` and `-2147483649` are `bigint`;
 /// `-2147483648::int4` is 22003 (the cast binds first).
