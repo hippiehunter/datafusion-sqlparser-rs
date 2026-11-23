@@ -8969,6 +8969,30 @@ fn parse_create_publication() {
 }
 
 #[test]
+fn a_publication_row_filter_span_is_the_text_between_its_parentheses() {
+    let sql = "CREATE PUBLICATION my_pub FOR TABLE t1 WHERE ((a > 5) IS FALSE), \
+               t2 WHERE (a IN (SELECT x FROM t3)), t3 WHERE ( trim(b) = 'x' ), t4";
+    let document = sqlparser::ParsedSql::parse(&PostgreSqlDialect {}, sql).expect(sql);
+    let Some(Statement::CreatePublication { for_object, .. }) = document.statements().first()
+    else {
+        panic!("{sql}: not a CREATE PUBLICATION");
+    };
+    let filters = publication_tables(for_object)
+        .iter()
+        .map(|table| document.exact_source_for_span(table.row_filter_span()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        filters,
+        [
+            Some("(a > 5) IS FALSE"),
+            Some("a IN (SELECT x FROM t3)"),
+            Some(" trim(b) = 'x' "),
+            None,
+        ]
+    );
+}
+
+#[test]
 fn parse_create_publication_object_list() {
     // A repeated keyword (pg_dump's spelling) is the same list as the
     // keyword-once spelling, and prints canonically.

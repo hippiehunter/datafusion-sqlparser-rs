@@ -6868,6 +6868,27 @@ pub struct PublicationTable {
     pub columns: Option<Vec<Ident>>,
     /// Optional row filter expression
     pub row_filter: Option<Expr>,
+    /// The `(` that opens the row filter, as the parser read it.
+    pub row_filter_open_paren: AttachedToken,
+    /// The `)` that closes the row filter, as the parser read it.
+    pub row_filter_close_paren: AttachedToken,
+}
+
+impl PublicationTable {
+    /// The source span of the row filter as its author wrote it: everything
+    /// between the parentheses of `WHERE ( ... )`. Empty for a table without
+    /// a row filter and for one no parse produced.
+    pub fn row_filter_span(&self) -> Span {
+        if self.row_filter_open_paren.0 == Span::empty()
+            || self.row_filter_close_paren.0 == Span::empty()
+        {
+            return Span::empty();
+        }
+        Span::new(
+            self.row_filter_open_paren.0.end,
+            self.row_filter_close_paren.0.start,
+        )
+    }
 }
 
 impl fmt::Display for PublicationTable {

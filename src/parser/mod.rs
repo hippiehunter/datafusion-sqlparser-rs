@@ -16318,18 +16318,21 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let row_filter = if self.parse_keyword(Keyword::WHERE) {
-            self.expect_token(&BorrowedToken::LParen)?;
-            let expr = self.parse_expr()?;
-            self.expect_token(&BorrowedToken::RParen)?;
-            Some(expr)
-        } else {
-            None
-        };
+        let (row_filter, row_filter_open_paren, row_filter_close_paren) =
+            if self.parse_keyword(Keyword::WHERE) {
+                let open_paren = AttachedToken::from(self.expect_token(&BorrowedToken::LParen)?);
+                let expr = self.parse_expr()?;
+                let close_paren = AttachedToken::from(self.expect_token(&BorrowedToken::RParen)?);
+                (Some(expr), open_paren, close_paren)
+            } else {
+                (None, AttachedToken::empty(), AttachedToken::empty())
+            };
         Ok(PublicationTable {
             name,
             columns,
             row_filter,
+            row_filter_open_paren,
+            row_filter_close_paren,
         })
     }
 
