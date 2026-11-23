@@ -10569,28 +10569,32 @@ impl<'a> Parser<'a> {
             });
         }
         self.expect_token(&BorrowedToken::LParen)?;
-        let subquery = self.maybe_parse(|p| p.parse_query())?;
-        let list = match subquery {
-            Some(_) => Vec::new(),
-            None if self.features.supports_in_empty_list => {
-                self.parse_comma_separated0(Parser::parse_expr, BorrowedToken::RParen)?
-            }
-            None => self.parse_comma_separated(Parser::parse_list_element_expr)?,
-        };
-        let close_paren = self.expect_token(&BorrowedToken::RParen)?;
-        Ok(match subquery {
-            Some(subquery) => Expr::InSubquery {
+        // A parenthesized SELECT can also be the first scalar in an IN list.
+        // The query alternative owns the closing delimiter only if it fills
+        // the entire right-hand side.
+        if let Some((subquery, close_paren_token)) = self.maybe_parse(|p| {
+            let subquery = p.parse_query()?;
+            let close_paren = p.expect_token(&BorrowedToken::RParen)?;
+            Ok((subquery, AttachedToken::from(close_paren)))
+        })? {
+            return Ok(Expr::InSubquery {
                 expr: Box::new(expr),
                 subquery,
                 negated,
-                close_paren_token: AttachedToken::from(close_paren),
-            },
-            None => Expr::InList {
-                expr: Box::new(expr),
-                list,
-                negated,
-                close_paren_token: AttachedToken::from(close_paren),
-            },
+                close_paren_token,
+            });
+        }
+        let list = if self.features.supports_in_empty_list {
+            self.parse_comma_separated0(Parser::parse_expr, BorrowedToken::RParen)?
+        } else {
+            self.parse_comma_separated(Parser::parse_list_element_expr)?
+        };
+        let close_paren = self.expect_token(&BorrowedToken::RParen)?;
+        Ok(Expr::InList {
+            expr: Box::new(expr),
+            list,
+            negated,
+            close_paren_token: AttachedToken::from(close_paren),
         })
     }
 
