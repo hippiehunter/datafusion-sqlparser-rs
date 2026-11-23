@@ -427,7 +427,7 @@ fn oracle_quantified_comparison_accepts_a_value_list() {
     };
     assert!(matches!(
         select.selection.as_deref(),
-        Some(Expr::AnyOp { right, .. }) if matches!(right.as_ref(), Expr::Subquery(_))
+        Some(Expr::AnyOp { right, .. }) if matches!(right.as_ref(), Expr::Subquery(..))
     ));
     // An empty list is no list (Oracle: ORA-00936).
     assert!(Parser::parse_sql(&OracleDialect {}, "SELECT 1 FROM t WHERE v = ANY ()").is_err());
@@ -481,7 +481,7 @@ fn oracle_hierarchical_query_builds_structured_ast() {
     let Expr::BinaryOp { left, .. } = &connect_by.relationships[0] else {
         panic!("expected CONNECT BY comparison");
     };
-    assert!(matches!(left.as_ref(), Expr::Prior(_)));
+    assert!(matches!(left.as_ref(), Expr::Prior(..)));
 }
 
 #[test]
@@ -662,7 +662,7 @@ fn oracle_subquery_and_local_time_zone_expressions_are_typed() {
 
     assert!(matches!(
         &select.projection[0],
-        SelectItem::UnnamedExpr(Expr::Cursor(query))
+        SelectItem::UnnamedExpr(Expr::Cursor(query, _))
             if matches!(query.body.as_ref(), SetExpr::Select(_))
     ));
     assert!(matches!(
@@ -671,12 +671,12 @@ fn oracle_subquery_and_local_time_zone_expressions_are_typed() {
             expr,
             data_type: sqlparser::ast::DataType::Custom(_, _),
             ..
-        }) if matches!(expr.as_ref(), Expr::Multiset(query)
+        }) if matches!(expr.as_ref(), Expr::Multiset(query, _)
             if matches!(query.body.as_ref(), SetExpr::Select(_)))
     ));
     assert!(matches!(
         &select.projection[2],
-        SelectItem::UnnamedExpr(Expr::AtLocal { timestamp })
+        SelectItem::UnnamedExpr(Expr::AtLocal { timestamp, .. })
             if matches!(timestamp.as_ref(), Expr::Identifier(identifier)
                 if identifier.value == "ORDER_TS")
     ));
@@ -2438,6 +2438,7 @@ fn oracle_keep_dense_rank_is_typed() {
             aggregate,
             rank: sqlparser::ast::OracleKeepRank::Last,
             order_by,
+            ..
         }) if matches!(aggregate.as_ref(), Expr::Function(_)) && order_by.len() == 2
     ));
     assert_eq!(parse_one(&statement.to_string()), statement);
@@ -2536,7 +2537,7 @@ fn oracle_unpivot_labels_are_expressions_and_for_names_columns() {
     assert_eq!(names, ["K1", "K2"]);
     assert!(aliases
         .iter()
-        .all(|alias| matches!(alias, Some(Expr::Tuple(values)) if values.len() == 2)));
+        .all(|alias| matches!(alias, Some(Expr::Tuple(values, _)) if values.len() == 2)));
 
     let (names, _) = labels(
         "SELECT * FROM t UNPIVOT INCLUDE NULLS (v FOR (k1, k2) IN (a AS ('x', 1), b AS ('y', 2))) u",
@@ -5064,7 +5065,7 @@ fn oracle_connect_by_root_is_a_prefix_operator() {
         "{expr:?}"
     );
     let (expr, _) = first_select_item(&format!("SELECT CONNECT_BY_ROOT (nm) {hierarchy}"));
-    assert!(matches!(&expr, Expr::ConnectByRoot { expr, .. } if matches!(expr.as_ref(), Expr::Nested(_))));
+    assert!(matches!(&expr, Expr::ConnectByRoot { expr, .. } if matches!(expr.as_ref(), Expr::Nested(..))));
     let (expr, _) = first_select_item(&format!("SELECT UPPER(CONNECT_BY_ROOT nm) {hierarchy}"));
     assert!(format!("{expr:?}").contains("ConnectByRoot"), "{expr:?}");
     let (expr, _) = first_select_item(&format!("SELECT CONNECT_BY_ROOT t.nm {hierarchy}"));
@@ -5106,18 +5107,18 @@ fn oracle_connect_by_root_is_a_prefix_operator() {
 fn oracle_prior_is_a_prefix_operator_everywhere() {
     let hierarchy = "FROM s1_h START WITH pid IS NULL CONNECT BY PRIOR id = pid";
     let (expr, alias) = first_select_item(&format!("SELECT PRIOR nm p {hierarchy}"));
-    assert!(matches!(expr, Expr::Prior(_)));
+    assert!(matches!(expr, Expr::Prior(..)));
     assert_eq!(alias.map(|alias| alias.value), Some("P".to_string()));
     let (expr, _) = first_select_item(&format!("SELECT PRIOR (nm) || 'x' {hierarchy}"));
     assert!(
         matches!(&expr, Expr::BinaryOp { left, op: BinaryOperator::StringConcat, .. }
-            if matches!(left.as_ref(), Expr::Prior(_))),
+            if matches!(left.as_ref(), Expr::Prior(..))),
         "{expr:?}"
     );
     let (expr, _) = first_select_item(&format!("SELECT PRIOR id + 10 {hierarchy}"));
     assert!(
         matches!(&expr, Expr::BinaryOp { left, op: BinaryOperator::Plus, .. }
-            if matches!(left.as_ref(), Expr::Prior(_))),
+            if matches!(left.as_ref(), Expr::Prior(..))),
         "{expr:?}"
     );
     for sql in [
@@ -5221,7 +5222,7 @@ fn oracle_hierarchical_clauses_round_trip() {
         select.connect_by.as_deref().expect("CONNECT BY");
     assert!(*nocycle);
     assert!(condition.is_some());
-    assert!(matches!(&relationships[0], Expr::BinaryOp { left, .. } if matches!(left.as_ref(), Expr::Prior(_))));
+    assert!(matches!(&relationships[0], Expr::BinaryOp { left, .. } if matches!(left.as_ref(), Expr::Prior(..))));
 }
 
 /// Oracle's vector distance operators are typed by their metric
@@ -5284,7 +5285,10 @@ fn oracle_vector_distance_operators_are_typed() {
         let SetExpr::Select(select) = query.body.as_ref() else {
             panic!("expected select");
         };
-        let Some(Expr::BinaryOp { left, op, right }) = select.selection.as_deref() else {
+        let Some(Expr::BinaryOp {
+            left, op, right, ..
+        }) = select.selection.as_deref()
+        else {
             panic!("{sql}: expected a comparison");
         };
         assert!(matches!(op, BinaryOperator::Eq | BinaryOperator::Gt), "{sql}");
@@ -7568,7 +7572,7 @@ fn oracle_match_recognize_running_and_final_qualify_calls() {
     }
     assert!(matches!(
         &measures[4].expr,
-        Expr::BinaryOp { left, op: BinaryOperator::Plus, right }
+        Expr::BinaryOp { left, op: BinaryOperator::Plus, right, .. }
             if matches!(left.as_ref(), Expr::Identifier(_))
                 && matches!(right.as_ref(), Expr::Identifier(_))
     ));
@@ -7586,6 +7590,7 @@ fn oracle_match_recognize_running_and_final_qualify_calls() {
             left,
             op: BinaryOperator::And,
             right,
+            ..
         } => {
             let Expr::BinaryOp { right: bound, .. } = left.as_ref() else {
                 panic!("expected v > RUNNING LAST(v, 1)");
@@ -7771,7 +7776,9 @@ fn oracle_into_targets_are_assignable_expressions() {
         ]
     );
     match &targets(2)[0] {
-        Expr::CompoundFieldAccess { root, access_chain } => {
+        Expr::CompoundFieldAccess {
+            root, access_chain, ..
+        } => {
             assert!(element(root.as_ref(), "c"));
             assert!(matches!(
                 access_chain.as_slice(),
@@ -7830,7 +7837,9 @@ fn oracle_fetch_and_dynamic_sql_targets_and_binds_are_typed() {
     assert_eq!(fetch.targets.len(), 2);
     assert!(element(&fetch.targets[0], "r.f"));
     match &fetch.targets[1] {
-        Expr::CompoundFieldAccess { root, access_chain } => {
+        Expr::CompoundFieldAccess {
+            root, access_chain, ..
+        } => {
             assert!(element(root.as_ref(), "t"));
             assert!(matches!(
                 access_chain.as_slice(),
@@ -7916,7 +7925,7 @@ fn oracle_fetch_and_dynamic_sql_targets_and_binds_are_typed() {
 #[test]
 fn oracle_bind_field_is_a_placeholder_with_field_access() {
     let bind_field = |expr: &Expr, bind: &str, field: &str, quoted: bool| {
-        matches!(expr, Expr::CompoundFieldAccess { root, access_chain }
+        matches!(expr, Expr::CompoundFieldAccess { root, access_chain, .. }
             if matches!(root.as_ref(), Expr::Value(value)
                 if matches!(&value.value, Value::Placeholder(name) if name.eq_ignore_ascii_case(bind)))
             && matches!(access_chain.as_slice(),

@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::ast::helpers::attached_token::AttachedToken;
 use crate::ast::{AstBox, BinaryOperator, Expr, VectorDistanceOperator};
 use crate::dialect::Dialect;
 use crate::dialect::Precedence;
@@ -194,11 +195,13 @@ impl Dialect for OracleDialect {
             return Some(parse_exponent(parser, expr, precedence));
         }
         let operator = vector_distance_operator(&parser.peek_token_ref().token)?;
+        let op_token = AttachedToken(parser.peek_token_ref().span, None);
         parser.advance_token();
         Some(parser.parse_subexpr(precedence).map(|right| Expr::BinaryOp {
             left: AstBox::new(expr.clone()),
             op: BinaryOperator::VectorDistance(operator),
             right: AstBox::new(right),
+            op_token,
         }))
     }
 }
@@ -496,6 +499,7 @@ fn vector_distance_operator(token: &BorrowedToken) -> Option<VectorDistanceOpera
 }
 
 fn parse_exponent(parser: &Parser, base: &Expr, precedence: u8) -> Result<Expr, ParserError> {
+    let op_token = AttachedToken(parser.peek_token_ref().span, None);
     parser.advance_token();
     parser.advance_token();
     if matches!(
@@ -515,5 +519,6 @@ fn parse_exponent(parser: &Parser, base: &Expr, precedence: u8) -> Result<Expr, 
         left: AstBox::new(base.clone()),
         op: BinaryOperator::PlSqlExponent,
         right: AstBox::new(exponent),
+        op_token,
     })
 }

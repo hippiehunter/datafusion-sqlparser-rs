@@ -477,6 +477,10 @@ pub struct Array {
 
     /// `true` for  `ARRAY[..]`, `false` for `[..]`
     pub named: bool,
+
+    /// The source extent, from `ARRAY` (or the `[` when unnamed) to the
+    /// closing `]`.
+    pub extent: AttachedToken,
 }
 
 impl fmt::Display for Array {
@@ -543,6 +547,8 @@ pub struct MdArray {
     pub dimensions: Vec<MdArrayDimension>,
     /// The array element values
     pub values: Vec<Expr>,
+    /// The source extent, from `MDARRAY` to the `]` closing the values.
+    pub extent: AttachedToken,
 }
 
 impl fmt::Display for MdArray {
@@ -577,6 +583,9 @@ pub struct Interval {
     /// will be `Second` and the `last_field` will be `None`),
     /// or as `__ TO SECOND(x)`.
     pub fractional_seconds_precision: Option<u64>,
+    /// The source extent, from `INTERVAL` to the last token of the
+    /// qualifier, or of the value when there is no qualifier.
+    pub extent: AttachedToken,
 }
 
 impl fmt::Display for Interval {
@@ -989,6 +998,9 @@ pub enum Expr {
     CompoundFieldAccess {
         root: Box<Expr>,
         access_chain: Vec<AccessExpr>,
+        /// The last token of the access chain: a subscript's closing `]` or
+        /// `)` belongs to no child, so the span ends here.
+        suffix_token: AttachedToken,
     },
     /// Access data nested in a value containing semi-structured data, such as
     /// the `VARIANT` type. For example `src:customer[0].name`.
@@ -997,6 +1009,8 @@ pub enum Expr {
         value: Box<Expr>,
         /// The path to the data to extract.
         path: JsonPath,
+        /// The last token of the path (for span tracking).
+        suffix_token: AttachedToken,
     },
     /// `IS FALSE` operator
     IsFalse {
@@ -1055,6 +1069,8 @@ pub enum Expr {
         expr: Box<Expr>,
         form: Option<NormalizationForm>,
         negated: bool,
+        /// Token for the last keyword in the expression (for span tracking)
+        suffix_token: AttachedToken,
     },
     /// `<expr> IS [ NOT ] JSON [ VALUE | ARRAY | OBJECT | SCALAR ] [ UNIQUE [ KEYS ] | WITH UNIQUE [ KEYS ] | WITHOUT UNIQUE [ KEYS ] ]`
     ///
@@ -1074,12 +1090,16 @@ pub enum Expr {
         json_mode: Option<JsonPredicateMode>,
         /// Oracle top-level scalar acceptance policy.
         scalar_policy: Option<JsonScalarPolicy>,
+        /// Token for the last token of the predicate (for span tracking)
+        suffix_token: AttachedToken,
     },
     /// Oracle floating-point and object type predicates.
     OracleIs {
         expr: Box<Expr>,
         negated: bool,
         predicate: OracleIsPredicate,
+        /// Token for the last token of the predicate (for span tracking)
+        suffix_token: AttachedToken,
     },
     /// `<expr> IS [ NOT ] DOCUMENT`
     ///
@@ -1089,6 +1109,8 @@ pub enum Expr {
         expr: Box<Expr>,
         /// Whether the predicate is negated (IS NOT DOCUMENT)
         negated: bool,
+        /// Token for the last keyword in the expression (for span tracking)
+        suffix_token: AttachedToken,
     },
     /// `<expr> IS [ NOT ] CONTENT`
     ///
@@ -1098,6 +1120,8 @@ pub enum Expr {
         expr: Box<Expr>,
         /// Whether the predicate is negated (IS NOT CONTENT)
         negated: bool,
+        /// Token for the last keyword in the expression (for span tracking)
+        suffix_token: AttachedToken,
     },
     /// `<expr> IS [ NOT ] LABELED <label>`
     ///
@@ -1145,6 +1169,8 @@ pub enum Expr {
         negated: bool,
         /// The graph pattern (MATCH clause)
         pattern: Box<GraphMatchClause>,
+        /// The source extent, from the first token to the closing `}`.
+        extent: AttachedToken,
     },
     /// `COUNT { [DISTINCT] <graph_pattern> [RETURN <expr>] }`
     ///
@@ -1152,6 +1178,8 @@ pub enum Expr {
     GraphCount {
         /// The graph subquery
         subquery: Box<GraphSubquery>,
+        /// The source extent, from the keyword to the closing `}`.
+        extent: AttachedToken,
     },
     /// `VALUE { <graph_pattern> RETURN <expr> }`
     ///
@@ -1159,6 +1187,8 @@ pub enum Expr {
     GraphValue {
         /// The graph subquery (must have RETURN clause)
         subquery: Box<GraphSubquery>,
+        /// The source extent, from the keyword to the closing `}`.
+        extent: AttachedToken,
     },
     /// `COLLECT { <graph_pattern> RETURN <expr> [ORDER BY ...] [LIMIT ...] }`
     ///
@@ -1166,6 +1196,8 @@ pub enum Expr {
     GraphCollect {
         /// The graph subquery (must have RETURN clause)
         subquery: Box<GraphSubquery>,
+        /// The source extent, from the keyword to the closing `}`.
+        extent: AttachedToken,
     },
     /// `SUM { <graph_pattern> RETURN <expr> }`
     ///
@@ -1173,6 +1205,8 @@ pub enum Expr {
     GraphSum {
         /// The graph subquery (must have RETURN clause)
         subquery: Box<GraphSubquery>,
+        /// The source extent, from the keyword to the closing `}`.
+        extent: AttachedToken,
     },
     /// `AVG { <graph_pattern> RETURN <expr> }`
     ///
@@ -1180,6 +1214,8 @@ pub enum Expr {
     GraphAvg {
         /// The graph subquery (must have RETURN clause)
         subquery: Box<GraphSubquery>,
+        /// The source extent, from the keyword to the closing `}`.
+        extent: AttachedToken,
     },
     /// `MIN { <graph_pattern> RETURN <expr> }`
     ///
@@ -1187,6 +1223,8 @@ pub enum Expr {
     GraphMin {
         /// The graph subquery (must have RETURN clause)
         subquery: Box<GraphSubquery>,
+        /// The source extent, from the keyword to the closing `}`.
+        extent: AttachedToken,
     },
     /// `MAX { <graph_pattern> RETURN <expr> }`
     ///
@@ -1194,6 +1232,8 @@ pub enum Expr {
     GraphMax {
         /// The graph subquery (must have RETURN clause)
         subquery: Box<GraphSubquery>,
+        /// The source extent, from the keyword to the closing `}`.
+        extent: AttachedToken,
     },
     /// `ALL(x IN collection | predicate)` or `ANY(x IN collection | predicate)`
     ///
@@ -1208,6 +1248,8 @@ pub enum Expr {
         collection: Box<Expr>,
         /// The predicate expression: x.active = true
         predicate: Box<Expr>,
+        /// The source extent, from `ALL` or `ANY` to the closing `)`.
+        extent: AttachedToken,
     },
     /// `[ NOT ] IN (val1, val2, ...)`
     InList {
@@ -1225,12 +1267,17 @@ pub enum Expr {
         expr: Box<Expr>,
         subquery: Box<Query>,
         negated: bool,
+        /// The `)` that closes the subquery, which the query's own span does
+        /// not reach.
+        close_paren_token: AttachedToken,
     },
     /// `[ NOT ] IN UNNEST(array_expression)`
     InUnnest {
         expr: Box<Expr>,
         array_expr: Box<Expr>,
         negated: bool,
+        /// The `)` that closes `UNNEST(...)`.
+        close_paren_token: AttachedToken,
     },
     /// `<expr> [ NOT ] BETWEEN [ SYMMETRIC | ASYMMETRIC ] <low> AND <high>`
     Between {
@@ -1246,6 +1293,9 @@ pub enum Expr {
         left: Box<Expr>,
         op: BinaryOperator,
         right: Box<Expr>,
+        /// The first token of the operator, where PostgreSQL reports a failed
+        /// operator lookup.
+        op_token: AttachedToken,
     },
     /// `[NOT] LIKE [ANY | ALL] <pattern> [ESCAPE <escape_character>]`
     Like {
@@ -1255,6 +1305,9 @@ pub enum Expr {
         expr: Box<Expr>,
         pattern: Box<Expr>,
         escape_char: Option<Value>,
+        /// The last token of the predicate: the escape character, which has
+        /// no span of its own, when there is one (for span tracking).
+        suffix_token: AttachedToken,
     },
     /// Oracle character comparison variants `LIKEC`, `LIKE2`, and `LIKE4`.
     OracleLike {
@@ -1263,6 +1316,8 @@ pub enum Expr {
         expr: Box<Expr>,
         pattern: Box<Expr>,
         escape_char: Option<Value>,
+        /// The last token of the predicate (for span tracking).
+        suffix_token: AttachedToken,
     },
     /// `ILIKE` (case-insensitive `LIKE`)
     ILike {
@@ -1272,6 +1327,8 @@ pub enum Expr {
         expr: Box<Expr>,
         pattern: Box<Expr>,
         escape_char: Option<Value>,
+        /// The last token of the predicate (for span tracking).
+        suffix_token: AttachedToken,
     },
     /// `[NOT] SIMILAR TO <pattern> [ESCAPE <escape>]`. PostgreSQL accepts any
     /// expression as the escape (`ESCAPE c`, `ESCAPE $1`, `ESCAPE '#' || ''`).
@@ -1296,12 +1353,16 @@ pub enum Expr {
         right: Box<Expr>,
         // ANY and SOME are synonymous in SQL standard
         is_some: bool,
+        /// The `)` that closes the operand (for span tracking).
+        close_paren_token: AttachedToken,
     },
     /// `ALL` operation e.g. `foo > ALL(bar)`; PostgreSQL also allows any symbolic operator such as `<@`
     AllOp {
         left: Box<Expr>,
         compare_op: BinaryOperator,
         right: Box<Expr>,
+        /// The `)` that closes the operand (for span tracking).
+        close_paren_token: AttachedToken,
     },
     /// Unary operation e.g. `NOT foo`
     UnaryOp {
@@ -1327,6 +1388,8 @@ pub enum Expr {
         ///
         /// [MSSQL]: https://learn.microsoft.com/en-us/sql/t-sql/functions/cast-and-convert-transact-sql?view=sql-server-ver16#style
         styles: Vec<Expr>,
+        /// The source extent, from `CONVERT` to the closing `)`.
+        extent: AttachedToken,
     },
     /// `CAST` an expression to a different data type e.g. `CAST(foo AS VARCHAR(123))`
     Cast {
@@ -1335,6 +1398,10 @@ pub enum Expr {
         data_type: DataType,
         /// Optional CAST(string_expression AS type FORMAT format_string_expression)
         format: Option<CastFormat>,
+        /// The source extent of the cast's own syntax: from the `CAST`
+        /// keyword (or its variants) to the closing `)`, or from `::` to the
+        /// last token of the type name. The data type has no span of its own.
+        extent: AttachedToken,
     },
     /// AT a timestamp to a different timezone e.g. `FROM_UNIXTIME(0) AT TIME ZONE 'UTC-06:00'`
     AtTimeZone {
@@ -1344,21 +1411,29 @@ pub enum Expr {
     /// Convert a timestamp with time zone to the current session time zone.
     AtLocal {
         timestamp: Box<Expr>,
+        /// The `LOCAL` keyword (for span tracking).
+        suffix_token: AttachedToken,
     },
     /// Oracle `TRANSLATE(expr USING character_set)` expression.
     OracleTranslateUsing {
         expr: Box<Expr>,
         character_set: ObjectName,
+        /// The source extent, from `TRANSLATE` to the closing `)`.
+        extent: AttachedToken,
     },
     /// Oracle `TREAT(expr AS type)` expression.
     OracleTreat {
         expr: Box<Expr>,
         data_type: DataType,
+        /// The source extent, from `TREAT` to the closing `)`.
+        extent: AttachedToken,
     },
-    /// Oracle cursor expression.
-    Cursor(Box<Query>),
-    /// Oracle multiset subquery expression.
-    Multiset(Box<Query>),
+    /// Oracle cursor expression, with its source extent from `CURSOR` to the
+    /// closing `)`.
+    Cursor(Box<Query>, AttachedToken),
+    /// Oracle multiset subquery expression, with its source extent from
+    /// `MULTISET` to the closing `)`.
+    Multiset(Box<Query>, AttachedToken),
     /// Extract a field from a timestamp e.g. `EXTRACT(MONTH FROM foo)`
     /// Or `EXTRACT(MONTH, foo)`
     ///
@@ -1370,6 +1445,8 @@ pub enum Expr {
         field: DateTimeField,
         syntax: ExtractSyntax,
         expr: Box<Expr>,
+        /// The source extent, from `EXTRACT` to the closing `)`.
+        extent: AttachedToken,
     },
     /// ```sql
     /// CEIL(<expr> [TO DateTimeField])
@@ -1380,6 +1457,8 @@ pub enum Expr {
     Ceil {
         expr: Box<Expr>,
         field: CeilFloorKind,
+        /// The source extent, from `CEIL` to the closing `)`.
+        extent: AttachedToken,
     },
     /// ```sql
     /// FLOOR(<expr> [TO DateTimeField])
@@ -1390,6 +1469,8 @@ pub enum Expr {
     Floor {
         expr: Box<Expr>,
         field: CeilFloorKind,
+        /// The source extent, from `FLOOR` to the closing `)`.
+        extent: AttachedToken,
     },
     /// ```sql
     /// POSITION(<expr> in <expr>)
@@ -1397,6 +1478,8 @@ pub enum Expr {
     Position {
         expr: Box<Expr>,
         r#in: Box<Expr>,
+        /// The source extent, from `POSITION` to the closing `)`.
+        extent: AttachedToken,
     },
     /// ```sql
     /// SUBSTRING(<expr> [FROM <expr>] [FOR <expr>])
@@ -1418,6 +1501,9 @@ pub enum Expr {
         /// true if the expression is represented using the `SUBSTR` shorthand
         /// This flag is used for formatting.
         shorthand: bool,
+        /// The source extent, from `SUBSTRING` (or `SUBSTR`) to the closing
+        /// `)`.
+        extent: AttachedToken,
     },
     /// The SQL-standard regular expression substring function.
     ///
@@ -1428,13 +1514,16 @@ pub enum Expr {
         expr: Box<Expr>,
         pattern: Box<Expr>,
         escape: Box<Expr>,
+        /// The source extent, from `SUBSTRING` to the closing `)`.
+        extent: AttachedToken,
     },
-    /// The collation of an expression, as a function-like construct.
+    /// The collation of an expression, as a function-like construct, with
+    /// its source extent from `COLLATION` to the closing `)`.
     ///
     /// ```sql
     /// COLLATION FOR (<expr>)
     /// ```
-    CollationFor(Box<Expr>),
+    CollationFor(Box<Expr>, AttachedToken),
     /// ```sql
     /// TRIM([BOTH | LEADING | TRAILING] [<expr> FROM] <expr>)
     /// TRIM(<expr>)
@@ -1446,6 +1535,8 @@ pub enum Expr {
         trim_where: Option<TrimWhereField>,
         trim_what: Option<Box<Expr>>,
         trim_characters: Option<Vec<Expr>>,
+        /// The source extent, from `TRIM` to the closing `)`.
+        extent: AttachedToken,
     },
     /// ```sql
     /// OVERLAY(<expr> PLACING <expr> FROM <expr>[ FOR <expr> ]
@@ -1455,6 +1546,8 @@ pub enum Expr {
         overlay_what: Box<Expr>,
         overlay_from: Box<Expr>,
         overlay_for: Option<Box<Expr>>,
+        /// The source extent, from `OVERLAY` to the closing `)`.
+        extent: AttachedToken,
     },
     /// `expr COLLATE collation`
     Collate {
@@ -1464,8 +1557,9 @@ pub enum Expr {
         collate_token: AttachedToken,
         collation: ObjectName,
     },
-    /// Nested expression e.g. `(foo > bar)` or `(1)`
-    Nested(Box<Expr>),
+    /// Nested expression e.g. `(foo > bar)` or `(1)`, with its source extent
+    /// from the `(` to the `)`.
+    Nested(Box<Expr>, AttachedToken),
     /// A literal value, such as string, number, date or NULL
     Value(ValueWithSpan),
     /// Prefixed expression, e.g. introducer strings, projection prefix
@@ -1487,6 +1581,8 @@ pub enum Expr {
         aggregate: Box<Expr>,
         rank: OracleKeepRank,
         order_by: Vec<OrderByExpr>,
+        /// The `)` that closes the `KEEP (...)` clause (for span tracking).
+        close_paren_token: AttachedToken,
     },
     /// `XMLPARSE(DOCUMENT|CONTENT <expr> [PRESERVE|STRIP WHITESPACE])`
     ///
@@ -1498,6 +1594,8 @@ pub enum Expr {
         expr: Box<Expr>,
         /// Optional whitespace handling
         whitespace: Option<XmlWhitespace>,
+        /// The source extent, from `XMLPARSE` to the closing `)`.
+        extent: AttachedToken,
     },
     /// `XMLSERIALIZE(DOCUMENT|CONTENT <expr> AS <type> [ENCODING <charset>] [VERSION '<version>'] [INDENT|NO INDENT])`
     ///
@@ -1515,6 +1613,8 @@ pub enum Expr {
         version: Option<String>,
         /// Optional indentation (true for INDENT, false for NO INDENT, None for neither)
         indent: Option<bool>,
+        /// The source extent, from `XMLSERIALIZE` to the closing `)`.
+        extent: AttachedToken,
     },
     /// `XMLROOT(<xml>, VERSION {<expr> | NO VALUE} [, STANDALONE {YES | NO | NO VALUE}])`
     ///
@@ -1523,6 +1623,8 @@ pub enum Expr {
         xml: Box<Expr>,
         version: Box<XmlRootVersion>,
         standalone: Option<XmlRootStandalone>,
+        /// The source extent, from `XMLROOT` to the closing `)`.
+        extent: AttachedToken,
     },
     /// `XMLPI(NAME <target> [, <content>])`
     ///
@@ -1532,6 +1634,8 @@ pub enum Expr {
         name: Ident,
         /// Optional content expression
         content: Option<Box<Expr>>,
+        /// The source extent, from `XMLPI` to the closing `)`.
+        extent: AttachedToken,
     },
     /// `XMLELEMENT(NAME <name> [, XMLATTRIBUTES(...)] [, <content>...])`
     ///
@@ -1543,6 +1647,8 @@ pub enum Expr {
         attributes: Option<Vec<XmlAttribute>>,
         /// Content expressions
         content: Vec<Expr>,
+        /// The source extent, from `XMLELEMENT` to the closing `)`.
+        extent: AttachedToken,
     },
     /// `XMLFOREST(expr [AS name], ...)`
     ///
@@ -1550,6 +1656,8 @@ pub enum Expr {
     XmlForest {
         /// List of expressions with optional aliases
         elements: Vec<XmlForestElement>,
+        /// The source extent, from `XMLFOREST` to the closing `)`.
+        extent: AttachedToken,
     },
     /// `CASE [<operand>] WHEN <condition> THEN <result> ... [ELSE <result>] END`
     ///
@@ -1568,23 +1676,31 @@ pub enum Expr {
     Exists {
         subquery: Box<Query>,
         negated: bool,
+        /// The source extent, from `EXISTS` (or the `NOT` before it) to the
+        /// closing `)`.
+        extent: AttachedToken,
     },
     /// A parenthesized subquery `(SELECT ...)`, used in expression like
-    /// `SELECT (subquery) AS x` or `WHERE (subquery) = x`
-    Subquery(Box<Query>),
-    /// The `GROUPING SETS` expr.
-    GroupingSets(Vec<Vec<Expr>>),
+    /// `SELECT (subquery) AS x` or `WHERE (subquery) = x`, with its source
+    /// extent from the `(` to the `)`.
+    Subquery(Box<Query>, AttachedToken),
+    /// The `GROUPING SETS` expr, with its source extent from `GROUPING` to
+    /// the closing `)`.
+    GroupingSets(Vec<Vec<Expr>>, AttachedToken),
     /// `GROUPING SETS ( <grouping element>, ... )` whose elements are not all
     /// parenthesized column lists: bare expressions, `ROLLUP`/`CUBE`, or nested
     /// `GROUPING SETS`. The all-parenthesized spelling keeps using
-    /// [`Expr::GroupingSets`].
-    GroupingSetsElements(Vec<Expr>),
-    /// The `CUBE` expr.
-    Cube(Vec<Vec<Expr>>),
-    /// The `ROLLUP` expr.
-    Rollup(Vec<Vec<Expr>>),
-    /// ROW / TUPLE a single value, such as `SELECT (1, 2)`
-    Tuple(Vec<Expr>),
+    /// [`Expr::GroupingSets`]. The token is the source extent, from
+    /// `GROUPING` to the closing `)`.
+    GroupingSetsElements(Vec<Expr>, AttachedToken),
+    /// The `CUBE` expr, with its source extent from `CUBE` to the closing `)`.
+    Cube(Vec<Vec<Expr>>, AttachedToken),
+    /// The `ROLLUP` expr, with its source extent from `ROLLUP` to the closing
+    /// `)`.
+    Rollup(Vec<Vec<Expr>>, AttachedToken),
+    /// ROW / TUPLE a single value, such as `SELECT (1, 2)`, with its source
+    /// extent from the `(` to the `)`.
+    Tuple(Vec<Expr>, AttachedToken),
     /// `Struct` literal expression
     /// Syntax:
     /// ```sql
@@ -1596,6 +1712,8 @@ pub enum Expr {
         values: Vec<Expr>,
         /// Struct field definitions.
         fields: Vec<StructField>,
+        /// The source extent, from `STRUCT` to the closing `)`.
+        extent: AttachedToken,
     },
     /// An array expression e.g. `ARRAY[1, 2]`
     Array(Array),
@@ -1622,6 +1740,8 @@ pub enum Expr {
         match_value: Value,
         /// `<search modifier>`
         opt_search_modifier: Option<SearchModifier>,
+        /// The source extent, from `MATCH` to the `)` closing `AGAINST`.
+        extent: AttachedToken,
     },
     Wildcard(AttachedToken),
     /// Qualified wildcard, e.g. `alias.*` or `schema.table.*`.
@@ -1640,11 +1760,13 @@ pub enum Expr {
     /// SELECT t1.c1, t2.c2 FROM t1 LEFT OUTER JOIN t2 ON t1.c1 = t2.c2
     /// ```
     ///
-    OuterJoin(Box<Expr>),
+    /// The token is the `)` that ends the `(+)`.
+    OuterJoin(Box<Expr>, AttachedToken),
     /// `PRIOR expr`: the operand evaluated on the parent row of a
     /// hierarchical query. Oracle accepts it in the select list, `WHERE`
-    /// and `ORDER BY` as well as in `CONNECT BY`.
-    Prior(Box<Expr>),
+    /// and `ORDER BY` as well as in `CONNECT BY`. The token is the `PRIOR`
+    /// keyword.
+    Prior(Box<Expr>, AttachedToken),
     /// Oracle's `CONNECT_BY_ROOT expr`: the operand evaluated on the root row
     /// of the current row's hierarchy. It binds as tightly as `PRIOR`
     /// (`CONNECT_BY_ROOT a || b` is `(CONNECT_BY_ROOT a) || b`) and may carry
@@ -1682,6 +1804,8 @@ pub enum Expr {
         compare_op: BinaryOperator,
         quantifier: ListQuantifier,
         list: Vec<Expr>,
+        /// The `)` that closes the list (for span tracking).
+        close_paren_token: AttachedToken,
     },
     /// A lambda function.
     ///
@@ -1703,10 +1827,14 @@ pub enum Expr {
     Period {
         start: Box<Expr>,
         end: Box<Expr>,
+        /// The source extent, from `PERIOD` to the closing `)`.
+        extent: AttachedToken,
     },
     /// SQL:2016 T176: `NEXT VALUE FOR <sequence_name>`
     NextValueFor {
         sequence_name: ObjectName,
+        /// The source extent, from `NEXT` to the end of the sequence name.
+        extent: AttachedToken,
     },
     /// `CURRENT OF cursor_name`
     ///
@@ -1716,6 +1844,8 @@ pub enum Expr {
     /// See [PostgreSQL](https://www.postgresql.org/docs/current/sql-update.html)
     CurrentOf {
         cursor_name: Ident,
+        /// The source extent, from `CURRENT` to the cursor name.
+        extent: AttachedToken,
     },
     /// The SQL/JSON `<JSON value expression>`: an expression carrying an
     /// explicit `FORMAT JSON [ENCODING ...]` clause, e.g. `'1' FORMAT JSON`.
@@ -1857,6 +1987,9 @@ pub struct LambdaFunction {
     pub params: OneOrManyWithParens<Ident>,
     /// The body of the lambda function.
     pub body: Box<Expr>,
+    /// The source extent, from the first parameter (or the `(` before the
+    /// parameters) to the end of the body.
+    pub extent: AttachedToken,
 }
 
 impl fmt::Display for LambdaFunction {
@@ -2051,14 +2184,16 @@ fn fmt_binary_or_nested_expr_iterative(expr: &Expr, f: &mut fmt::Formatter) -> f
     while let Some(frame) = frames.pop() {
         match frame {
             Frame::Expr(expr) => match expr {
-                Expr::BinaryOp { left, op, right } => {
+                Expr::BinaryOp {
+                    left, op, right, ..
+                } => {
                     frames.push(Frame::Expr(right));
                     frames.push(Frame::Str(" "));
                     frames.push(Frame::Operator(op));
                     frames.push(Frame::Str(" "));
                     frames.push(Frame::Expr(left));
                 }
-                Expr::Nested(inner) => {
+                Expr::Nested(inner, _) => {
                     frames.push(Frame::Str(")"));
                     frames.push(Frame::Expr(inner));
                     frames.push(Frame::Str("("));
@@ -2076,7 +2211,7 @@ fn fmt_binary_or_nested_expr_iterative(expr: &Expr, f: &mut fmt::Formatter) -> f
 impl fmt::Display for Expr {
     #[cfg_attr(feature = "recursive-protection", recursive::recursive)]
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        if matches!(self, Expr::BinaryOp { .. } | Expr::Nested(_)) {
+        if matches!(self, Expr::BinaryOp { .. } | Expr::Nested(..)) {
             return fmt_binary_or_nested_expr_iterative(self, f);
         }
 
@@ -2085,7 +2220,9 @@ impl fmt::Display for Expr {
             Expr::Wildcard(_) => f.write_str("*"),
             Expr::QualifiedWildcard(prefix, _) => write!(f, "{prefix}.*"),
             Expr::CompoundIdentifier(s) => write!(f, "{}", display_separated(s, ".")),
-            Expr::CompoundFieldAccess { root, access_chain } => {
+            Expr::CompoundFieldAccess {
+                root, access_chain, ..
+            } => {
                 write!(f, "{root}")?;
                 for field in access_chain {
                     write!(f, "{field}")?;
@@ -2116,6 +2253,7 @@ impl fmt::Display for Expr {
                 expr,
                 subquery,
                 negated,
+                ..
             } => write!(
                 f,
                 "{} {}IN ({})",
@@ -2127,6 +2265,7 @@ impl fmt::Display for Expr {
                 expr,
                 array_expr,
                 negated,
+                ..
             } => write!(
                 f,
                 "{} {}IN UNNEST({})",
@@ -2149,13 +2288,16 @@ impl fmt::Display for Expr {
                 low,
                 high
             ),
-            Expr::BinaryOp { left, op, right } => write!(f, "{left} {op} {right}"),
+            Expr::BinaryOp {
+                left, op, right, ..
+            } => write!(f, "{left} {op} {right}"),
             Expr::Like {
                 negated,
                 expr,
                 pattern,
                 escape_char,
                 quantifier,
+                ..
             } => {
                 write!(
                     f,
@@ -2176,6 +2318,7 @@ impl fmt::Display for Expr {
                 expr,
                 pattern,
                 escape_char,
+                ..
             } => {
                 write!(
                     f,
@@ -2196,6 +2339,7 @@ impl fmt::Display for Expr {
                 pattern,
                 escape_char,
                 quantifier,
+                ..
             } => {
                 write!(
                     f,
@@ -2227,6 +2371,7 @@ impl fmt::Display for Expr {
                 expr,
                 form,
                 negated,
+                ..
             } => {
                 let not_ = if *negated { "NOT " } else { "" };
                 if form.is_none() {
@@ -2249,6 +2394,7 @@ impl fmt::Display for Expr {
                 format_json,
                 json_mode,
                 scalar_policy,
+                ..
             } => {
                 let not_ = if *negated { "NOT " } else { "" };
                 write!(f, "{expr} IS {not_}JSON")?;
@@ -2273,16 +2419,17 @@ impl fmt::Display for Expr {
                 expr,
                 negated,
                 predicate,
+                ..
             } => write!(
                 f,
                 "{expr} IS {}{predicate}",
                 if *negated { "NOT " } else { "" }
             ),
-            Expr::IsDocument { expr, negated } => {
+            Expr::IsDocument { expr, negated, .. } => {
                 let not_ = if *negated { "NOT " } else { "" };
                 write!(f, "{expr} IS {not_}DOCUMENT")
             }
-            Expr::IsContent { expr, negated } => {
+            Expr::IsContent { expr, negated, .. } => {
                 let not_ = if *negated { "NOT " } else { "" };
                 write!(f, "{expr} IS {not_}CONTENT")
             }
@@ -2303,29 +2450,31 @@ impl fmt::Display for Expr {
             Expr::IsSameAs { left, right } => {
                 write!(f, "{left} IS SAME AS {right}")
             }
-            Expr::GraphExists { negated, pattern } => {
+            Expr::GraphExists {
+                negated, pattern, ..
+            } => {
                 let not_ = if *negated { "NOT " } else { "" };
                 write!(f, "{not_}EXISTS {{ {pattern} }}")
             }
-            Expr::GraphCount { subquery } => {
+            Expr::GraphCount { subquery, .. } => {
                 write!(f, "COUNT {{ {subquery} }}")
             }
-            Expr::GraphValue { subquery } => {
+            Expr::GraphValue { subquery, .. } => {
                 write!(f, "VALUE {{ {subquery} }}")
             }
-            Expr::GraphCollect { subquery } => {
+            Expr::GraphCollect { subquery, .. } => {
                 write!(f, "COLLECT {{ {subquery} }}")
             }
-            Expr::GraphSum { subquery } => {
+            Expr::GraphSum { subquery, .. } => {
                 write!(f, "SUM {{ {subquery} }}")
             }
-            Expr::GraphAvg { subquery } => {
+            Expr::GraphAvg { subquery, .. } => {
                 write!(f, "AVG {{ {subquery} }}")
             }
-            Expr::GraphMin { subquery } => {
+            Expr::GraphMin { subquery, .. } => {
                 write!(f, "MIN {{ {subquery} }}")
             }
-            Expr::GraphMax { subquery } => {
+            Expr::GraphMax { subquery, .. } => {
                 write!(f, "MAX {{ {subquery} }}")
             }
             Expr::QuantifiedPredicate {
@@ -2333,6 +2482,7 @@ impl fmt::Display for Expr {
                 variables,
                 collection,
                 predicate,
+                ..
             } => {
                 write!(f, "{quantifier}({variables} IN {collection} | {predicate})")
             }
@@ -2363,8 +2513,9 @@ impl fmt::Display for Expr {
                 compare_op,
                 right,
                 is_some,
+                ..
             } => {
-                let add_parens = !matches!(right.as_ref(), Expr::Subquery(_));
+                let add_parens = !matches!(right.as_ref(), Expr::Subquery(..));
                 write!(
                     f,
                     "{left} {compare_op} {}{}{right}{}",
@@ -2377,8 +2528,9 @@ impl fmt::Display for Expr {
                 left,
                 compare_op,
                 right,
+                ..
             } => {
-                let add_parens = !matches!(right.as_ref(), Expr::Subquery(_));
+                let add_parens = !matches!(right.as_ref(), Expr::Subquery(..));
                 write!(
                     f,
                     "{left} {compare_op} ALL{}{right}{}",
@@ -2419,6 +2571,7 @@ impl fmt::Display for Expr {
                 data_type,
                 charset,
                 styles,
+                ..
             } => {
                 write!(f, "{}CONVERT(", if *is_try { "TRY_" } else { "" })?;
                 if let Some(data_type) = data_type {
@@ -2444,6 +2597,7 @@ impl fmt::Display for Expr {
                 expr,
                 data_type,
                 format,
+                ..
             } => match kind {
                 CastKind::Cast => {
                     if let Some(format) = format {
@@ -2467,29 +2621,30 @@ impl fmt::Display for Expr {
                 field,
                 syntax,
                 expr,
+                ..
             } => match syntax {
                 ExtractSyntax::From => write!(f, "EXTRACT({field} FROM {expr})"),
                 ExtractSyntax::Comma => write!(f, "EXTRACT({field}, {expr})"),
             },
-            Expr::Ceil { expr, field } => match field {
+            Expr::Ceil { expr, field, .. } => match field {
                 CeilFloorKind::DateTimeField(DateTimeField::NoDateTime) => {
                     write!(f, "CEIL({expr})")
                 }
                 CeilFloorKind::DateTimeField(dt_field) => write!(f, "CEIL({expr} TO {dt_field})"),
                 CeilFloorKind::Scale(s) => write!(f, "CEIL({expr}, {s})"),
             },
-            Expr::Floor { expr, field } => match field {
+            Expr::Floor { expr, field, .. } => match field {
                 CeilFloorKind::DateTimeField(DateTimeField::NoDateTime) => {
                     write!(f, "FLOOR({expr})")
                 }
                 CeilFloorKind::DateTimeField(dt_field) => write!(f, "FLOOR({expr} TO {dt_field})"),
                 CeilFloorKind::Scale(s) => write!(f, "FLOOR({expr}, {s})"),
             },
-            Expr::Position { expr, r#in } => write!(f, "POSITION({expr} IN {in})"),
+            Expr::Position { expr, r#in, .. } => write!(f, "POSITION({expr} IN {in})"),
             Expr::Collate {
                 expr, collation, ..
             } => write!(f, "{expr} COLLATE {collation}"),
-            Expr::Nested(ast) => write!(f, "({ast})"),
+            Expr::Nested(ast, _) => write!(f, "({ast})"),
             Expr::Value(v) => write!(f, "{v}"),
             Expr::Prefixed { prefix, value } => write!(f, "{prefix} {value}"),
             Expr::TypedString(ts) => ts.fmt(f),
@@ -2498,6 +2653,7 @@ impl fmt::Display for Expr {
                 aggregate,
                 rank,
                 order_by,
+                ..
             } => write!(
                 f,
                 "{aggregate} KEEP (DENSE_RANK {rank} ORDER BY {})",
@@ -2507,6 +2663,7 @@ impl fmt::Display for Expr {
                 document_or_content,
                 expr,
                 whitespace,
+                ..
             } => {
                 write!(f, "XMLPARSE({document_or_content} {expr}")?;
                 if let Some(ws) = whitespace {
@@ -2521,6 +2678,7 @@ impl fmt::Display for Expr {
                 encoding,
                 version,
                 indent,
+                ..
             } => {
                 write!(f, "XMLSERIALIZE({document_or_content} {expr} AS {as_type}")?;
                 if let Some(enc) = encoding {
@@ -2538,6 +2696,7 @@ impl fmt::Display for Expr {
                 xml,
                 version,
                 standalone,
+                ..
             } => {
                 write!(f, "XMLROOT({xml}, {version}")?;
                 if let Some(standalone) = standalone {
@@ -2545,7 +2704,7 @@ impl fmt::Display for Expr {
                 }
                 write!(f, ")")
             }
-            Expr::XmlPi { name, content } => {
+            Expr::XmlPi { name, content, .. } => {
                 write!(f, "XMLPI(NAME {name}")?;
                 if let Some(c) = content {
                     write!(f, ", {c}")?;
@@ -2556,6 +2715,7 @@ impl fmt::Display for Expr {
                 name,
                 attributes,
                 content,
+                ..
             } => {
                 write!(f, "XMLELEMENT(NAME {name}")?;
                 if let Some(attrs) = attributes {
@@ -2575,7 +2735,7 @@ impl fmt::Display for Expr {
                 }
                 write!(f, ")")
             }
-            Expr::XmlForest { elements } => {
+            Expr::XmlForest { elements, .. } => {
                 write!(f, "XMLFOREST(")?;
                 for (i, elem) in elements.iter().enumerate() {
                     if i > 0 {
@@ -2610,14 +2770,16 @@ impl fmt::Display for Expr {
                 SpaceOrNewline.fmt(f)?;
                 f.write_str("END")
             }
-            Expr::Exists { subquery, negated } => write!(
+            Expr::Exists {
+                subquery, negated, ..
+            } => write!(
                 f,
                 "{}EXISTS ({})",
                 if *negated { "NOT " } else { "" },
                 subquery
             ),
-            Expr::Subquery(s) => write!(f, "({s})"),
-            Expr::GroupingSets(sets) => {
+            Expr::Subquery(s, _) => write!(f, "({s})"),
+            Expr::GroupingSets(sets, _) => {
                 write!(f, "GROUPING SETS (")?;
                 let mut sep = "";
                 for set in sets {
@@ -2627,10 +2789,10 @@ impl fmt::Display for Expr {
                 }
                 write!(f, ")")
             }
-            Expr::GroupingSetsElements(elements) => {
+            Expr::GroupingSetsElements(elements, _) => {
                 write!(f, "GROUPING SETS ({})", display_comma_separated(elements))
             }
-            Expr::Cube(sets) => {
+            Expr::Cube(sets, _) => {
                 write!(f, "CUBE (")?;
                 let mut sep = "";
                 for set in sets {
@@ -2644,7 +2806,7 @@ impl fmt::Display for Expr {
                 }
                 write!(f, ")")
             }
-            Expr::Rollup(sets) => {
+            Expr::Rollup(sets, _) => {
                 write!(f, "ROLLUP (")?;
                 let mut sep = "";
                 for set in sets {
@@ -2664,6 +2826,7 @@ impl fmt::Display for Expr {
                 substring_for,
                 special,
                 shorthand,
+                ..
             } => {
                 f.write_str("SUBSTR")?;
                 if !*shorthand {
@@ -2692,6 +2855,7 @@ impl fmt::Display for Expr {
                 overlay_what,
                 overlay_from,
                 overlay_for,
+                ..
             } => {
                 write!(
                     f,
@@ -2709,15 +2873,17 @@ impl fmt::Display for Expr {
                 expr,
                 pattern,
                 escape,
+                ..
             } => {
                 write!(f, "SUBSTRING({expr} SIMILAR {pattern} ESCAPE {escape})")
             }
-            Expr::CollationFor(expr) => write!(f, "COLLATION FOR ({expr})"),
+            Expr::CollationFor(expr, _) => write!(f, "COLLATION FOR ({expr})"),
             Expr::Trim {
                 expr,
                 trim_where,
                 trim_what,
                 trim_characters,
+                ..
             } => {
                 write!(f, "TRIM(")?;
                 if let Some(ident) = trim_where {
@@ -2734,10 +2900,10 @@ impl fmt::Display for Expr {
 
                 write!(f, ")")
             }
-            Expr::Tuple(exprs) => {
+            Expr::Tuple(exprs, _) => {
                 write!(f, "({})", display_comma_separated(exprs))
             }
-            Expr::Struct { values, fields } => {
+            Expr::Struct { values, fields, .. } => {
                 if !fields.is_empty() {
                     write!(
                         f,
@@ -2755,7 +2921,7 @@ impl fmt::Display for Expr {
             Expr::MdArray(mdarray) => {
                 write!(f, "{mdarray}")
             }
-            Expr::JsonAccess { value, path } => {
+            Expr::JsonAccess { value, path, .. } => {
                 write!(f, "{value}{path}")
             }
             Expr::AtTimeZone {
@@ -2764,20 +2930,23 @@ impl fmt::Display for Expr {
             } => {
                 write!(f, "{timestamp} AT TIME ZONE {time_zone}")
             }
-            Expr::AtLocal { timestamp } => {
+            Expr::AtLocal { timestamp, .. } => {
                 write!(f, "{timestamp} AT LOCAL")
             }
             Expr::OracleTranslateUsing {
                 expr,
                 character_set,
+                ..
             } => write!(f, "TRANSLATE({expr} USING {character_set})"),
-            Expr::OracleTreat { expr, data_type } => {
+            Expr::OracleTreat {
+                expr, data_type, ..
+            } => {
                 write!(f, "TREAT({expr} AS {data_type})")
             }
-            Expr::Cursor(query) => {
+            Expr::Cursor(query, _) => {
                 write!(f, "CURSOR({query})")
             }
-            Expr::Multiset(query) => {
+            Expr::Multiset(query, _) => {
                 write!(f, "MULTISET({query})")
             }
             Expr::Interval(interval) => {
@@ -2787,6 +2956,7 @@ impl fmt::Display for Expr {
                 columns,
                 match_value: match_expr,
                 opt_search_modifier,
+                ..
             } => {
                 write!(f, "MATCH ({}) AGAINST ", display_comma_separated(columns),)?;
 
@@ -2798,10 +2968,10 @@ impl fmt::Display for Expr {
 
                 Ok(())
             }
-            Expr::OuterJoin(expr) => {
+            Expr::OuterJoin(expr, _) => {
                 write!(f, "{expr} (+)")
             }
-            Expr::Prior(expr) => write!(f, "PRIOR {expr}"),
+            Expr::Prior(expr, _) => write!(f, "PRIOR {expr}"),
             Expr::ConnectByRoot { expr, .. } => write!(f, "CONNECT_BY_ROOT {expr}"),
             Expr::HierarchicalPseudoColumn { pseudocolumn, .. } => write!(f, "{pseudocolumn}"),
             Expr::RowPatternSemantics {
@@ -2812,6 +2982,7 @@ impl fmt::Display for Expr {
                 compare_op,
                 quantifier,
                 list,
+                ..
             } => write!(
                 f,
                 "{left} {compare_op} {quantifier} ({})",
@@ -2828,11 +2999,11 @@ impl fmt::Display for Expr {
                 "{expr} {}MEMBER OF {collection}",
                 if *negated { "NOT " } else { "" }
             ),
-            Expr::Period { start, end } => write!(f, "PERIOD ({start}, {end})"),
-            Expr::NextValueFor { sequence_name } => {
+            Expr::Period { start, end, .. } => write!(f, "PERIOD ({start}, {end})"),
+            Expr::NextValueFor { sequence_name, .. } => {
                 write!(f, "NEXT VALUE FOR {sequence_name}")
             }
-            Expr::CurrentOf { cursor_name } => {
+            Expr::CurrentOf { cursor_name, .. } => {
                 write!(f, "CURRENT OF {cursor_name}")
             }
             Expr::JsonFormatted(value) => write!(f, "{value}"),
@@ -15228,6 +15399,10 @@ pub struct TypedString {
     ///
     /// [ODBC syntax]: https://learn.microsoft.com/en-us/sql/odbc/reference/develop-app/date-time-and-timestamp-literals?view=sql-server-2017
     pub uses_odbc_syntax: bool,
+    /// The source extent, from the first token of the type name (or the
+    /// ODBC `{`) to the value (or the ODBC `}`). The data type has no span
+    /// of its own.
+    pub extent: AttachedToken,
 }
 
 impl fmt::Display for TypedString {
@@ -15327,6 +15502,11 @@ pub struct Function {
     /// <aggregate_function>(expression) WITHIN GROUP (ORDER BY key [ASC | DESC], ...)
     /// ```
     pub within_group: Vec<OrderByExpr>,
+    /// The source extent of the call, from the first token of its name (or
+    /// the ODBC `{`) to its last token: the argument list's `)`, or the `)`
+    /// of a `WITHIN GROUP`, `FILTER` or `OVER` clause after it, none of which
+    /// a child's span reaches.
+    pub extent: AttachedToken,
 }
 
 impl fmt::Display for Function {
@@ -19560,6 +19740,8 @@ impl fmt::Display for NullInclusion {
 pub struct MemberOf {
     pub value: Box<Expr>,
     pub array: Box<Expr>,
+    /// The `)` that closes the array operand (for span tracking).
+    pub close_paren_token: AttachedToken,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
@@ -20421,52 +20603,73 @@ mod tests {
     #[test]
     fn test_grouping_sets_display() {
         // a and b in different group
-        let grouping_sets = Expr::GroupingSets(vec![
-            vec![Expr::Identifier(Ident::new("a"))],
-            vec![Expr::Identifier(Ident::new("b"))],
-        ]);
+        let grouping_sets = Expr::GroupingSets(
+            vec![
+                vec![Expr::Identifier(Ident::new("a"))],
+                vec![Expr::Identifier(Ident::new("b"))],
+            ],
+            AttachedToken::empty(),
+        );
         assert_eq!("GROUPING SETS ((a), (b))", format!("{grouping_sets}"));
 
         // a and b in the same group
-        let grouping_sets = Expr::GroupingSets(vec![vec![
-            Expr::Identifier(Ident::new("a")),
-            Expr::Identifier(Ident::new("b")),
-        ]]);
+        let grouping_sets = Expr::GroupingSets(
+            vec![vec![
+                Expr::Identifier(Ident::new("a")),
+                Expr::Identifier(Ident::new("b")),
+            ]],
+            AttachedToken::empty(),
+        );
         assert_eq!("GROUPING SETS ((a, b))", format!("{grouping_sets}"));
 
         // (a, b) and (c, d) in different group
-        let grouping_sets = Expr::GroupingSets(vec![
+        let grouping_sets = Expr::GroupingSets(
             vec![
-                Expr::Identifier(Ident::new("a")),
-                Expr::Identifier(Ident::new("b")),
+                vec![
+                    Expr::Identifier(Ident::new("a")),
+                    Expr::Identifier(Ident::new("b")),
+                ],
+                vec![
+                    Expr::Identifier(Ident::new("c")),
+                    Expr::Identifier(Ident::new("d")),
+                ],
             ],
-            vec![
-                Expr::Identifier(Ident::new("c")),
-                Expr::Identifier(Ident::new("d")),
-            ],
-        ]);
+            AttachedToken::empty(),
+        );
         assert_eq!("GROUPING SETS ((a, b), (c, d))", format!("{grouping_sets}"));
     }
 
     #[test]
     fn test_deep_binary_expr_display_does_not_overflow() {
-        let mut expr = Expr::Nested(Box::new(Expr::BinaryOp {
-            left: Box::new(Expr::Identifier(Ident::new("c0"))),
-            op: BinaryOperator::Eq,
-            right: Box::new(Expr::Identifier(Ident::new("v0"))),
-        }));
+        let mut expr = Expr::Nested(
+            Box::new(Expr::BinaryOp {
+                left: Box::new(Expr::Identifier(Ident::new("c0"))),
+                op: BinaryOperator::Eq,
+                right: Box::new(Expr::Identifier(Ident::new("v0"))),
+                op_token: AttachedToken::empty(),
+            }),
+            AttachedToken::empty(),
+        );
 
         for i in 1..20_000 {
-            let next = Expr::Nested(Box::new(Expr::BinaryOp {
-                left: Box::new(Expr::Identifier(Ident::new(format!("c{i}")))),
-                op: BinaryOperator::Eq,
-                right: Box::new(Expr::Identifier(Ident::new(format!("v{i}")))),
-            }));
-            expr = Expr::Nested(Box::new(Expr::BinaryOp {
-                left: Box::new(expr),
-                op: BinaryOperator::And,
-                right: Box::new(next),
-            }));
+            let next = Expr::Nested(
+                Box::new(Expr::BinaryOp {
+                    left: Box::new(Expr::Identifier(Ident::new(format!("c{i}")))),
+                    op: BinaryOperator::Eq,
+                    right: Box::new(Expr::Identifier(Ident::new(format!("v{i}")))),
+                    op_token: AttachedToken::empty(),
+                }),
+                AttachedToken::empty(),
+            );
+            expr = Expr::Nested(
+                Box::new(Expr::BinaryOp {
+                    left: Box::new(expr),
+                    op: BinaryOperator::And,
+                    right: Box::new(next),
+                    op_token: AttachedToken::empty(),
+                }),
+                AttachedToken::empty(),
+            );
         }
 
         let sql = expr.to_string();
@@ -20478,57 +20681,81 @@ mod tests {
 
     #[test]
     fn test_rollup_display() {
-        let rollup = Expr::Rollup(vec![vec![Expr::Identifier(Ident::new("a"))]]);
+        let rollup = Expr::Rollup(
+            vec![vec![Expr::Identifier(Ident::new("a"))]],
+            AttachedToken::empty(),
+        );
         assert_eq!("ROLLUP (a)", format!("{rollup}"));
 
-        let rollup = Expr::Rollup(vec![vec![
-            Expr::Identifier(Ident::new("a")),
-            Expr::Identifier(Ident::new("b")),
-        ]]);
+        let rollup = Expr::Rollup(
+            vec![vec![
+                Expr::Identifier(Ident::new("a")),
+                Expr::Identifier(Ident::new("b")),
+            ]],
+            AttachedToken::empty(),
+        );
         assert_eq!("ROLLUP ((a, b))", format!("{rollup}"));
 
-        let rollup = Expr::Rollup(vec![
-            vec![Expr::Identifier(Ident::new("a"))],
-            vec![Expr::Identifier(Ident::new("b"))],
-        ]);
+        let rollup = Expr::Rollup(
+            vec![
+                vec![Expr::Identifier(Ident::new("a"))],
+                vec![Expr::Identifier(Ident::new("b"))],
+            ],
+            AttachedToken::empty(),
+        );
         assert_eq!("ROLLUP (a, b)", format!("{rollup}"));
 
-        let rollup = Expr::Rollup(vec![
-            vec![Expr::Identifier(Ident::new("a"))],
+        let rollup = Expr::Rollup(
             vec![
-                Expr::Identifier(Ident::new("b")),
-                Expr::Identifier(Ident::new("c")),
+                vec![Expr::Identifier(Ident::new("a"))],
+                vec![
+                    Expr::Identifier(Ident::new("b")),
+                    Expr::Identifier(Ident::new("c")),
+                ],
+                vec![Expr::Identifier(Ident::new("d"))],
             ],
-            vec![Expr::Identifier(Ident::new("d"))],
-        ]);
+            AttachedToken::empty(),
+        );
         assert_eq!("ROLLUP (a, (b, c), d)", format!("{rollup}"));
     }
 
     #[test]
     fn test_cube_display() {
-        let cube = Expr::Cube(vec![vec![Expr::Identifier(Ident::new("a"))]]);
+        let cube = Expr::Cube(
+            vec![vec![Expr::Identifier(Ident::new("a"))]],
+            AttachedToken::empty(),
+        );
         assert_eq!("CUBE (a)", format!("{cube}"));
 
-        let cube = Expr::Cube(vec![vec![
-            Expr::Identifier(Ident::new("a")),
-            Expr::Identifier(Ident::new("b")),
-        ]]);
+        let cube = Expr::Cube(
+            vec![vec![
+                Expr::Identifier(Ident::new("a")),
+                Expr::Identifier(Ident::new("b")),
+            ]],
+            AttachedToken::empty(),
+        );
         assert_eq!("CUBE ((a, b))", format!("{cube}"));
 
-        let cube = Expr::Cube(vec![
-            vec![Expr::Identifier(Ident::new("a"))],
-            vec![Expr::Identifier(Ident::new("b"))],
-        ]);
+        let cube = Expr::Cube(
+            vec![
+                vec![Expr::Identifier(Ident::new("a"))],
+                vec![Expr::Identifier(Ident::new("b"))],
+            ],
+            AttachedToken::empty(),
+        );
         assert_eq!("CUBE (a, b)", format!("{cube}"));
 
-        let cube = Expr::Cube(vec![
-            vec![Expr::Identifier(Ident::new("a"))],
+        let cube = Expr::Cube(
             vec![
-                Expr::Identifier(Ident::new("b")),
-                Expr::Identifier(Ident::new("c")),
+                vec![Expr::Identifier(Ident::new("a"))],
+                vec![
+                    Expr::Identifier(Ident::new("b")),
+                    Expr::Identifier(Ident::new("c")),
+                ],
+                vec![Expr::Identifier(Ident::new("d"))],
             ],
-            vec![Expr::Identifier(Ident::new("d"))],
-        ]);
+            AttachedToken::empty(),
+        );
         assert_eq!("CUBE (a, (b, c), d)", format!("{cube}"));
     }
 
@@ -20542,6 +20769,7 @@ mod tests {
             leading_precision: Some(10),
             last_field: Some(DateTimeField::Second),
             fractional_seconds_precision: Some(9),
+            extent: AttachedToken::empty(),
         });
         assert_eq!(
             "INTERVAL '123:45.67' MINUTE (10) TO SECOND (9)",
@@ -20556,6 +20784,7 @@ mod tests {
             leading_precision: Some(1),
             last_field: None,
             fractional_seconds_precision: Some(3),
+            extent: AttachedToken::empty(),
         });
         assert_eq!("INTERVAL '5' SECOND (1, 3)", format!("{interval}"));
     }

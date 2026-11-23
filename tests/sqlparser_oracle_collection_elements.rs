@@ -36,7 +36,10 @@ fn plsql_expr(sql: &str) -> Expr {
 /// The call at the root of an element read and the indexes and fields read
 /// after it, each as written.
 fn element_parts(sql: &str, expr: &Expr) -> (String, Vec<String>) {
-    let Expr::CompoundFieldAccess { root, access_chain } = expr else {
+    let Expr::CompoundFieldAccess {
+        root, access_chain, ..
+    } = expr
+    else {
         panic!("{sql}: expected an element of a call's result, got {expr:?}");
     };
     let Expr::Function(function) = root.as_ref() else {

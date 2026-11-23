@@ -726,7 +726,7 @@ where
 ///
 /// // Remove all select limits in sub-queries
 /// visit_expressions_mut(&mut statements, |expr| {
-///   if let Expr::Subquery(q) = expr {
+///   if let Expr::Subquery(q, _) = expr {
 ///      q.limit_clause = None;
 ///   }
 ///   ControlFlow::<()>::Continue(())
@@ -767,6 +767,7 @@ where
 ///           parameters: FunctionArguments::None,
 ///           within_group: vec![],
 ///           nth_value_order: None,
+///           extent: helpers::attached_token::AttachedToken::empty(),
 ///      });
 ///   }
 ///   ControlFlow::<()>::Continue(())

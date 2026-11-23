@@ -19,11 +19,11 @@ use crate::ast::{
     ddl::AlterSchema, query::SelectItemQualifiedWildcardKind, AlterSchemaOperation, AlterTable,
     ColumnOptions, CreateAggregate, CreateCast, CreateDatabaseOption, CreateOperator,
     CreateOperatorClass, CreateOperatorFamily, CreateStatistics, CreateTypedTable, CreateView,
-    OracleModifyColumn, Owner, TypedString,
+    CastKind, Interval, OracleModifyColumn, Owner, TypedString,
 };
 use core::iter;
 
-use crate::tokenizer::Span;
+use crate::tokenizer::{Location, Span};
 
 use super::{
     value::ValueWithSpan, AccessExpr, AlterColumnOperation, AlterIndexOperation,
@@ -1771,9 +1771,15 @@ impl Spanned for Expr {
         match self {
             Expr::Identifier(ident) => ident.span,
             Expr::CompoundIdentifier(vec) => union_spans(vec.iter().map(|i| i.span)),
-            Expr::CompoundFieldAccess { root, access_chain } => {
-                union_spans(iter::once(root.span()).chain(access_chain.iter().map(|i| i.span())))
-            }
+            Expr::CompoundFieldAccess {
+                root,
+                access_chain,
+                suffix_token,
+            } => union_spans(
+                iter::once(root.span())
+                    .chain(access_chain.iter().map(|i| i.span()))
+                    .chain(iter::once(suffix_token.0)),
+            ),
             Expr::IsFalse { expr, suffix_token } => expr.span().union(&suffix_token.0),
             Expr::IsNotFalse { expr, suffix_token } => expr.span().union(&suffix_token.0),
             Expr::IsTrue { expr, suffix_token } => expr.span().union(&suffix_token.0),
@@ -1798,12 +1804,20 @@ impl Spanned for Expr {
                 expr,
                 subquery,
                 negated: _,
-            } => expr.span().union(&subquery.span()),
+                close_paren_token,
+            } => expr
+                .span()
+                .union(&subquery.span())
+                .union(&close_paren_token.0),
             Expr::InUnnest {
                 expr,
                 array_expr,
                 negated: _,
-            } => expr.span().union(&array_expr.span()),
+                close_paren_token,
+            } => expr
+                .span()
+                .union(&array_expr.span())
+                .union(&close_paren_token.0),
             Expr::Between {
                 expr,
                 negated: _,
@@ -1812,28 +1826,45 @@ impl Spanned for Expr {
                 high,
             } => expr.span().union(&low.span()).union(&high.span()),
 
-            Expr::BinaryOp { left, op: _, right } => left.span().union(&right.span()),
+            Expr::BinaryOp { left, right, .. } => left.span().union(&right.span()),
             Expr::Like {
                 negated: _,
                 expr,
                 pattern,
                 escape_char: _,
                 quantifier: _,
-            } => expr.span().union(&pattern.span()),
-            Expr::OracleLike { expr, pattern, .. } => expr.span().union(&pattern.span()),
+                suffix_token,
+            } => expr
+                .span()
+                .union(&pattern.span())
+                .union(&suffix_token.0),
+            Expr::OracleLike {
+                expr,
+                pattern,
+                suffix_token,
+                ..
+            } => expr
+                .span()
+                .union(&pattern.span())
+                .union(&suffix_token.0),
             Expr::ILike {
                 negated: _,
                 expr,
                 pattern,
                 escape_char: _,
                 quantifier: _,
-            } => expr.span().union(&pattern.span()),
-            Expr::RLike { .. } => Span::empty(),
+                suffix_token,
+            } => expr
+                .span()
+                .union(&pattern.span())
+                .union(&suffix_token.0),
+            Expr::RLike { expr, pattern, .. } => expr.span().union(&pattern.span()),
             Expr::IsNormalized {
                 expr,
                 form: _,
                 negated: _,
-            } => expr.span(),
+                suffix_token,
+            } => expr.span().union(&suffix_token.0),
             Expr::IsJson {
                 expr,
                 negated: _,
@@ -1842,18 +1873,31 @@ impl Spanned for Expr {
                 format_json: _,
                 json_mode: _,
                 scalar_policy: _,
-            } => expr.span(),
+                suffix_token,
+            } => expr.span().union(&suffix_token.0),
             Expr::OracleIs {
-                expr, predicate, ..
+                expr,
+                predicate,
+                suffix_token,
+                ..
             } => match predicate {
                 OracleIsPredicate::Of { types, .. } => expr
                     .span()
-                    .union(&union_spans(types.iter().map(Spanned::span))),
+                    .union(&union_spans(types.iter().map(Spanned::span)))
+                    .union(&suffix_token.0),
                 OracleIsPredicate::Nan | OracleIsPredicate::Infinite
-                | OracleIsPredicate::Dangling => expr.span(),
+                | OracleIsPredicate::Dangling => expr.span().union(&suffix_token.0),
             },
-            Expr::IsDocument { expr, negated: _ } => expr.span(),
-            Expr::IsContent { expr, negated: _ } => expr.span(),
+            Expr::IsDocument {
+                expr,
+                negated: _,
+                suffix_token,
+            } => expr.span().union(&suffix_token.0),
+            Expr::IsContent {
+                expr,
+                negated: _,
+                suffix_token,
+            } => expr.span().union(&suffix_token.0),
             Expr::IsLabeled {
                 expr,
                 negated: _,
@@ -1865,14 +1909,36 @@ impl Spanned for Expr {
             Expr::GraphExists {
                 negated: _,
                 pattern: _,
-            } => Span::empty(),
-            Expr::GraphCount { subquery: _ } => Span::empty(),
-            Expr::GraphValue { subquery: _ } => Span::empty(),
-            Expr::GraphCollect { subquery: _ } => Span::empty(),
-            Expr::GraphSum { subquery: _ } => Span::empty(),
-            Expr::GraphAvg { subquery: _ } => Span::empty(),
-            Expr::GraphMin { subquery: _ } => Span::empty(),
-            Expr::GraphMax { subquery: _ } => Span::empty(),
+                extent,
+            } => extent.0,
+            Expr::GraphCount {
+                subquery: _,
+                extent,
+            }
+            | Expr::GraphValue {
+                subquery: _,
+                extent,
+            }
+            | Expr::GraphCollect {
+                subquery: _,
+                extent,
+            }
+            | Expr::GraphSum {
+                subquery: _,
+                extent,
+            }
+            | Expr::GraphAvg {
+                subquery: _,
+                extent,
+            }
+            | Expr::GraphMin {
+                subquery: _,
+                extent,
+            }
+            | Expr::GraphMax {
+                subquery: _,
+                extent,
+            } => extent.0,
             Expr::SimilarTo {
                 negated: _,
                 expr,
@@ -1882,19 +1948,33 @@ impl Spanned for Expr {
                 .span()
                 .union(&pattern.span())
                 .union_opt(&escape_char.as_ref().map(|e| e.span())),
-            Expr::Ceil { expr, field: _ } => expr.span(),
-            Expr::Floor { expr, field: _ } => expr.span(),
-            Expr::Position { expr, r#in } => expr.span().union(&r#in.span()),
+            Expr::Ceil {
+                expr,
+                field: _,
+                extent,
+            } => expr.span().union(&extent.0),
+            Expr::Floor {
+                expr,
+                field: _,
+                extent,
+            } => expr.span().union(&extent.0),
+            Expr::Position {
+                expr,
+                r#in,
+                extent,
+            } => expr.span().union(&r#in.span()).union(&extent.0),
             Expr::Overlay {
                 expr,
                 overlay_what,
                 overlay_from,
                 overlay_for,
+                extent,
             } => expr
                 .span()
                 .union(&overlay_what.span())
                 .union(&overlay_from.span())
-                .union_opt(&overlay_for.as_ref().map(|i| i.span())),
+                .union_opt(&overlay_for.as_ref().map(|i| i.span()))
+                .union(&extent.0),
             Expr::Collate {
                 expr,
                 collate_token,
@@ -1903,36 +1983,48 @@ impl Spanned for Expr {
                 .span()
                 .union(&collate_token.0)
                 .union(&union_spans(collation.0.iter().map(|i| i.span()))),
-            Expr::Nested(expr) => expr.span(),
+            Expr::Nested(expr, extent) => expr.span().union(&extent.0),
             Expr::Value(value) => value.span(),
-            Expr::TypedString(TypedString { value, .. }) => value.span(),
+            Expr::TypedString(typed_string) => typed_string.span(),
             Expr::Function(function) => function.span(),
             Expr::OracleKeep {
                 aggregate,
                 rank: _,
                 order_by,
+                close_paren_token,
             } => aggregate
                 .span()
-                .union(&union_spans(order_by.iter().map(Spanned::span))),
-            Expr::XmlParse { expr, .. } => expr.span(),
-            Expr::XmlSerialize { expr, .. } => expr.span(),
+                .union(&union_spans(order_by.iter().map(Spanned::span)))
+                .union(&close_paren_token.0),
+            Expr::XmlParse { expr, extent, .. } => expr.span().union(&extent.0),
+            Expr::XmlSerialize { expr, extent, .. } => expr.span().union(&extent.0),
             Expr::XmlRoot {
                 xml,
                 version,
                 standalone: _,
-            } => match &**version {
-                XmlRootVersion::Version(expr) => xml.span().union(&expr.span()),
-                XmlRootVersion::NoValue => xml.span(),
-            },
-            Expr::XmlPi { name, content } => {
-                name.span.union_opt(&content.as_ref().map(|c| c.span()))
+                extent,
+            } => {
+                let operands = match &**version {
+                    XmlRootVersion::Version(expr) => xml.span().union(&expr.span()),
+                    XmlRootVersion::NoValue => xml.span(),
+                };
+                operands.union(&extent.0)
             }
+            Expr::XmlPi {
+                name,
+                content,
+                extent,
+            } => name
+                .span
+                .union_opt(&content.as_ref().map(|c| c.span()))
+                .union(&extent.0),
             Expr::XmlElement {
                 name,
                 attributes,
                 content,
+                extent,
             } => {
-                let mut span = name.span();
+                let mut span = name.span().union(&extent.0);
                 if let Some(attrs) = attributes {
                     for attr in attrs {
                         span = span.union(&attr.value.span());
@@ -1943,29 +2035,49 @@ impl Spanned for Expr {
                 }
                 span
             }
-            Expr::XmlForest { elements } => union_spans(elements.iter().map(|e| e.expr.span())),
-            Expr::GroupingSets(vec) => {
-                union_spans(vec.iter().flat_map(|i| i.iter().map(|k| k.span())))
+            Expr::XmlForest { elements, extent } => {
+                union_spans(elements.iter().map(|e| e.expr.span())).union(&extent.0)
             }
-            Expr::GroupingSetsElements(vec) => union_spans(vec.iter().map(|i| i.span())),
-            Expr::Cube(vec) => union_spans(vec.iter().flat_map(|i| i.iter().map(|k| k.span()))),
-            Expr::Rollup(vec) => union_spans(vec.iter().flat_map(|i| i.iter().map(|k| k.span()))),
-            Expr::Tuple(vec) => union_spans(vec.iter().map(|i| i.span())),
+            Expr::GroupingSets(vec, extent) => {
+                union_spans(vec.iter().flat_map(|i| i.iter().map(|k| k.span()))).union(&extent.0)
+            }
+            Expr::GroupingSetsElements(vec, extent) => {
+                union_spans(vec.iter().map(|i| i.span())).union(&extent.0)
+            }
+            Expr::Cube(vec, extent) => {
+                union_spans(vec.iter().flat_map(|i| i.iter().map(|k| k.span()))).union(&extent.0)
+            }
+            Expr::Rollup(vec, extent) => {
+                union_spans(vec.iter().flat_map(|i| i.iter().map(|k| k.span()))).union(&extent.0)
+            }
+            Expr::Tuple(vec, extent) => union_spans(vec.iter().map(|i| i.span())).union(&extent.0),
             Expr::Array(array) => array.span(),
             Expr::MdArray(mdarray) => mdarray.span(),
-            Expr::MatchAgainst { .. } => Span::empty(),
-            Expr::JsonAccess { value, path } => value.span().union(&path.span()),
+            Expr::MatchAgainst { extent, .. } => extent.0,
+            Expr::JsonAccess {
+                value,
+                path,
+                suffix_token,
+            } => value.span().union(&path.span()).union(&suffix_token.0),
             Expr::AnyOp {
                 left,
                 compare_op: _,
                 right,
                 is_some: _,
-            } => left.span().union(&right.span()),
+                close_paren_token,
+            } => left
+                .span()
+                .union(&right.span())
+                .union(&close_paren_token.0),
             Expr::AllOp {
                 left,
                 compare_op: _,
                 right,
-            } => left.span().union(&right.span()),
+                close_paren_token,
+            } => left
+                .span()
+                .union(&right.span())
+                .union(&close_paren_token.0),
             Expr::UnaryOp {
                 op: _,
                 expr,
@@ -1978,55 +2090,72 @@ impl Spanned for Expr {
                 target_before_value: _,
                 styles,
                 is_try: _,
+                extent,
             } => union_spans(
                 core::iter::once(expr.span())
                     .chain(charset.as_ref().map(|i| i.span()))
-                    .chain(styles.iter().map(|i| i.span())),
+                    .chain(styles.iter().map(|i| i.span()))
+                    .chain(iter::once(extent.0)),
             ),
             Expr::Cast {
                 kind: _,
                 expr,
                 data_type: _,
                 format: _,
-            } => expr.span(),
+                extent,
+            } => expr.span().union(&extent.0),
             Expr::AtTimeZone {
                 timestamp,
                 time_zone,
             } => timestamp.span().union(&time_zone.span()),
-            Expr::AtLocal { timestamp } => timestamp.span(),
+            Expr::AtLocal {
+                timestamp,
+                suffix_token,
+            } => timestamp.span().union(&suffix_token.0),
             Expr::OracleTranslateUsing {
                 expr,
                 character_set,
-            } => expr.span().union(&character_set.span()),
-            Expr::OracleTreat { expr, .. } => expr.span(),
-            Expr::Cursor(query) | Expr::Multiset(query) => query.span(),
+                extent,
+            } => expr
+                .span()
+                .union(&character_set.span())
+                .union(&extent.0),
+            Expr::OracleTreat { expr, extent, .. } => expr.span().union(&extent.0),
+            Expr::Cursor(query, extent) | Expr::Multiset(query, extent) => {
+                query.span().union(&extent.0)
+            }
             Expr::Extract {
                 field: _,
                 syntax: _,
                 expr,
-            } => expr.span(),
+                extent,
+            } => expr.span().union(&extent.0),
             Expr::SubstringSimilar {
                 expr,
                 pattern,
                 escape,
-            } => union_spans([expr.span(), pattern.span(), escape.span()].into_iter()),
-            Expr::CollationFor(expr) => expr.span(),
+                extent,
+            } => union_spans([expr.span(), pattern.span(), escape.span(), extent.0].into_iter()),
+            Expr::CollationFor(expr, extent) => expr.span().union(&extent.0),
             Expr::Substring {
                 expr,
                 substring_from,
                 substring_for,
                 special: _,
                 shorthand: _,
+                extent,
             } => union_spans(
                 core::iter::once(expr.span())
                     .chain(substring_from.as_ref().map(|i| i.span()))
-                    .chain(substring_for.as_ref().map(|i| i.span())),
+                    .chain(substring_for.as_ref().map(|i| i.span()))
+                    .chain(iter::once(extent.0)),
             ),
             Expr::Trim {
                 expr,
                 trim_where: _,
                 trim_what,
                 trim_characters,
+                extent,
             } => union_spans(
                 core::iter::once(expr.span())
                     .chain(trim_what.as_ref().map(|i| i.span()))
@@ -2034,7 +2163,8 @@ impl Spanned for Expr {
                         trim_characters
                             .as_ref()
                             .map(|items| union_spans(items.iter().map(|i| i.span()))),
-                    ),
+                    )
+                    .chain(iter::once(extent.0)),
             ),
             Expr::Prefixed { value, .. } => value.span(),
             Expr::Case {
@@ -2057,10 +2187,14 @@ impl Spanned for Expr {
                     )
                     .chain(iter::once(end_token.0)),
             ),
-            Expr::Exists { subquery, .. } => subquery.span(),
-            Expr::Subquery(query) => query.span(),
-            Expr::Struct { .. } => Span::empty(),
-            Expr::Interval(interval) => interval.value.span(),
+            Expr::Exists {
+                subquery, extent, ..
+            } => subquery.span().union(&extent.0),
+            Expr::Subquery(query, extent) => query.span().union(&extent.0),
+            Expr::Struct { values, extent, .. } => {
+                union_spans(values.iter().map(Spanned::span)).union(&extent.0)
+            }
+            Expr::Interval(interval) => interval.span(),
             Expr::Wildcard(token) => token.0,
             Expr::QualifiedWildcard(object_name, token) => union_spans(
                 object_name
@@ -2069,8 +2203,8 @@ impl Spanned for Expr {
                     .map(|i| i.span())
                     .chain(iter::once(token.0)),
             ),
-            Expr::OuterJoin(expr) => expr.span(),
-            Expr::Prior(expr) => expr.span(),
+            Expr::OuterJoin(expr, token) => expr.span().union(&token.0),
+            Expr::Prior(expr, token) => token.0.union(&expr.span()),
             Expr::ConnectByRoot {
                 expr,
                 operator_token,
@@ -2081,24 +2215,145 @@ impl Spanned for Expr {
                 semantics_token,
                 ..
             } => semantics_token.0.union(&expr.span()),
-            Expr::QuantifiedList { left, list, .. } => union_spans(
-                iter::once(left.span()).chain(list.iter().map(|item| item.span())),
+            Expr::QuantifiedList {
+                left,
+                list,
+                close_paren_token,
+                ..
+            } => union_spans(
+                iter::once(left.span())
+                    .chain(list.iter().map(|item| item.span()))
+                    .chain(iter::once(close_paren_token.0)),
             ),
-            Expr::Lambda(_) => Span::empty(),
-            Expr::MemberOf(member_of) => member_of.value.span().union(&member_of.array.span()),
+            Expr::Lambda(lambda) => lambda
+                .extent
+                .0
+                .union(&union_spans(lambda.params.iter().map(|param| param.span)))
+                .union(&lambda.body.span()),
+            Expr::MemberOf(member_of) => member_of
+                .value
+                .span()
+                .union(&member_of.array.span())
+                .union(&member_of.close_paren_token.0),
             Expr::OracleMemberOf {
                 expr, collection, ..
             } => expr.span().union(&collection.span()),
-            Expr::Period { start, end } => start.span().union(&end.span()),
-            Expr::NextValueFor { sequence_name } => sequence_name.span(),
+            Expr::Period { start, end, extent } => {
+                start.span().union(&end.span()).union(&extent.0)
+            }
+            Expr::NextValueFor {
+                sequence_name,
+                extent,
+            } => sequence_name.span().union(&extent.0),
             Expr::QuantifiedPredicate {
                 quantifier: _,
-                variables: _,
+                variables,
                 collection,
                 predicate,
-            } => collection.span().union(&predicate.span()),
-            Expr::CurrentOf { cursor_name } => cursor_name.span,
-            Expr::JsonFormatted(value) => value.expr.span(),
+                extent,
+            } => union_spans(
+                variables
+                    .iter()
+                    .map(|variable| variable.span)
+                    .chain([collection.span(), predicate.span(), extent.0]),
+            ),
+            Expr::CurrentOf {
+                cursor_name,
+                extent,
+            } => cursor_name.span.union(&extent.0),
+            Expr::JsonFormatted(value) => value.expr.span().union(&value.suffix_token.0),
+        }
+    }
+}
+
+impl Expr {
+    /// Where PostgreSQL locates this expression (its parse tree's
+    /// `exprLocation`), which is not where its source extent starts:
+    ///
+    /// - parentheses are no node, so a parenthesized expression is located
+    ///   at what they enclose;
+    /// - a typed literal (`DATE 'x'`, `INTERVAL 'x' DAY`) is located at its
+    ///   string;
+    /// - `x::t` is located at `x`, `CAST(x AS t)` at `CAST` unless `x` is a
+    ///   string literal: coercing an untyped literal keeps the literal's
+    ///   location (`parse_coerce.c`), so `CAST('x' AS date)` is at `'x'`;
+    /// - an operator, predicate, subscript or field access is located at its
+    ///   leftmost operand;
+    /// - everything else at its first token: a call at its name, a prefix
+    ///   operator at the operator, `CASE`, `ARRAY[`, `(SELECT`, `(1, 2)` and
+    ///   the keyword forms (`EXTRACT(`, `TRIM(`, ...) at their first token.
+    ///
+    /// Errors that point at an expression as a whole report this location.
+    pub fn location(&self) -> Location {
+        match self {
+            Expr::Nested(inner, _) => inner.location(),
+            Expr::TypedString(typed_string) => typed_string.value.span.start,
+            Expr::Interval(interval) => interval.value.location(),
+            Expr::Cast { kind, expr, .. }
+                if *kind == CastKind::DoubleColon || expr.is_untyped_literal() =>
+            {
+                expr.location()
+            }
+            Expr::CompoundFieldAccess { root, .. } => root.location(),
+            Expr::JsonAccess { value, .. } => value.location(),
+            Expr::IsFalse { expr, .. }
+            | Expr::IsNotFalse { expr, .. }
+            | Expr::IsTrue { expr, .. }
+            | Expr::IsNotTrue { expr, .. }
+            | Expr::IsNull { expr, .. }
+            | Expr::IsNotNull { expr, .. }
+            | Expr::IsUnknown { expr, .. }
+            | Expr::IsNotUnknown { expr, .. }
+            | Expr::IsNormalized { expr, .. }
+            | Expr::IsJson { expr, .. }
+            | Expr::OracleIs { expr, .. }
+            | Expr::IsDocument { expr, .. }
+            | Expr::IsContent { expr, .. }
+            | Expr::IsLabeled { expr, .. }
+            | Expr::InList { expr, .. }
+            | Expr::InSubquery { expr, .. }
+            | Expr::InUnnest { expr, .. }
+            | Expr::Between { expr, .. }
+            | Expr::Like { expr, .. }
+            | Expr::OracleLike { expr, .. }
+            | Expr::ILike { expr, .. }
+            | Expr::SimilarTo { expr, .. }
+            | Expr::RLike { expr, .. }
+            | Expr::Collate { expr, .. }
+            | Expr::OracleMemberOf { expr, .. }
+            | Expr::OuterJoin(expr, _) => expr.location(),
+            Expr::IsDistinctFrom(left, _)
+            | Expr::IsNotDistinctFrom(left, _)
+            | Expr::BinaryOp { left, .. }
+            | Expr::AnyOp { left, .. }
+            | Expr::AllOp { left, .. }
+            | Expr::QuantifiedList { left, .. }
+            | Expr::IsSameAs { left, .. } => left.location(),
+            Expr::IsSourceOf { node, .. } | Expr::IsDestinationOf { node, .. } => node.location(),
+            Expr::AtTimeZone { timestamp, .. } | Expr::AtLocal { timestamp, .. } => {
+                timestamp.location()
+            }
+            Expr::MemberOf(member_of) => member_of.value.location(),
+            Expr::OracleKeep { aggregate, .. } => aggregate.location(),
+            Expr::JsonFormatted(value) => value.expr.location(),
+            _ => self.span().start,
+        }
+    }
+
+    /// A string literal, possibly parenthesized: PostgreSQL types it
+    /// `unknown` until it is coerced.
+    fn is_untyped_literal(&self) -> bool {
+        match self {
+            Expr::Nested(inner, _) => inner.is_untyped_literal(),
+            Expr::Value(value) => matches!(
+                value.value,
+                Value::SingleQuotedString(_)
+                    | Value::EscapedStringLiteral(_)
+                    | Value::UnicodeStringLiteral(_)
+                    | Value::NationalStringLiteral(_)
+                    | Value::DollarQuotedString(_)
+            ),
+            _ => false,
         }
     }
 }
@@ -2177,22 +2432,56 @@ impl Spanned for Array {
         let Array {
             elem,
             named: _, // bool
+            extent,
         } = self;
 
-        union_spans(elem.iter().map(|i| i.span()))
+        union_spans(elem.iter().map(|i| i.span()).chain(iter::once(extent.0)))
     }
 }
 
 impl Spanned for MdArray {
     fn span(&self) -> Span {
-        let MdArray { dimensions, values } = self;
+        let MdArray {
+            dimensions,
+            values,
+            extent,
+        } = self;
 
         union_spans(
             dimensions
                 .iter()
                 .map(|d| d.span())
-                .chain(values.iter().map(|v| v.span())),
+                .chain(values.iter().map(|v| v.span()))
+                .chain(iter::once(extent.0)),
         )
+    }
+}
+
+impl Spanned for TypedString {
+    fn span(&self) -> Span {
+        let TypedString {
+            data_type: _,
+            value,
+            uses_odbc_syntax: _,
+            extent,
+        } = self;
+
+        value.span().union(&extent.0)
+    }
+}
+
+impl Spanned for Interval {
+    fn span(&self) -> Span {
+        let Interval {
+            value,
+            leading_field: _,
+            leading_precision: _,
+            last_field: _,
+            fractional_seconds_precision: _,
+            extent,
+        } = self;
+
+        value.span().union(&extent.0)
     }
 }
 
@@ -2225,8 +2514,9 @@ impl Spanned for Function {
             filter,
             nth_value_order: _, // enum
             null_treatment: _,  // enum
-            over: _,            // todo
+            over: _,
             within_group,
+            extent,
         } = self;
 
         union_spans(
@@ -2236,7 +2526,8 @@ impl Spanned for Function {
                 .chain(iter::once(args.span()))
                 .chain(iter::once(parameters.span()))
                 .chain(filter.iter().map(|i| i.span()))
-                .chain(within_group.iter().map(|i| i.span())),
+                .chain(within_group.iter().map(|i| i.span()))
+                .chain(iter::once(extent.0)),
         )
     }
 }
@@ -2688,6 +2979,18 @@ impl Spanned for FunctionArg {
             FunctionArg::Table(_) => Span::empty(),
             FunctionArg::Descriptor(_) => Span::empty(),
             FunctionArg::Columns(_) => Span::empty(),
+        }
+    }
+}
+
+impl FunctionArg {
+    /// Where PostgreSQL locates this argument: a named argument at its name,
+    /// any other at its expression's [`Expr::location`].
+    pub fn location(&self) -> Location {
+        match self {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))
+            | FunctionArg::Variadic(FunctionArgExpr::Expr(expr)) => expr.location(),
+            _ => self.span().start,
         }
     }
 }
@@ -3597,7 +3900,9 @@ WHERE id = 1
         assert_eq!(span, Span::new((1, 19).into(), (1, 22).into()));
 
         let sql = "SELECT 1 ORDER BY (-1)";
-        let Expr::Nested(inner) = first_order_by_expr(sql) else {
+        let nested = first_order_by_expr(sql);
+        assert_eq!(nested.span(), Span::new((1, 19).into(), (1, 23).into()));
+        let Expr::Nested(inner, _) = nested else {
             panic!("expected nested expression");
         };
         assert_eq!(inner.span(), Span::new((1, 20).into(), (1, 22).into()));

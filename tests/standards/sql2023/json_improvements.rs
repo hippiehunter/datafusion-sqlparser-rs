@@ -144,7 +144,9 @@ fn t861_01_json_array_subscript_basic() {
         Statement::Query(query) => {
             if let sqlparser::ast::SetExpr::Select(select) = query.body.as_ref() {
                 match &select.projection[0] {
-                    SelectItem::UnnamedExpr(Expr::CompoundFieldAccess { root, access_chain }) => {
+                    SelectItem::UnnamedExpr(Expr::CompoundFieldAccess {
+                        root, access_chain, ..
+                    }) => {
                         // Root should be identifier "t"
                         assert!(matches!(**root, Expr::Identifier(_)));
                         // Should have 3 access elements: .data, .items, [0]

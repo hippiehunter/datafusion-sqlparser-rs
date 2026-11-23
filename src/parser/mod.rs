@@ -2111,7 +2111,10 @@ impl<'a> Parser<'a> {
                             // statement-start position a `target = value` with an
                             // identifier target is unambiguously an assignment (a bare
                             // equality expression is not a valid statement here).
-                            if let Expr::BinaryOp { left, op, right } = expr {
+                            if let Expr::BinaryOp {
+                                left, op, right, ..
+                            } = expr
+                            {
                                 let is_assignment = matches!(op, BinaryOperator::Assignment)
                                     || (matches!(op, BinaryOperator::Eq)
                                         && matches!(
@@ -2153,6 +2156,7 @@ impl<'a> Parser<'a> {
                                         null_treatment: None,
                                         over: None,
                                         within_group: vec![],
+                                        extent: AttachedToken::empty(),
                                     },
                                     Expr::CompoundIdentifier(identifiers) => Function {
                                         name: ObjectName::from(identifiers),
@@ -2164,6 +2168,7 @@ impl<'a> Parser<'a> {
                                         null_treatment: None,
                                         over: None,
                                         within_group: vec![],
+                                        extent: AttachedToken::empty(),
                                     },
                                     _ => {
                                         return parser_err!(
@@ -2234,7 +2239,10 @@ impl<'a> Parser<'a> {
             BorrowedToken::Colon if self.dialect.is::<OracleDialect>() => {
                 self.prev_token();
                 let expr = self.parse_expr()?;
-                if let Expr::BinaryOp { left, op, right } = expr {
+                if let Expr::BinaryOp {
+                    left, op, right, ..
+                } = expr
+                {
                     if matches!(op, BinaryOperator::Assignment) {
                         Ok(Statement::SqlPsmAssignment(SqlPsmAssignment {
                             target: box_into_inner(left),
@@ -6274,7 +6282,10 @@ impl<'a> Parser<'a> {
             Keyword::CURRENT if self.peek_keyword(Keyword::OF) => {
                 self.expect_keyword(Keyword::OF)?;
                 let cursor_name = self.parse_identifier()?;
-                Ok(Some(Expr::CurrentOf { cursor_name }))
+                Ok(Some(Expr::CurrentOf {
+                    cursor_name,
+                    extent: self.extent_from(w_span),
+                }))
             }
             Keyword::CURRENT_CATALOG
             | Keyword::CURRENT_USER
@@ -6310,6 +6321,7 @@ impl<'a> Parser<'a> {
                     null_treatment: None,
                     over: None,
                     within_group: vec![],
+                    extent: self.extent_from(w_span),
                 })))
             }
             Keyword::CURRENT_TIMESTAMP
@@ -6350,7 +6362,7 @@ impl<'a> Parser<'a> {
             }
             Keyword::CAST => Ok(Some(self.parse_cast_expr(CastKind::Cast)?)),
             Keyword::TRY_CAST => Ok(Some(self.parse_cast_expr(CastKind::TryCast)?)),
-            Keyword::EXISTS => Ok(Some(self.parse_exists_expr(false)?)),
+            Keyword::EXISTS => Ok(Some(self.parse_exists_expr(false, w_span)?)),
             // Graph subqueries: COUNT { ... }, VALUE { ... }, COLLECT { ... }, etc.
             Keyword::COUNT if self.peek_token() == BorrowedToken::LBrace => {
                 self.expect_token(&BorrowedToken::LBrace)?;
@@ -6358,6 +6370,7 @@ impl<'a> Parser<'a> {
                 self.expect_token(&BorrowedToken::RBrace)?;
                 Ok(Some(Expr::GraphCount {
                     subquery: Box::new(subquery),
+                    extent: self.extent_from(w_span),
                 }))
             }
             Keyword::VALUE if self.peek_token() == BorrowedToken::LBrace => {
@@ -6366,6 +6379,7 @@ impl<'a> Parser<'a> {
                 self.expect_token(&BorrowedToken::RBrace)?;
                 Ok(Some(Expr::GraphValue {
                     subquery: Box::new(subquery),
+                    extent: self.extent_from(w_span),
                 }))
             }
             Keyword::COLLECT if self.peek_token() == BorrowedToken::LBrace => {
@@ -6374,6 +6388,7 @@ impl<'a> Parser<'a> {
                 self.expect_token(&BorrowedToken::RBrace)?;
                 Ok(Some(Expr::GraphCollect {
                     subquery: Box::new(subquery),
+                    extent: self.extent_from(w_span),
                 }))
             }
             Keyword::SUM if self.peek_token() == BorrowedToken::LBrace => {
@@ -6382,6 +6397,7 @@ impl<'a> Parser<'a> {
                 self.expect_token(&BorrowedToken::RBrace)?;
                 Ok(Some(Expr::GraphSum {
                     subquery: Box::new(subquery),
+                    extent: self.extent_from(w_span),
                 }))
             }
             Keyword::AVG if self.peek_token() == BorrowedToken::LBrace => {
@@ -6390,6 +6406,7 @@ impl<'a> Parser<'a> {
                 self.expect_token(&BorrowedToken::RBrace)?;
                 Ok(Some(Expr::GraphAvg {
                     subquery: Box::new(subquery),
+                    extent: self.extent_from(w_span),
                 }))
             }
             Keyword::MIN if self.peek_token() == BorrowedToken::LBrace => {
@@ -6398,6 +6415,7 @@ impl<'a> Parser<'a> {
                 self.expect_token(&BorrowedToken::RBrace)?;
                 Ok(Some(Expr::GraphMin {
                     subquery: Box::new(subquery),
+                    extent: self.extent_from(w_span),
                 }))
             }
             Keyword::MAX if self.peek_token() == BorrowedToken::LBrace => {
@@ -6406,6 +6424,7 @@ impl<'a> Parser<'a> {
                 self.expect_token(&BorrowedToken::RBrace)?;
                 Ok(Some(Expr::GraphMax {
                     subquery: Box::new(subquery),
+                    extent: self.extent_from(w_span),
                 }))
             }
             // SQL/PGQ quantified predicates: ALL(x IN e | predicate), ANY(x IN e | predicate)
@@ -6431,7 +6450,7 @@ impl<'a> Parser<'a> {
                     && self.peek_nth_token(1).token == BorrowedToken::LParen =>
             {
                 self.expect_keyword_is(Keyword::FOR)?;
-                Ok(Some(self.parse_collation_for()?))
+                Ok(Some(self.parse_collation_for(w_span)?))
             }
             Keyword::OVERLAY => Ok(Some(self.parse_overlay_expr()?)),
             Keyword::TRIM => Ok(Some(self.parse_trim_expr()?)),
@@ -6447,6 +6466,7 @@ impl<'a> Parser<'a> {
                 Ok(Some(Expr::OracleTranslateUsing {
                     expr: Box::new(expr),
                     character_set,
+                    extent: self.extent_from(w_span),
                 }))
             }
             Keyword::TREAT
@@ -6461,6 +6481,7 @@ impl<'a> Parser<'a> {
                 Ok(Some(Expr::OracleTreat {
                     expr: Box::new(expr),
                     data_type,
+                    extent: self.extent_from(w_span),
                 }))
             }
             Keyword::XMLPARSE => Ok(Some(self.parse_xmlparse()?)),
@@ -6475,7 +6496,7 @@ impl<'a> Parser<'a> {
             // Treat ARRAY[1,2,3] as an array [1,2,3], otherwise try as subquery or a function call
             Keyword::ARRAY if *self.peek_token_ref() == BorrowedToken::LBracket => {
                 self.expect_token(&BorrowedToken::LBracket)?;
-                Ok(Some(self.parse_array_expr(true)?))
+                Ok(Some(self.parse_array_expr(true, w_span)?))
             }
             Keyword::ARRAY if self.peek_token() == BorrowedToken::LParen => {
                 self.expect_token(&BorrowedToken::LParen)?;
@@ -6491,6 +6512,7 @@ impl<'a> Parser<'a> {
                     null_treatment: None,
                     over: None,
                     within_group: vec![],
+                    extent: self.extent_from(w_span),
                 })))
             }
             Keyword::CURSOR
@@ -6500,7 +6522,7 @@ impl<'a> Parser<'a> {
                 self.expect_token(&BorrowedToken::LParen)?;
                 let query = self.parse_query()?;
                 self.expect_token(&BorrowedToken::RParen)?;
-                Ok(Some(Expr::Cursor(query)))
+                Ok(Some(Expr::Cursor(query, self.extent_from(w_span))))
             }
             Keyword::MULTISET
                 if self.dialect.is::<OracleDialect>()
@@ -6509,7 +6531,7 @@ impl<'a> Parser<'a> {
                 self.expect_token(&BorrowedToken::LParen)?;
                 let query = self.parse_query()?;
                 self.expect_token(&BorrowedToken::RParen)?;
-                Ok(Some(Expr::Multiset(query)))
+                Ok(Some(Expr::Multiset(query, self.extent_from(w_span))))
             }
             // SQL/MDA MDARRAY constructor: MDARRAY[x(0:2), y(1:3)] [1, 2, 3, 4]
             Keyword::MDARRAY if *self.peek_token_ref() == BorrowedToken::LBracket => {
@@ -6534,7 +6556,10 @@ impl<'a> Parser<'a> {
             {
                 let expr =
                     self.parse_subexpr(self.dialect.prec_value(Precedence::UnaryPlusMinus))?;
-                Ok(Some(Expr::Prior(Box::new(expr))))
+                Ok(Some(Expr::Prior(
+                    Box::new(expr),
+                    AttachedToken(w_span, None),
+                )))
             }
             // Oracle does not reserve CONNECT_BY_ROOT: it is the operator only
             // when an operand follows (`SELECT 7 connect_by_root FROM dual`
@@ -6580,7 +6605,10 @@ impl<'a> Parser<'a> {
                 self.expect_keyword(Keyword::VALUE)?;
                 self.expect_keyword(Keyword::FOR)?;
                 let sequence_name = self.parse_object_name(false)?;
-                Ok(Some(Expr::NextValueFor { sequence_name }))
+                Ok(Some(Expr::NextValueFor {
+                    sequence_name,
+                    extent: self.extent_from(w_span),
+                }))
             }
             _ if self.features.supports_geometric_types => match w.keyword {
                 Keyword::CIRCLE => Ok(Some(self.parse_geometric_type(GeometricTypeKind::Circle)?)),
@@ -6639,9 +6667,11 @@ impl<'a> Parser<'a> {
             }
             BorrowedToken::Arrow if self.features.supports_lambda_functions => {
                 self.expect_token(&BorrowedToken::Arrow)?;
+                let body = Box::new(self.parse_expr()?);
                 Ok(Expr::Lambda(LambdaFunction {
                     params: OneOrManyWithParens::One(self.word_to_ident(w.clone(), w_span)),
-                    body: Box::new(self.parse_expr()?),
+                    body,
+                    extent: self.extent_from(w_span),
                 }))
             }
             _ => Ok(Expr::Identifier(self.word_to_ident(w.clone(), w_span))),
@@ -6884,10 +6914,12 @@ impl<'a> Parser<'a> {
                 data_type @ DataType::Custom(..)
                     if parser.custom_type_may_prefix_literal(&data_type) =>
                 {
+                    let value = parser.parse_value()?;
                     Ok(Expr::TypedString(TypedString {
                         data_type,
-                        value: parser.parse_value()?,
+                        value,
                         uses_odbc_syntax: false,
+                        extent: parser.extent_from(Span::new(loc, loc)),
                     }))
                 }
                 // PostgreSQL allows almost any identifier to be used as custom data type name,
@@ -6898,11 +6930,15 @@ impl<'a> Parser<'a> {
                 // an unary negation `NOT ('a' LIKE 'b')`. To solve this, we don't accept the
                 // `type 'string'` syntax for the custom data types at all.
                 DataType::Custom(..) => parser_err!("dummy", loc),
-                data_type => Ok(Expr::TypedString(TypedString {
-                    data_type,
-                    value: parser.parse_value()?,
-                    uses_odbc_syntax: false,
-                })),
+                data_type => {
+                    let value = parser.parse_value()?;
+                    Ok(Expr::TypedString(TypedString {
+                        data_type,
+                        value,
+                        uses_odbc_syntax: false,
+                        extent: parser.extent_from(Span::new(loc, loc)),
+                    }))
+                }
             }
         })?;
 
@@ -7063,20 +7099,21 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Value(self.parse_value()?))
             }
             BorrowedToken::LParen => {
-                let expr = if let Some(expr) = self.try_parse_expr_sub_query()? {
-                    expr
-                } else if let Some(lambda) = self.try_parse_lambda()? {
+                if let Some(query) = self.try_parse_expr_sub_query()? {
+                    self.expect_token(&BorrowedToken::RParen)?;
+                    Ok(Expr::Subquery(query, self.extent_from(span)))
+                } else if let Some(lambda) = self.try_parse_lambda(span)? {
                     return Ok(lambda);
                 } else {
                     let exprs = self.parse_comma_separated(Parser::parse_expr)?;
-                    match exprs.len() {
+                    self.expect_token(&BorrowedToken::RParen)?;
+                    let extent = self.extent_from(span);
+                    Ok(match exprs.len() {
                         0 => unreachable!(), // parse_comma_separated ensures 1 or more
-                        1 => Expr::Nested(Box::new(exprs.into_iter().next().unwrap())),
-                        _ => Expr::Tuple(exprs),
-                    }
-                };
-                self.expect_token(&BorrowedToken::RParen)?;
-                Ok(expr)
+                        1 => Expr::Nested(Box::new(exprs.into_iter().next().unwrap()), extent),
+                        _ => Expr::Tuple(exprs, extent),
+                    })
+                }
             }
             BorrowedToken::Placeholder(_) | BorrowedToken::Colon | BorrowedToken::AtSign => {
                 self.prev_token();
@@ -7116,10 +7153,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_geometric_type(&self, kind: GeometricTypeKind) -> Result<Expr, ParserError> {
+        let type_name = self.last_consumed_span();
+        let value = self.parse_value()?;
         Ok(Expr::TypedString(TypedString {
             data_type: DataType::GeometricType(kind),
-            value: self.parse_value()?,
+            value,
             uses_odbc_syntax: false,
+            extent: self.extent_from(type_name),
         }))
     }
 
@@ -7266,6 +7306,7 @@ impl<'a> Parser<'a> {
                         Expr::CompoundFieldAccess {
                             root: inner,
                             access_chain,
+                            ..
                         } => {
                             chain.push(AccessExpr::Dot(box_into_inner(inner)));
                             // Oracle's element of a collection a qualified
@@ -7281,7 +7322,11 @@ impl<'a> Parser<'a> {
                             ) && self.reads_collection_element_after_call()
                                 && Self::is_qualified_call(&root, &chain)
                             {
-                                root = Self::build_compound_expr(root, mem::take(&mut chain))?;
+                                root = Self::build_compound_expr(
+                                    root,
+                                    mem::take(&mut chain),
+                                    AttachedToken::empty(),
+                                )?;
                             }
                             chain.extend(access_chain);
                         }
@@ -7352,19 +7397,20 @@ impl<'a> Parser<'a> {
             } else {
                 Expr::CompoundIdentifier(Self::exprs_to_idents(root, chain)?)
             };
-            Ok(Expr::OuterJoin(expr.into()))
+            Ok(Expr::OuterJoin(expr.into(), self.attached_last_token()))
         } else {
-            Self::build_compound_expr(root, chain)
+            Self::build_compound_expr(root, chain, self.attached_last_token())
         }
     }
 
     /// Combines a root expression and access chain to form
     /// a compound expression. Which may be a [Expr::CompoundFieldAccess]
     /// or other special cased expressions like [Expr::CompoundIdentifier],
-    /// [Expr::OuterJoin].
+    /// [Expr::OuterJoin]. `suffix_token` is the last token of the chain.
     fn build_compound_expr(
         root: Expr,
         mut access_chain: Vec<AccessExpr>,
+        suffix_token: AttachedToken,
     ) -> Result<Expr, ParserError> {
         if access_chain.is_empty() {
             return Ok(root);
@@ -7421,10 +7467,12 @@ impl<'a> Parser<'a> {
         if access_chain.len() == 1
             && matches!(
                 access_chain.last(),
-                Some(AccessExpr::Dot(Expr::OuterJoin(_)))
+                Some(AccessExpr::Dot(Expr::OuterJoin(..)))
             )
         {
-            let Some(AccessExpr::Dot(Expr::OuterJoin(inner_expr))) = access_chain.pop() else {
+            let Some(AccessExpr::Dot(Expr::OuterJoin(inner_expr, outer_join_token))) =
+                access_chain.pop()
+            else {
                 return parser_err!("expected (+) expression", root.span().start);
             };
 
@@ -7442,12 +7490,16 @@ impl<'a> Parser<'a> {
                 }
             }
 
-            return Ok(Expr::OuterJoin(Expr::CompoundIdentifier(idents).into()));
+            return Ok(Expr::OuterJoin(
+                Expr::CompoundIdentifier(idents).into(),
+                outer_join_token,
+            ));
         }
 
         Ok(Expr::CompoundFieldAccess {
             root: Box::new(root),
             access_chain,
+            suffix_token,
         })
     }
 
@@ -7581,15 +7633,17 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn try_parse_expr_sub_query(&self) -> Result<Option<Expr>, ParserError> {
+    fn try_parse_expr_sub_query(&self) -> Result<Option<Box<Query>>, ParserError> {
         if !self.peek_sub_query() {
             return Ok(None);
         }
 
-        Ok(Some(Expr::Subquery(self.parse_query()?)))
+        Ok(Some(self.parse_query()?))
     }
 
-    fn try_parse_lambda(&self) -> Result<Option<Expr>, ParserError> {
+    /// A lambda whose parenthesized parameter list opens with the `(` at
+    /// `open_paren`, which has been consumed.
+    fn try_parse_lambda(&self, open_paren: Span) -> Result<Option<Expr>, ParserError> {
         if !self.features.supports_lambda_functions {
             return Ok(None);
         }
@@ -7601,6 +7655,7 @@ impl<'a> Parser<'a> {
             Ok(Expr::Lambda(LambdaFunction {
                 params: OneOrManyWithParens::Many(params),
                 body: Box::new(expr),
+                extent: p.extent_from(open_paren),
             }))
         })
     }
@@ -7645,6 +7700,7 @@ impl<'a> Parser<'a> {
                 data_type,
                 value,
                 uses_odbc_syntax: true,
+                extent: p.extent_from(token.span),
             }))
         })
     }
@@ -7686,6 +7742,7 @@ impl<'a> Parser<'a> {
                 aggregate: Box::new(aggregate),
                 rank,
                 order_by,
+                close_paren_token: self.attached_last_token(),
             })
         } else {
             Ok(aggregate)
@@ -7707,6 +7764,7 @@ impl<'a> Parser<'a> {
         name: ObjectName,
         qualified: bool,
     ) -> Result<Function, ParserError> {
+        let name_span = name.span();
         self.expect_token(&BorrowedToken::LParen)?;
         if self.dialect.is::<OracleDialect>() {
             self.refuse_oracle_star_argument(&name, qualified)?;
@@ -7794,6 +7852,7 @@ impl<'a> Parser<'a> {
             null_treatment,
             over,
             within_group,
+            extent: self.extent_from(name_span),
         })
     }
 
@@ -7915,6 +7974,7 @@ impl<'a> Parser<'a> {
     }
 
     pub fn parse_time_functions(&self, name: ObjectName) -> Result<Expr, ParserError> {
+        let name_span = name.span();
         let args = if self.consume_token(&BorrowedToken::LParen) {
             FunctionArguments::List(self.parse_function_argument_list()?)
         } else {
@@ -7930,6 +7990,7 @@ impl<'a> Parser<'a> {
             null_treatment: None,
             over: None,
             within_group: vec![],
+            extent: self.extent_from(name_span),
         }))
     }
 
@@ -8017,23 +8078,24 @@ impl<'a> Parser<'a> {
     /// Parse a group by expr. Group by expr can be one of group sets, roll up, cube, or simple expr.
     fn parse_group_by_expr(&self) -> Result<Expr, ParserError> {
         if self.features.supports_group_by_expr {
+            let start = self.peek_token_ref().span;
             if self.parse_keywords(&[Keyword::GROUPING, Keyword::SETS]) {
-                self.parse_grouping_sets_body()
+                self.parse_grouping_sets_body(start)
             } else if self.parse_keyword(Keyword::CUBE) {
                 self.expect_token(&BorrowedToken::LParen)?;
                 let result = self.parse_comma_separated(|p| p.parse_tuple(true, true))?;
                 self.expect_token(&BorrowedToken::RParen)?;
-                Ok(Expr::Cube(result))
+                Ok(Expr::Cube(result, self.extent_from(start)))
             } else if self.parse_keyword(Keyword::ROLLUP) {
                 self.expect_token(&BorrowedToken::LParen)?;
                 let result = self.parse_comma_separated(|p| p.parse_tuple(true, true))?;
                 self.expect_token(&BorrowedToken::RParen)?;
-                Ok(Expr::Rollup(result))
+                Ok(Expr::Rollup(result, self.extent_from(start)))
             } else if self.consume_tokens(&[BorrowedToken::LParen, BorrowedToken::RParen]) {
                 // PostgreSQL allow to use empty tuple as a group by expression,
                 // e.g. `GROUP BY (), name`. Please refer to GROUP BY Clause section in
                 // [PostgreSQL](https://www.postgresql.org/docs/16/sql-select.html)
-                Ok(Expr::Tuple(vec![]))
+                Ok(Expr::Tuple(vec![], self.extent_from(start)))
             } else {
                 self.parse_expr()
             }
@@ -8132,6 +8194,7 @@ impl<'a> Parser<'a> {
 
     /// mssql-like convert function
     fn parse_mssql_convert(&self, is_try: bool) -> Result<Expr, ParserError> {
+        let keyword = self.last_consumed_span();
         self.expect_token(&BorrowedToken::LParen)?;
         let data_type = self.parse_data_type()?;
         self.expect_token(&BorrowedToken::Comma)?;
@@ -8149,6 +8212,7 @@ impl<'a> Parser<'a> {
             charset: None,
             target_before_value: true,
             styles,
+            extent: self.extent_from(keyword),
         })
     }
 
@@ -8163,6 +8227,7 @@ impl<'a> Parser<'a> {
         if self.features.convert_type_before_value || is_try {
             return self.parse_mssql_convert(is_try);
         }
+        let keyword = self.last_consumed_span();
         self.expect_token(&BorrowedToken::LParen)?;
         let expr = self.parse_expr()?;
         if self.parse_keyword(Keyword::USING) {
@@ -8175,6 +8240,7 @@ impl<'a> Parser<'a> {
                 charset: Some(charset),
                 target_before_value: false,
                 styles: vec![],
+                extent: self.extent_from(keyword),
             });
         }
         self.expect_token(&BorrowedToken::Comma)?;
@@ -8192,6 +8258,7 @@ impl<'a> Parser<'a> {
             charset,
             target_before_value: false,
             styles: vec![],
+            extent: self.extent_from(keyword),
         })
     }
 
@@ -8206,6 +8273,7 @@ impl<'a> Parser<'a> {
     /// (PostgreSQL's `convert(bytes, src, dest)`), read when this reading
     /// fails.
     fn parse_trifox_convert(&self, is_try: bool) -> Result<Expr, ParserError> {
+        let keyword = self.last_consumed_span();
         self.expect_token(&BorrowedToken::LParen)?;
         let (expr, data_type) = if is_try {
             let data_type = self.parse_trifox_convert_type()?;
@@ -8226,6 +8294,7 @@ impl<'a> Parser<'a> {
             expr: Box::new(expr),
             data_type,
             format: None,
+            extent: self.extent_from(keyword),
         })
     }
 
@@ -8250,6 +8319,7 @@ impl<'a> Parser<'a> {
 
     /// Parse a SQL CAST function e.g. `CAST(expr AS FLOAT)`
     pub fn parse_cast_expr(&self, kind: CastKind) -> Result<Expr, ParserError> {
+        let keyword = self.last_consumed_span();
         self.expect_token(&BorrowedToken::LParen)?;
         let expr = self.parse_expr()?;
         self.expect_keyword_is(Keyword::AS)?;
@@ -8261,11 +8331,14 @@ impl<'a> Parser<'a> {
             expr: Box::new(expr),
             data_type,
             format,
+            extent: self.extent_from(keyword),
         })
     }
 
-    /// Parse a SQL EXISTS expression e.g. `WHERE EXISTS(SELECT ...)`.
-    pub fn parse_exists_expr(&self, negated: bool) -> Result<Expr, ParserError> {
+    /// Parse a SQL EXISTS expression e.g. `WHERE EXISTS(SELECT ...)`, its
+    /// keyword consumed; `start` is the span of the `EXISTS` keyword, or of
+    /// the `NOT` before it.
+    pub fn parse_exists_expr(&self, negated: bool, start: Span) -> Result<Expr, ParserError> {
         // Check if this is a graph EXISTS with braces { MATCH ... }
         if self.consume_token(&BorrowedToken::LBrace) {
             // Parse graph pattern EXISTS { [MATCH] ... }
@@ -8277,16 +8350,18 @@ impl<'a> Parser<'a> {
             Ok(Expr::GraphExists {
                 negated,
                 pattern: Box::new(pattern),
+                extent: self.extent_from(start),
             })
         } else {
             // Regular EXISTS with parentheses
             self.expect_token(&BorrowedToken::LParen)?;
-            let exists_node = Expr::Exists {
-                negated,
-                subquery: self.parse_query()?,
-            };
+            let subquery = self.parse_query()?;
             self.expect_token(&BorrowedToken::RParen)?;
-            Ok(exists_node)
+            Ok(Expr::Exists {
+                negated,
+                subquery,
+                extent: self.extent_from(start),
+            })
         }
     }
 
@@ -8362,6 +8437,7 @@ impl<'a> Parser<'a> {
     /// SQL/PGQ element quantification for path predicates.
     /// See ISO/IEC 9075-16:2023 (SQL/PGQ).
     fn parse_quantified_predicate(&self) -> Result<Expr, ParserError> {
+        let start = self.peek_token_ref().span;
         let quantifier = if self.parse_keyword(Keyword::ALL) {
             QuantifiedPredicateKind::All
         } else {
@@ -8399,10 +8475,12 @@ impl<'a> Parser<'a> {
             variables,
             collection: Box::new(collection),
             predicate: Box::new(predicate),
+            extent: self.extent_from(start),
         })
     }
 
     pub fn parse_extract_expr(&self) -> Result<Expr, ParserError> {
+        let keyword = self.last_consumed_span();
         self.expect_token(&BorrowedToken::LParen)?;
         let field = self.parse_date_time_field()?;
 
@@ -8418,10 +8496,12 @@ impl<'a> Parser<'a> {
             field,
             expr: Box::new(expr),
             syntax,
+            extent: self.extent_from(keyword),
         })
     }
 
     pub fn parse_ceil_floor_expr(&self, is_ceil: bool) -> Result<Expr, ParserError> {
+        let keyword = self.last_consumed_span();
         self.expect_token(&BorrowedToken::LParen)?;
         let expr = self.parse_expr()?;
         // Parse `CEIL/FLOOR(expr)`
@@ -8442,21 +8522,25 @@ impl<'a> Parser<'a> {
             CeilFloorKind::DateTimeField(DateTimeField::NoDateTime)
         };
         self.expect_token(&BorrowedToken::RParen)?;
+        let extent = self.extent_from(keyword);
         if is_ceil {
             Ok(Expr::Ceil {
                 expr: Box::new(expr),
                 field,
+                extent,
             })
         } else {
             Ok(Expr::Floor {
                 expr: Box::new(expr),
                 field,
+                extent,
             })
         }
     }
 
     pub fn parse_position_expr(&self, ident: Ident) -> Result<Expr, ParserError> {
         let between_prec = self.dialect.prec_value(Precedence::Between);
+        let keyword = ident.span;
         let position_expr = self.maybe_parse(|p| {
             // PARSE SELECT POSITION('@' in field)
             p.expect_token(&BorrowedToken::LParen)?;
@@ -8469,6 +8553,7 @@ impl<'a> Parser<'a> {
             Ok(Expr::Position {
                 expr: Box::new(expr),
                 r#in: Box::new(from),
+                extent: p.extent_from(keyword),
             })
         })?;
         match position_expr {
@@ -8489,8 +8574,9 @@ impl<'a> Parser<'a> {
                 return self.expected("SUBSTR or SUBSTRING", self.peek_token());
             }
         };
+        let keyword = self.last_consumed_span();
         self.expect_token(&BorrowedToken::LParen)?;
-        if let Some(similar) = self.maybe_parse_substring_similar()? {
+        if let Some(similar) = self.maybe_parse_substring_similar(keyword)? {
             return Ok(similar);
         }
         let expr = self.parse_expr()?;
@@ -8512,10 +8598,12 @@ impl<'a> Parser<'a> {
             substring_for: to_expr.map(Box::new),
             special,
             shorthand,
+            extent: self.extent_from(keyword),
         })
     }
 
     pub fn parse_overlay_expr(&self) -> Result<Expr, ParserError> {
+        let keyword = self.last_consumed_span();
         // PARSE OVERLAY (EXPR PLACING EXPR FROM 1 [FOR 3])
         self.expect_token(&BorrowedToken::LParen)?;
         let expr = self.parse_expr()?;
@@ -8534,6 +8622,7 @@ impl<'a> Parser<'a> {
             overlay_what: Box::new(what_expr),
             overlay_from: Box::new(from_expr),
             overlay_for: for_expr.map(Box::new),
+            extent: self.extent_from(keyword),
         })
     }
 
@@ -8543,6 +8632,7 @@ impl<'a> Parser<'a> {
     /// TRIM(<expr>, [, characters])
     /// ```
     pub fn parse_trim_expr(&self) -> Result<Expr, ParserError> {
+        let keyword = self.last_consumed_span();
         self.expect_token(&BorrowedToken::LParen)?;
         let mut trim_where = None;
         if let BorrowedToken::Word(word) = self.peek_token().token {
@@ -8551,11 +8641,11 @@ impl<'a> Parser<'a> {
             }
         }
         if self.parse_keyword(Keyword::FROM) {
-            return self.parse_trim_from_list(trim_where, None);
+            return self.parse_trim_from_list(keyword, trim_where, None);
         }
         let expr = self.parse_expr()?;
         if self.parse_keyword(Keyword::FROM) {
-            self.parse_trim_from_list(trim_where, Some(Box::new(expr)))
+            self.parse_trim_from_list(keyword, trim_where, Some(Box::new(expr)))
         } else if self.features.supports_trim_character_list
             && self.consume_token(&BorrowedToken::Comma)
         {
@@ -8566,6 +8656,7 @@ impl<'a> Parser<'a> {
                 trim_where,
                 trim_what: None,
                 trim_characters: Some(characters),
+                extent: self.extent_from(keyword),
             })
         } else {
             self.expect_token(&BorrowedToken::RParen)?;
@@ -8574,6 +8665,7 @@ impl<'a> Parser<'a> {
                 trim_where,
                 trim_what: None,
                 trim_characters: None,
+                extent: self.extent_from(keyword),
             })
         }
     }
@@ -8594,6 +8686,7 @@ impl<'a> Parser<'a> {
     /// Parse XMLPARSE function
     /// Syntax: `XMLPARSE(DOCUMENT|CONTENT expr [PRESERVE|STRIP WHITESPACE])`
     pub fn parse_xmlparse(&self) -> Result<Expr, ParserError> {
+        let keyword = self.last_consumed_span();
         self.expect_token(&BorrowedToken::LParen)?;
 
         // Parse DOCUMENT or CONTENT
@@ -8625,12 +8718,14 @@ impl<'a> Parser<'a> {
             document_or_content,
             expr,
             whitespace,
+            extent: self.extent_from(keyword),
         })
     }
 
     /// Parse XMLSERIALIZE function
     /// Syntax: `XMLSERIALIZE(DOCUMENT|CONTENT expr AS type [ENCODING charset] [VERSION 'version'] [INDENT|NO INDENT])`
     pub fn parse_xmlserialize(&self) -> Result<Expr, ParserError> {
+        let keyword = self.last_consumed_span();
         self.expect_token(&BorrowedToken::LParen)?;
 
         // Parse DOCUMENT or CONTENT
@@ -8681,12 +8776,14 @@ impl<'a> Parser<'a> {
             encoding,
             version,
             indent,
+            extent: self.extent_from(keyword),
         })
     }
 
     /// Parse XMLPI function
     /// Syntax: `XMLPI(NAME target [, content])`
     pub fn parse_xmlpi(&self) -> Result<Expr, ParserError> {
+        let keyword = self.last_consumed_span();
         self.expect_token(&BorrowedToken::LParen)?;
 
         // Parse NAME keyword
@@ -8704,12 +8801,17 @@ impl<'a> Parser<'a> {
 
         self.expect_token(&BorrowedToken::RParen)?;
 
-        Ok(Expr::XmlPi { name, content })
+        Ok(Expr::XmlPi {
+            name,
+            content,
+            extent: self.extent_from(keyword),
+        })
     }
 
     /// Parse XMLELEMENT function
     /// Syntax: `XMLELEMENT(NAME name [, XMLATTRIBUTES(...)] [, content...])`
     pub fn parse_xmlelement(&self) -> Result<Expr, ParserError> {
+        let keyword = self.last_consumed_span();
         self.expect_token(&BorrowedToken::LParen)?;
 
         // Parse NAME keyword
@@ -8738,6 +8840,7 @@ impl<'a> Parser<'a> {
                     name,
                     attributes: None,
                     content,
+                    extent: self.extent_from(keyword),
                 });
             }
         } else {
@@ -8756,6 +8859,7 @@ impl<'a> Parser<'a> {
             name,
             attributes,
             content,
+            extent: self.extent_from(keyword),
         })
     }
 
@@ -8773,10 +8877,14 @@ impl<'a> Parser<'a> {
     /// Parse XMLFOREST function
     /// Syntax: `XMLFOREST(expr [AS name], ...)`
     pub fn parse_xmlforest(&self) -> Result<Expr, ParserError> {
+        let keyword = self.last_consumed_span();
         self.expect_token(&BorrowedToken::LParen)?;
         let elements = self.parse_comma_separated(Parser::parse_xml_forest_element)?;
         self.expect_token(&BorrowedToken::RParen)?;
-        Ok(Expr::XmlForest { elements })
+        Ok(Expr::XmlForest {
+            elements,
+            extent: self.extent_from(keyword),
+        })
     }
 
     /// Parse an XML forest element: expr [AS alias]
@@ -8811,17 +8919,24 @@ impl<'a> Parser<'a> {
     /// `[` already consumed. As in PostgreSQL's `array_expr`, the elements are
     /// either expressions or nested bracket lists (`ARRAY[[1, 2], [3, 4]]`),
     /// and a bracket list is a value only there.
-    pub fn parse_array_expr(&self, named: bool) -> Result<Expr, ParserError> {
+    ///
+    /// `start` is the span of the `ARRAY` keyword, or of the `[` when the
+    /// list is not named.
+    pub fn parse_array_expr(&self, named: bool, start: Span) -> Result<Expr, ParserError> {
         let elem = if self.peek_token_ref().token == BorrowedToken::LBracket {
             self.parse_comma_separated(|parser| {
-                parser.expect_token(&BorrowedToken::LBracket)?;
-                parser.parse_array_expr(false)
+                let open_bracket = parser.expect_token(&BorrowedToken::LBracket)?.span;
+                parser.parse_array_expr(false, open_bracket)
             })?
         } else {
             self.parse_comma_separated0(Parser::parse_expr, BorrowedToken::RBracket)?
         };
         self.expect_token(&BorrowedToken::RBracket)?;
-        Ok(Expr::Array(Array { elem, named }))
+        Ok(Expr::Array(Array {
+            elem,
+            named,
+            extent: self.extent_from(start),
+        }))
     }
 
     /// Parses an SQL/MDA MDARRAY expression (ISO/IEC 9075-15)
@@ -8837,6 +8952,7 @@ impl<'a> Parser<'a> {
     /// - `MDARRAY[x(0:2)] [0, 1, 2]`
     /// - `MDARRAY[x(1:2), y(1:2)] [1, 2, 5, 6]`
     pub fn parse_mdarray_expr(&self) -> Result<Expr, ParserError> {
+        let keyword = self.last_consumed_span();
         // Parse the dimension specifications: MDARRAY[dim1, dim2, ...]
         self.expect_token(&BorrowedToken::LBracket)?;
         let dimensions = self.parse_comma_separated(Parser::parse_mdarray_dimension)?;
@@ -8847,7 +8963,11 @@ impl<'a> Parser<'a> {
         let values = self.parse_comma_separated0(Parser::parse_expr, BorrowedToken::RBracket)?;
         self.expect_token(&BorrowedToken::RBracket)?;
 
-        Ok(Expr::MdArray(MdArray { dimensions, values }))
+        Ok(Expr::MdArray(MdArray {
+            dimensions,
+            values,
+            extent: self.extent_from(keyword),
+        }))
     }
 
     /// Parses an MDARRAY dimension specification
@@ -8998,7 +9118,7 @@ impl<'a> Parser<'a> {
                 Keyword::EXISTS => {
                     let negated = true;
                     let _ = self.parse_keyword(Keyword::EXISTS);
-                    self.parse_exists_expr(negated)
+                    self.parse_exists_expr(negated, op_token.0)
                 }
                 _ => Ok(Expr::UnaryOp {
                     op: UnaryOperator::Not,
@@ -9025,8 +9145,20 @@ impl<'a> Parser<'a> {
     fn parse_lbrace_expr(&self) -> Result<Expr, ParserError> {
         let token = self.expect_token(&BorrowedToken::LBrace)?;
 
-        if let Some(fn_expr) = self.maybe_parse_odbc_body()? {
+        if let Some(mut fn_expr) = self.maybe_parse_odbc_body()? {
             self.expect_token(&BorrowedToken::RBrace)?;
+            // The escape's braces belong to the call or literal they enclose.
+            let braces = self.extent_from(token.span);
+            match &mut fn_expr {
+                Expr::Function(function) => function.extent = braces,
+                Expr::TypedString(typed_string) => typed_string.extent = braces,
+                other => {
+                    return parser_err!(
+                        format!("unexpected ODBC escape body: {other}"),
+                        token.span.start
+                    )
+                }
+            }
             return Ok(fn_expr);
         }
 
@@ -9039,6 +9171,7 @@ impl<'a> Parser<'a> {
     /// This method will raise an error if the column list is empty or with invalid identifiers,
     /// the match expression is not a literal string, or if the search modifier is not valid.
     pub fn parse_match_against(&self) -> Result<Expr, ParserError> {
+        let keyword = self.last_consumed_span();
         let columns = self.parse_parenthesized_qualified_column_list(Mandatory, false)?;
 
         self.expect_keyword_is(Keyword::AGAINST)?;
@@ -9079,6 +9212,7 @@ impl<'a> Parser<'a> {
             columns,
             match_value,
             opt_search_modifier,
+            extent: self.extent_from(keyword),
         })
     }
 
@@ -9088,6 +9222,7 @@ impl<'a> Parser<'a> {
     /// from it is a syntax error at the offending token.
     fn parse_postgres_interval_precision_literal(&self) -> Result<Expr, ParserError> {
         self.expect_keyword_is(Keyword::INTERVAL)?;
+        let keyword = self.last_consumed_span();
         let precision = self.parse_postgres_parenthesized_iconst()?;
         // Sconst: a quoted, escape, Unicode-escape or dollar-quoted string.
         // `N'...'` is a typed `nchar` literal and `B'...'`/`X'...'` are bit
@@ -9101,13 +9236,15 @@ impl<'a> Parser<'a> {
         ) {
             return Err(Self::postgres_syntax_error(&self.peek_token()));
         }
+        let value = self.parse_value()?;
         Ok(Expr::TypedString(TypedString {
             data_type: DataType::Interval {
                 fields: None,
                 precision: Some(precision),
             },
-            value: self.parse_value()?,
+            value,
             uses_odbc_syntax: false,
+            extent: self.extent_from(keyword),
         }))
     }
 
@@ -9197,6 +9334,7 @@ impl<'a> Parser<'a> {
         // don't currently try to parse it. (The sign can instead be included
         // inside the value string.)
 
+        let keyword = self.last_consumed_span();
         // to match the different flavours of INTERVAL syntax, we only allow expressions
         // if the dialect requires an interval qualifier,
         // see https://github.com/sqlparser-rs/sqlparser-rs/pull/1398 for more details
@@ -9256,17 +9394,23 @@ impl<'a> Parser<'a> {
             leading_precision,
             last_field,
             fractional_seconds_precision: fsec_precision,
+            extent: self.extent_from(keyword),
         }))
     }
 
     /// Parse a PERIOD constructor: PERIOD (start, end)
     pub fn parse_period_constructor(&self) -> Result<Expr, ParserError> {
+        let keyword = self.last_consumed_span();
         self.expect_token(&BorrowedToken::LParen)?;
         let start = Box::new(self.parse_expr()?);
         self.expect_token(&BorrowedToken::Comma)?;
         let end = Box::new(self.parse_expr()?);
         self.expect_token(&BorrowedToken::RParen)?;
-        Ok(Expr::Period { start, end })
+        Ok(Expr::Period {
+            start,
+            end,
+            extent: self.extent_from(keyword),
+        })
     }
 
     /// Peek at the next token and determine if it is a temporal unit
@@ -9320,6 +9464,7 @@ impl<'a> Parser<'a> {
     /// STRUCT<[field_name] field_type, ...>( expr1 [, ... ])
     /// ```
     fn parse_struct_literal(&self) -> Result<Expr, ParserError> {
+        let keyword = self.last_consumed_span();
         // Parse the fields definition if exist `<[field_name] field_type, ...>`
         self.prev_token();
         let (fields, trailing_bracket) =
@@ -9337,7 +9482,11 @@ impl<'a> Parser<'a> {
             .parse_comma_separated(|parser| parser.parse_struct_field_expr(!fields.is_empty()))?;
         self.expect_token(&BorrowedToken::RParen)?;
 
-        Ok(Expr::Struct { values, fields })
+        Ok(Expr::Struct {
+            values,
+            fields,
+            extent: self.extent_from(keyword),
+        })
     }
 
     /// Parse an expression value for a struct literal
@@ -9714,6 +9863,7 @@ impl<'a> Parser<'a> {
                     );
                 };
 
+                let close_paren_token = self.attached_last_token();
                 Ok(match (keyword, operand) {
                     (keyword, QuantifiedOperand::List(list)) => Expr::QuantifiedList {
                         left: Box::new(expr),
@@ -9724,17 +9874,20 @@ impl<'a> Parser<'a> {
                             _ => ListQuantifier::Any,
                         },
                         list,
+                        close_paren_token,
                     },
                     (Keyword::ALL, QuantifiedOperand::Expr(right)) => Expr::AllOp {
                         left: Box::new(expr),
                         compare_op: op,
                         right: Box::new(right),
+                        close_paren_token,
                     },
                     (keyword, QuantifiedOperand::Expr(right)) => Expr::AnyOp {
                         left: Box::new(expr),
                         compare_op: op,
                         right: Box::new(right),
                         is_some: keyword == Keyword::SOME,
+                        close_paren_token,
                     },
                 })
             } else {
@@ -9742,6 +9895,7 @@ impl<'a> Parser<'a> {
                     left: Box::new(expr),
                     op,
                     right: Box::new(self.parse_subexpr(precedence)?),
+                    op_token: AttachedToken(span, None),
                 })
             }
         } else if let BorrowedToken::Word(w) = &tok.token {
@@ -9761,6 +9915,7 @@ impl<'a> Parser<'a> {
                             self.parse_subexpr(self.dialect.prec_value(Precedence::Like))?,
                         ),
                         escape_char: self.parse_escape_char()?,
+                        suffix_token: self.attached_last_token(),
                     });
                 }
             }
@@ -9796,6 +9951,7 @@ impl<'a> Parser<'a> {
                             expr: Box::new(expr),
                             negated,
                             predicate,
+                            suffix_token: self.attached_last_token(),
                         })
                     } else if self.parse_keyword(Keyword::NULL) {
                         let suffix_token = self.attached_token_from_current();
@@ -9863,21 +10019,25 @@ impl<'a> Parser<'a> {
                         Ok(Expr::IsDocument {
                             expr: Box::new(expr),
                             negated: false,
+                            suffix_token: self.attached_last_token(),
                         })
                     } else if self.parse_keywords(&[Keyword::NOT, Keyword::DOCUMENT]) {
                         Ok(Expr::IsDocument {
                             expr: Box::new(expr),
                             negated: true,
+                            suffix_token: self.attached_last_token(),
                         })
                     } else if self.parse_keyword(Keyword::CONTENT) {
                         Ok(Expr::IsContent {
                             expr: Box::new(expr),
                             negated: false,
+                            suffix_token: self.attached_last_token(),
                         })
                     } else if self.parse_keywords(&[Keyword::NOT, Keyword::CONTENT]) {
                         Ok(Expr::IsContent {
                             expr: Box::new(expr),
                             negated: true,
+                            suffix_token: self.attached_last_token(),
                         })
                     } else if self.parse_keywords(&[Keyword::NOT, Keyword::LABELED]) {
                         let label = self.parse_identifier()?;
@@ -9924,6 +10084,7 @@ impl<'a> Parser<'a> {
                     if self.parse_keyword(Keyword::LOCAL) {
                         Ok(Expr::AtLocal {
                             timestamp: Box::new(expr),
+                            suffix_token: self.attached_last_token(),
                         })
                     } else {
                         self.expect_keywords(&[Keyword::TIME, Keyword::ZONE])?;
@@ -9981,6 +10142,7 @@ impl<'a> Parser<'a> {
                                 self.parse_subexpr(self.dialect.prec_value(Precedence::Like))?,
                             ),
                             escape_char: self.parse_escape_char()?,
+                            suffix_token: self.attached_last_token(),
                         })
                     } else if self.dialect.is::<OracleDialect>()
                         && self.parse_keyword(Keyword::MEMBER)
@@ -10018,6 +10180,7 @@ impl<'a> Parser<'a> {
                                 self.parse_subexpr(self.dialect.prec_value(Precedence::Like))?,
                             ),
                             escape_char: self.parse_escape_char()?,
+                            suffix_token: self.attached_last_token(),
                         })
                     } else if self.parse_keyword(Keyword::ILIKE) {
                         Ok(Expr::ILike {
@@ -10028,6 +10191,7 @@ impl<'a> Parser<'a> {
                                 self.parse_subexpr(self.dialect.prec_value(Precedence::Like))?,
                             ),
                             escape_char: self.parse_escape_char()?,
+                            suffix_token: self.attached_last_token(),
                         })
                     } else if self.parse_keywords(&[Keyword::SIMILAR, Keyword::TO]) {
                         Ok(Expr::SimilarTo {
@@ -10078,6 +10242,7 @@ impl<'a> Parser<'a> {
                             Ok(Expr::MemberOf(MemberOf {
                                 value: Box::new(expr),
                                 array: Box::new(array),
+                                close_paren_token: self.attached_last_token(),
                             }))
                         }
                     } else {
@@ -10091,6 +10256,7 @@ impl<'a> Parser<'a> {
                         left: Box::new(expr),
                         op: BinaryOperator::PeriodContains,
                         right: Box::new(right),
+                        op_token: AttachedToken(span, None),
                     })
                 }
                 Keyword::EQUALS => {
@@ -10099,6 +10265,7 @@ impl<'a> Parser<'a> {
                         left: Box::new(expr),
                         op: BinaryOperator::PeriodEquals,
                         right: Box::new(right),
+                        op_token: AttachedToken(span, None),
                     })
                 }
                 Keyword::PRECEDES => {
@@ -10107,6 +10274,7 @@ impl<'a> Parser<'a> {
                         left: Box::new(expr),
                         op: BinaryOperator::PeriodPrecedes,
                         right: Box::new(right),
+                        op_token: AttachedToken(span, None),
                     })
                 }
                 Keyword::SUCCEEDS => {
@@ -10115,6 +10283,7 @@ impl<'a> Parser<'a> {
                         left: Box::new(expr),
                         op: BinaryOperator::PeriodSucceeds,
                         right: Box::new(right),
+                        op_token: AttachedToken(span, None),
                     })
                 }
                 Keyword::IMMEDIATELY => {
@@ -10124,6 +10293,7 @@ impl<'a> Parser<'a> {
                             left: Box::new(expr),
                             op: BinaryOperator::PeriodImmediatelyPrecedes,
                             right: Box::new(right),
+                            op_token: AttachedToken(span, None),
                         })
                     } else if self.parse_keyword(Keyword::SUCCEEDS) {
                         let right = self.parse_subexpr(precedence)?;
@@ -10131,6 +10301,7 @@ impl<'a> Parser<'a> {
                             left: Box::new(expr),
                             op: BinaryOperator::PeriodImmediatelySucceeds,
                             right: Box::new(right),
+                            op_token: AttachedToken(span, None),
                         })
                     } else {
                         self.expected("PRECEDES or SUCCEEDS after IMMEDIATELY", self.peek_token())
@@ -10143,11 +10314,14 @@ impl<'a> Parser<'a> {
                 ),
             }
         } else if BorrowedToken::DoubleColon == *tok {
+            let double_colon = tok.span;
+            let data_type = self.parse_data_type()?;
             Ok(Expr::Cast {
                 kind: CastKind::DoubleColon,
                 expr: Box::new(expr),
-                data_type: self.parse_data_type()?,
+                data_type,
                 format: None,
+                extent: self.extent_from(double_colon),
             })
         } else if BorrowedToken::LBracket == *tok && self.features.supports_partiql {
             self.prev_token();
@@ -10332,6 +10506,7 @@ impl<'a> Parser<'a> {
         Ok(Expr::JsonAccess {
             value: Box::new(expr),
             path,
+            suffix_token: self.attached_last_token(),
         })
     }
 
@@ -10385,11 +10560,12 @@ impl<'a> Parser<'a> {
         if self.parse_keyword(Keyword::UNNEST) {
             self.expect_token(&BorrowedToken::LParen)?;
             let array_expr = self.parse_expr()?;
-            self.expect_token(&BorrowedToken::RParen)?;
+            let close_paren = self.expect_token(&BorrowedToken::RParen)?;
             return Ok(Expr::InUnnest {
                 expr: Box::new(expr),
                 array_expr: Box::new(array_expr),
                 negated,
+                close_paren_token: AttachedToken::from(close_paren),
             });
         }
         self.expect_token(&BorrowedToken::LParen)?;
@@ -10407,6 +10583,7 @@ impl<'a> Parser<'a> {
                 expr: Box::new(expr),
                 subquery,
                 negated,
+                close_paren_token: AttachedToken::from(close_paren),
             },
             None => Expr::InList {
                 expr: Box::new(expr),
@@ -10443,11 +10620,14 @@ impl<'a> Parser<'a> {
 
     /// Parse a PostgreSQL casting style which is in the form of `expr::datatype`.
     pub fn parse_pg_cast(&self, expr: Expr) -> Result<Expr, ParserError> {
+        let double_colon = self.last_consumed_span();
+        let data_type = self.parse_data_type()?;
         Ok(Expr::Cast {
             kind: CastKind::DoubleColon,
             expr: Box::new(expr),
-            data_type: self.parse_data_type()?,
+            data_type,
             format: None,
+            extent: self.extent_from(double_colon),
         })
     }
 
@@ -10700,6 +10880,32 @@ impl<'a> Parser<'a> {
     /// token to a `'static` lifetime, wrapping it in an `AttachedToken`.
     fn attached_token_from_current(&self) -> AttachedToken {
         AttachedToken::from(self.get_current_token())
+    }
+
+    /// The span of the last token consumed. After [`Self::prev_token`] the
+    /// token before the read position may be whitespace or a comment, which
+    /// is skipped: it is no part of the construct just read.
+    fn last_consumed_span(&self) -> Span {
+        let mut index = self.index.get().min(self.tokens.len());
+        while index > 0 {
+            index -= 1;
+            let token = &self.tokens[index];
+            if !matches!(token.token, BorrowedToken::Whitespace(_)) {
+                return token.span;
+            }
+        }
+        Span::empty()
+    }
+
+    /// The last token consumed, as the closing token of the node just read.
+    fn attached_last_token(&self) -> AttachedToken {
+        AttachedToken(self.last_consumed_span(), None)
+    }
+
+    /// The source extent of a node whose first token begins at `start` and
+    /// whose last token is the one just consumed.
+    fn extent_from(&self, start: Span) -> AttachedToken {
+        AttachedToken(start.union(&self.last_consumed_span()), None)
     }
 
     /// The token that ends the clause the parser just read: the next token
@@ -14499,6 +14705,7 @@ impl<'a> Parser<'a> {
                                     left,
                                     op: BinaryOperator::Eq,
                                     right,
+                                    ..
                                 } => {
                                     if let Expr::Identifier(ident) = left.as_ref() {
                                         extracted.push(SqlOption::KeyValue {
@@ -15104,7 +15311,7 @@ impl<'a> Parser<'a> {
         }
         let data_type = self.parse_data_type()?;
         let collation = if self.parse_keyword(Keyword::COLLATE) {
-            Some(self.parse_identifier()?)
+            Some(self.parse_object_name(false)?)
         } else {
             None
         };
@@ -21178,6 +21385,7 @@ impl<'a> Parser<'a> {
                 null_treatment: None,
                 over: None,
                 within_group: vec![],
+                extent: AttachedToken::empty(),
             }))
         }
     }
@@ -21893,12 +22101,17 @@ impl<'a> Parser<'a> {
                 }
                 _ => Value::Number(Self::parse(n, span.start)?, l),
             }),
-            BorrowedToken::SingleQuotedString(ref s) => ok_value(Value::SingleQuotedString(
-                self.maybe_concat_string_literal(s.to_string()),
-            )),
-            BorrowedToken::DoubleQuotedString(ref s) => ok_value(Value::DoubleQuotedString(
-                self.maybe_concat_string_literal(s.to_string()),
-            )),
+            // A literal concatenated from adjacent ones spans all of them.
+            BorrowedToken::SingleQuotedString(ref s) => {
+                let value = self.maybe_concat_string_literal(s.to_string());
+                Ok(Value::SingleQuotedString(value)
+                    .with_span(span.union(&self.last_consumed_span())))
+            }
+            BorrowedToken::DoubleQuotedString(ref s) => {
+                let value = self.maybe_concat_string_literal(s.to_string());
+                Ok(Value::DoubleQuotedString(value)
+                    .with_span(span.union(&self.last_consumed_span())))
+            }
             BorrowedToken::DollarQuotedString(ref s) => {
                 ok_value(Value::DollarQuotedString(s.clone()))
             }
@@ -22135,6 +22348,7 @@ impl<'a> Parser<'a> {
                 expr: Box::new(expr),
                 form: normalized_form,
                 negated: neg,
+                suffix_token: self.attached_last_token(),
             });
         }
         self.expected("unicode normalization form", self.peek_token())
@@ -22211,6 +22425,7 @@ impl<'a> Parser<'a> {
             format_json,
             json_mode,
             scalar_policy,
+            suffix_token: self.attached_last_token(),
         })
     }
 
@@ -23032,6 +23247,7 @@ impl<'a> Parser<'a> {
                     });
                 }
             }
+            let grouping_start = self.peek_token_ref().span;
             if self.parse_keywords(&[Keyword::GROUPING, Keyword::SETS]) {
                 self.expect_token(&BorrowedToken::LParen)?;
                 let result = self.parse_comma_separated(|p| {
@@ -23044,6 +23260,7 @@ impl<'a> Parser<'a> {
                 self.expect_token(&BorrowedToken::RParen)?;
                 modifiers.push(GroupByWithModifier::GroupingSets(Expr::GroupingSets(
                     result,
+                    self.extent_from(grouping_start),
                 )));
             };
             let group_by = match (quantifier, expressions) {
@@ -24471,11 +24688,14 @@ impl<'a> Parser<'a> {
     /// `1 + 1`, `-1` or `'x'::text` is a syntax error there.
     fn parse_cte_cycle_mark_constant(&self) -> Result<Expr, ParserError> {
         let typed = self.maybe_parse(|parser| {
+            let start = parser.peek_token_ref().span;
             let data_type = parser.parse_data_type()?;
+            let value = parser.parse_value()?;
             Ok(Expr::TypedString(TypedString {
                 data_type,
-                value: parser.parse_value()?,
+                value,
                 uses_odbc_syntax: false,
+                extent: parser.extent_from(start),
             }))
         })?;
         match typed {
@@ -25315,8 +25535,8 @@ impl<'a> Parser<'a> {
         }
 
         loop {
-            let value = if let Some(expr) = self.try_parse_expr_sub_query()? {
-                expr
+            let value = if let Some(query) = self.try_parse_expr_sub_query()? {
+                Expr::Subquery(query, AttachedToken::empty())
             } else if let Ok(expr) = self.parse_expr() {
                 expr
             } else {
@@ -26198,6 +26418,7 @@ impl<'a> Parser<'a> {
                 let name = self.parse_object_name(false)?;
                 self.expect_token(&BorrowedToken::LParen)?;
                 let args = self.parse_optional_args()?;
+                let call_extent = self.extent_from(name.span());
                 // `LATERAL f(...) WITH ORDINALITY` numbers the rows of its
                 // one function the way an unspelled single-function
                 // `ROWS FROM` does.
@@ -26207,7 +26428,11 @@ impl<'a> Parser<'a> {
                         lateral: true,
                         rows_from: false,
                         functions: vec![TableFunctionItem {
-                            function: table_function_call(name, Some(TableFunctionArgs { args })),
+                            function: table_function_call(
+                                name,
+                                Some(TableFunctionArgs { args }),
+                                call_extent,
+                            ),
                             column_defs: vec![],
                         }],
                         with_ordinality: true,
@@ -26444,6 +26669,7 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
+            let call_extent = self.extent_from(name.span());
 
             let with_ordinality = self.parse_keywords(&[Keyword::WITH, Keyword::ORDINALITY]);
 
@@ -26455,7 +26681,7 @@ impl<'a> Parser<'a> {
                         lateral: false,
                         rows_from: false,
                         functions: vec![TableFunctionItem {
-                            function: table_function_call(name, args),
+                            function: table_function_call(name, args, call_extent),
                             column_defs,
                         }],
                         with_ordinality,
@@ -30375,6 +30601,7 @@ impl<'a> Parser<'a> {
                 left,
                 op: BinaryOperator::Eq,
                 right,
+                ..
             } if self.features.supports_eq_alias_assignment
                 && matches!(left.as_ref(), Expr::Identifier(_)) =>
             {
@@ -34329,6 +34556,7 @@ fn niladic_function_call(name: ObjectName) -> Expr {
         null_treatment: None,
         over: None,
         within_group: vec![],
+        extent: AttachedToken::empty(),
     })
 }
 

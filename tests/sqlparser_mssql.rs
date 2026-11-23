@@ -961,6 +961,7 @@ fn parse_delimited_identifiers() {
             filter: None,
             over: None,
             within_group: vec![],
+            extent: AttachedToken::empty(),
         }),
         expr_from_projection(&select.projection[1]),
     );
@@ -1071,7 +1072,7 @@ fn parse_mssql_json_object() {
                         value: Value::SingleQuotedString(_),
                         span: _
                     }),
-                    arg: FunctionArgExpr::Expr(Expr::Subquery(_)),
+                    arg: FunctionArgExpr::Expr(Expr::Subquery(..)),
                     operator: FunctionArgOperator::Colon
                 }
             ));
@@ -1304,7 +1305,7 @@ fn parse_mssql_json_array() {
             ));
             assert!(matches!(
                 args[2],
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Subquery(_)))
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Subquery(..)))
             ));
         }
         _ => unreachable!(),
@@ -1368,6 +1369,7 @@ fn parse_convert() {
         charset,
         target_before_value,
         styles,
+        ..
     } = ms().verified_expr(sql)
     else {
         unreachable!()
@@ -1428,6 +1430,7 @@ fn parse_substring_in_select() {
                             ))),
                             special: true,
                             shorthand: false,
+                            extent: AttachedToken::empty(),
                         })],
                         into: None,
                         from: vec![TableWithJoins {
@@ -1566,6 +1569,7 @@ fn parse_mssql_declare() {
                     top: None,
                     top_before_distinct: false,
                     projection: vec![SelectItem::UnnamedExpr(Expr::BinaryOp {
+                        op_token: AttachedToken::empty(),
                         left: Box::new(Expr::Identifier(Ident::new("@bar"))),
                         op: BinaryOperator::Multiply,
                         right: Box::new(Expr::Value(
@@ -1638,6 +1642,7 @@ fn test_mssql_while_statement() {
                     span: Span::empty()
                 }),
                 condition: Some(Expr::BinaryOp {
+                    op_token: AttachedToken::empty(),
                     left: Box::new(Expr::Value(
                         (Value::Number("1".parse().unwrap(), false)).with_empty_span()
                     )),
@@ -1841,6 +1846,7 @@ fn parse_create_table_with_valid_options() {
                     },
                     value: Expr::Function(
                         Function {
+                            extent: AttachedToken::empty(),
                             name: ObjectName::from(
                                 vec![
                                     Ident {

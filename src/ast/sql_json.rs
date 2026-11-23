@@ -33,8 +33,8 @@ use serde::{Deserialize, Serialize};
 use sqlparser_derive::{Visit, VisitMut};
 
 use crate::ast::{
-    display_comma_separated, Box, DataType, Expr, ExprWithAlias, Ident, JsonOnBehavior,
-    JsonQueryWrapper, TableAlias, Value,
+    display_comma_separated, AttachedToken, Box, DataType, Expr, ExprWithAlias, Ident,
+    JsonOnBehavior, JsonQueryWrapper, TableAlias, Value,
 };
 
 /// The character encoding named by a [`JsonFormatClause`].
@@ -97,6 +97,9 @@ impl fmt::Display for JsonFormatClause {
 pub struct JsonFormattedExpr {
     pub expr: Box<Expr>,
     pub format: JsonFormatClause,
+    /// The last token of the `FORMAT JSON [ENCODING ...]` clause (for span
+    /// tracking).
+    pub suffix_token: AttachedToken,
 }
 
 impl fmt::Display for JsonFormattedExpr {

@@ -1472,7 +1472,7 @@ mod e061_basic_predicates {
                         if let Some(Expr::BinaryOp { op, right, .. }) = select.selection.as_deref()
                         {
                             assert!(matches!(op, BinaryOperator::Eq));
-                            assert!(matches!(right.as_ref(), Expr::Subquery(_)));
+                            assert!(matches!(right.as_ref(), Expr::Subquery(..)));
                         } else {
                             panic!("Expected BinaryOp with subquery");
                         }
@@ -1489,7 +1489,7 @@ mod e061_basic_predicates {
                         if let Some(Expr::BinaryOp { op, right, .. }) = select.selection.as_deref()
                         {
                             assert!(matches!(op, BinaryOperator::Gt));
-                            assert!(matches!(right.as_ref(), Expr::Subquery(_)));
+                            assert!(matches!(right.as_ref(), Expr::Subquery(..)));
                         } else {
                             panic!("Expected BinaryOp with subquery");
                         }
@@ -1556,7 +1556,7 @@ mod e061_basic_predicates {
                         }) = select.selection.as_deref()
                         {
                             assert!(matches!(compare_op, BinaryOperator::Gt));
-                            assert!(matches!(right.as_ref(), Expr::Subquery(_)));
+                            assert!(matches!(right.as_ref(), Expr::Subquery(..)));
                         } else {
                             panic!("Expected AnyOp with subquery");
                         }
@@ -1575,7 +1575,7 @@ mod e061_basic_predicates {
                         }) = select.selection.as_deref()
                         {
                             assert!(matches!(compare_op, BinaryOperator::Lt));
-                            assert!(matches!(right.as_ref(), Expr::Subquery(_)));
+                            assert!(matches!(right.as_ref(), Expr::Subquery(..)));
                         } else {
                             panic!("Expected AllOp with subquery");
                         }
@@ -1596,7 +1596,7 @@ mod e061_basic_predicates {
                         if let Some(Expr::BinaryOp { op, right, .. }) = select.selection.as_deref()
                         {
                             assert!(matches!(op, BinaryOperator::Gt));
-                            assert!(matches!(right.as_ref(), Expr::Subquery(_)));
+                            assert!(matches!(right.as_ref(), Expr::Subquery(..)));
                         } else {
                             panic!("Expected BinaryOp with correlated subquery");
                         }
@@ -2943,7 +2943,7 @@ mod e101_basic_data_manipulation {
                     assert_eq!(assignments.len(), 1);
                     // Verify assignment contains subquery
                     if let Assignment {
-                        value: Expr::Subquery(_),
+                        value: Expr::Subquery(..),
                         ..
                     } = &assignments[0]
                     {

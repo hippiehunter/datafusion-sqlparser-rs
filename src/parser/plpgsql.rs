@@ -65,7 +65,9 @@ fn is_plsql_into_target(target: &Expr) -> bool {
                 && function.over.is_none()
                 && function.within_group.is_empty()
         }
-        Expr::CompoundFieldAccess { root, access_chain } => {
+        Expr::CompoundFieldAccess {
+            root, access_chain, ..
+        } => {
             is_plsql_into_target(root)
                 && access_chain.iter().all(|access| {
                     matches!(

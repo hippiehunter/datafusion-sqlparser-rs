@@ -897,30 +897,38 @@ fn test_functional_key_part() {
             mysql_and_generic()
                 .verified_stmt("CREATE INDEX idx_index ON t((col COLLATE utf8mb4_bin) DESC)")
         ),
-        Expr::Nested(Box::new(Expr::Collate {
-            expr: Box::new(Expr::Identifier("col".into())),
-            collate_token: sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
-            collation: ObjectName(vec![sqlparser::ast::ObjectNamePart::Identifier(
-                Ident::new("utf8mb4_bin")
-            )]),
-        }))
+        Expr::Nested(
+            Box::new(Expr::Collate {
+                expr: Box::new(Expr::Identifier("col".into())),
+                collate_token: sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
+                collation: ObjectName(vec![sqlparser::ast::ObjectNamePart::Identifier(
+                    Ident::new("utf8mb4_bin")
+                )]),
+            }),
+            AttachedToken::empty(),
+        )
     );
     assert_eq!(
         index_column(mysql_and_generic().verified_stmt(
             r#"CREATE TABLE t (jsoncol JSON, PRIMARY KEY ((CAST(col ->> '$.id' AS UNSIGNED)) ASC))"#
         )),
-        Expr::Nested(Box::new(Expr::Cast {
-            kind: CastKind::Cast,
-            expr: Box::new(Expr::BinaryOp {
-                left: Box::new(Expr::Identifier(Ident::new("col"))),
-                op: BinaryOperator::LongArrow,
-                right: Box::new(Expr::Value(
-                    Value::SingleQuotedString("$.id".to_string()).with_empty_span()
-                )),
+        Expr::Nested(
+            Box::new(Expr::Cast {
+                kind: CastKind::Cast,
+                expr: Box::new(Expr::BinaryOp {
+                    op_token: AttachedToken::empty(),
+                    left: Box::new(Expr::Identifier(Ident::new("col"))),
+                    op: BinaryOperator::LongArrow,
+                    right: Box::new(Expr::Value(
+                        Value::SingleQuotedString("$.id".to_string()).with_empty_span()
+                    )),
+                }),
+                data_type: DataType::Unsigned,
+                format: None,
+                extent: AttachedToken::empty(),
             }),
-            data_type: DataType::Unsigned,
-            format: None,
-        })),
+            AttachedToken::empty(),
+        ),
     );
 }
 
@@ -2669,6 +2677,7 @@ fn parse_update_with_joins() {
                         global: false,
                         join_operator: JoinOperator::Join(JoinConstraint::On(
                             Expr::BinaryOp {
+                                op_token: AttachedToken::empty(),
                                 left: Box::new(Expr::CompoundIdentifier(vec![
                                     Ident::new("o"),
                                     Ident::new("customer_id")
@@ -2697,6 +2706,7 @@ fn parse_update_with_joins() {
             );
             assert_eq!(
                 Some(Expr::BinaryOp {
+                    op_token: AttachedToken::empty(),
                     left: Box::new(Expr::CompoundIdentifier(vec![
                         Ident::new("c"),
                         Ident::new("firstname")
@@ -3219,6 +3229,7 @@ fn parse_substring_in_select() {
                             ))),
                             special: true,
                             shorthand: false,
+                            extent: AttachedToken::empty(),
                         })],
                         into: None,
                         from: vec![TableWithJoins {
@@ -3746,6 +3757,7 @@ fn parse_logical_xor() {
     let select = mysql_and_generic().verified_only_select(sql);
     assert_eq!(
         SelectItem::UnnamedExpr(Expr::BinaryOp {
+            op_token: AttachedToken::empty(),
             left: Box::new(Expr::Value((Value::Boolean(true)).with_empty_span())),
             op: BinaryOperator::Xor,
             right: Box::new(Expr::Value((Value::Boolean(true)).with_empty_span())),
@@ -3754,6 +3766,7 @@ fn parse_logical_xor() {
     );
     assert_eq!(
         SelectItem::UnnamedExpr(Expr::BinaryOp {
+            op_token: AttachedToken::empty(),
             left: Box::new(Expr::Value((Value::Boolean(false)).with_empty_span())),
             op: BinaryOperator::Xor,
             right: Box::new(Expr::Value((Value::Boolean(false)).with_empty_span())),
@@ -3762,6 +3775,7 @@ fn parse_logical_xor() {
     );
     assert_eq!(
         SelectItem::UnnamedExpr(Expr::BinaryOp {
+            op_token: AttachedToken::empty(),
             left: Box::new(Expr::Value((Value::Boolean(true)).with_empty_span())),
             op: BinaryOperator::Xor,
             right: Box::new(Expr::Value((Value::Boolean(false)).with_empty_span())),
@@ -3770,6 +3784,7 @@ fn parse_logical_xor() {
     );
     assert_eq!(
         SelectItem::UnnamedExpr(Expr::BinaryOp {
+            op_token: AttachedToken::empty(),
             left: Box::new(Expr::Value((Value::Boolean(false)).with_empty_span())),
             op: BinaryOperator::Xor,
             right: Box::new(Expr::Value((Value::Boolean(true)).with_empty_span())),
@@ -4125,6 +4140,7 @@ fn parse_match_against_with_alias() {
                     columns,
                     match_value,
                     opt_search_modifier,
+                    ..
                 }) => {
                     assert_eq!(
                         columns,
@@ -4156,6 +4172,7 @@ fn test_variable_assignment_using_colon_equal() {
                 select.projection,
                 vec![
                     SelectItem::UnnamedExpr(Expr::BinaryOp {
+                        op_token: AttachedToken::empty(),
                         left: Box::new(Expr::Identifier(Ident {
                             value: "@price".to_string(),
                             quote_style: None,
@@ -4169,6 +4186,7 @@ fn test_variable_assignment_using_colon_equal() {
                         })),
                     }),
                     SelectItem::UnnamedExpr(Expr::BinaryOp {
+                        op_token: AttachedToken::empty(),
                         left: Box::new(Expr::Identifier(Ident {
                             value: "@tax".to_string(),
                             quote_style: None,
@@ -4176,6 +4194,7 @@ fn test_variable_assignment_using_colon_equal() {
                         })),
                         op: BinaryOperator::Assignment,
                         right: Box::new(Expr::BinaryOp {
+                            op_token: AttachedToken::empty(),
                             left: Box::new(Expr::Identifier(Ident {
                                 value: "price".to_string(),
                                 quote_style: None,
@@ -4194,6 +4213,7 @@ fn test_variable_assignment_using_colon_equal() {
                 select.selection,
                 Some(
                     Expr::BinaryOp {
+                        op_token: AttachedToken::empty(),
                         left: Box::new(Expr::Identifier(Ident {
                             value: "id".to_string(),
                             quote_style: None,
@@ -4226,6 +4246,7 @@ fn test_variable_assignment_using_colon_equal() {
                         })
                     ])),
                     value: Expr::BinaryOp {
+                        op_token: AttachedToken::empty(),
                         left: Box::new(Expr::Identifier(Ident {
                             value: "@new_price".to_string(),
                             quote_style: None,
@@ -4233,6 +4254,7 @@ fn test_variable_assignment_using_colon_equal() {
                         })),
                         op: BinaryOperator::Assignment,
                         right: Box::new(Expr::BinaryOp {
+                            op_token: AttachedToken::empty(),
                             left: Box::new(Expr::Identifier(Ident {
                                 value: "price".to_string(),
                                 quote_style: None,
@@ -4328,6 +4350,7 @@ fn parse_json_member_of() {
                         Value::SingleQuotedString(r#"[23, "abc", 17, "ab", 10]"#.to_string())
                             .into()
                     )),
+                    close_paren_token: AttachedToken::empty(),
                 }))]
             );
         }

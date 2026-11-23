@@ -28,7 +28,7 @@ use crate::{
     },
     dialect::{is_oracle_reserved_qualifier, Precedence},
     keywords::{get_keyword, Keyword, POSTGRES_RESERVED_KEYWORDS},
-    tokenizer::BorrowedToken,
+    tokenizer::{BorrowedToken, Span},
 };
 
 /// Type names the parser resolves to a [`crate::ast::GeometricTypeKind`]
@@ -94,25 +94,27 @@ impl Parser<'_> {
     /// producing [`Expr::GroupingSets`]; everything else PostgreSQL allows
     /// there — bare expressions, `ROLLUP`/`CUBE` and nested `GROUPING SETS` —
     /// produces [`Expr::GroupingSetsElements`].
-    pub(super) fn parse_grouping_sets_body(&self) -> Result<Expr, ParserError> {
+    /// `start` is the span of the `GROUPING` keyword.
+    pub(super) fn parse_grouping_sets_body(&self, start: Span) -> Result<Expr, ParserError> {
         self.expect_token(&BorrowedToken::LParen)?;
         let elements = self.parse_comma_separated(Parser::parse_group_by_expr)?;
         self.expect_token(&BorrowedToken::RParen)?;
+        let extent = self.extent_from(start);
         if elements
             .iter()
-            .all(|element| matches!(element, Expr::Tuple(_) | Expr::Nested(_)))
+            .all(|element| matches!(element, Expr::Tuple(..) | Expr::Nested(..)))
         {
             let sets = elements
                 .into_iter()
                 .map(|element| match element {
-                    Expr::Tuple(exprs) => exprs,
-                    Expr::Nested(inner) => vec![Box::into_inner(inner)],
+                    Expr::Tuple(exprs, _) => exprs,
+                    Expr::Nested(inner, _) => vec![Box::into_inner(inner)],
                     other => vec![other],
                 })
                 .collect();
-            return Ok(Expr::GroupingSets(sets));
+            return Ok(Expr::GroupingSets(sets, extent));
         }
-        Ok(Expr::GroupingSetsElements(elements))
+        Ok(Expr::GroupingSetsElements(elements, extent))
     }
 
     /// Whether the token after `SELECT` shows that the query has no select
@@ -229,7 +231,11 @@ impl Parser<'_> {
     /// ```sql
     /// SUBSTRING(<expr> SIMILAR <pattern> ESCAPE <escape>)
     /// ```
-    pub(super) fn maybe_parse_substring_similar(&self) -> Result<Option<Expr>, ParserError> {
+    /// `keyword` is the span of the `SUBSTRING` keyword.
+    pub(super) fn maybe_parse_substring_similar(
+        &self,
+        keyword: Span,
+    ) -> Result<Option<Expr>, ParserError> {
         self.maybe_parse(|parser| {
             let expr = parser.parse_subexpr(parser.dialect.prec_value(Precedence::Like))?;
             parser.expect_keyword_is(Keyword::SIMILAR)?;
@@ -241,6 +247,7 @@ impl Parser<'_> {
                 expr: Box::new(expr),
                 pattern: Box::new(pattern),
                 escape: Box::new(escape),
+                extent: parser.extent_from(keyword),
             })
         })
     }
@@ -253,8 +260,10 @@ impl Parser<'_> {
     /// TRIM(BOTH FROM '  padded  ')
     /// TRIM(BOTH 'x' FROM 'xax')
     /// ```
+    /// `keyword` is the span of the `TRIM` keyword.
     pub(super) fn parse_trim_from_list(
         &self,
+        keyword: Span,
         trim_where: Option<TrimWhereField>,
         trim_what: Option<Box<Expr>>,
     ) -> Result<Expr, ParserError> {
@@ -270,15 +279,20 @@ impl Parser<'_> {
             trim_where,
             trim_what,
             trim_characters: (!exprs.is_empty()).then_some(exprs),
+            extent: self.extent_from(keyword),
         })
     }
 
-    /// Parse the argument of PostgreSQL's `COLLATION FOR (<expr>)`.
-    pub(super) fn parse_collation_for(&self) -> Result<Expr, ParserError> {
+    /// Parse the argument of PostgreSQL's `COLLATION FOR (<expr>)`, its
+    /// keywords consumed; `keyword` is the span of `COLLATION`.
+    pub(super) fn parse_collation_for(&self, keyword: Span) -> Result<Expr, ParserError> {
         self.expect_token(&BorrowedToken::LParen)?;
         let expr = self.parse_expr()?;
         self.expect_token(&BorrowedToken::RParen)?;
-        Ok(Expr::CollationFor(Box::new(expr)))
+        Ok(Expr::CollationFor(
+            Box::new(expr),
+            self.extent_from(keyword),
+        ))
     }
 
     /// Parse a `ColId opt_indirection` write target, used by `INSERT` column
@@ -502,6 +516,7 @@ impl Parser<'_> {
     /// XMLROOT(<xml>, VERSION {<expr> | NO VALUE} [, STANDALONE {YES | NO | NO VALUE}])
     /// ```
     pub(super) fn parse_xmlroot(&self) -> Result<Expr, ParserError> {
+        let keyword = self.last_consumed_span();
         self.expect_token(&BorrowedToken::LParen)?;
         let xml = self.parse_expr()?;
         self.expect_token(&BorrowedToken::Comma)?;
@@ -529,6 +544,7 @@ impl Parser<'_> {
             xml: Box::new(xml),
             version: Box::new(version),
             standalone,
+            extent: self.extent_from(keyword),
         })
     }
 
@@ -608,8 +624,13 @@ impl Parser<'_> {
 }
 
 /// Rebuild the function call expression of a PostgreSQL table function from the
-/// name and argument list the `FROM` clause parser already consumed.
-pub(super) fn table_function_call(name: ObjectName, args: Option<TableFunctionArgs>) -> Expr {
+/// name and argument list the `FROM` clause parser already consumed; `extent`
+/// spans the call from its name to its `)`.
+pub(super) fn table_function_call(
+    name: ObjectName,
+    args: Option<TableFunctionArgs>,
+    extent: AttachedToken,
+) -> Expr {
     Expr::Function(Function {
         name,
         uses_odbc_syntax: false,
@@ -627,5 +648,6 @@ pub(super) fn table_function_call(name: ObjectName, args: Option<TableFunctionAr
         null_treatment: None,
         over: None,
         within_group: vec![],
+        extent,
     })
 }

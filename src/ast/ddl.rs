@@ -3484,8 +3484,8 @@ pub struct CreateDomain {
     pub name: ObjectName,
     /// The data type of the domain.
     pub data_type: DataType,
-    /// The collation of the domain.
-    pub collation: Option<Ident>,
+    /// The collation of the domain, possibly schema-qualified.
+    pub collation: Option<ObjectName>,
     /// The default value of the domain.
     pub default: Option<Expr>,
     /// Whether the domain is declared `NOT NULL`.

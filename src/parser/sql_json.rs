@@ -125,11 +125,14 @@ impl Parser<'_> {
         };
         let mut clauses = vec![];
         let first = if typed && self.parse_keyword(Keyword::AS) {
+            let as_keyword = self.last_consumed_span();
+            let data_type = self.parse_data_type()?;
             Expr::Cast {
                 kind: CastKind::Cast,
                 expr: crate::ast::Box::new(first),
-                data_type: self.parse_data_type()?,
+                data_type,
                 format: None,
+                extent: self.extent_from(as_keyword),
             }
         } else if !typed && self.parse_keyword(Keyword::DEFAULT) {
             let default = self.parse_expr()?;
@@ -644,6 +647,7 @@ impl Parser<'_> {
             Some(format) => Ok(Expr::JsonFormatted(JsonFormattedExpr {
                 expr: crate::ast::Box::new(expr),
                 format,
+                suffix_token: self.attached_last_token(),
             })),
             None => Ok(expr),
         }

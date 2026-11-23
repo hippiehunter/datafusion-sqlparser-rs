@@ -90,10 +90,12 @@ impl Dialect for MySqlDialect {
     ) -> Option<Result<crate::ast::Expr, ParserError>> {
         // Parse DIV as an operator
         if parser.parse_keyword(Keyword::DIV) {
+            let op_token = AttachedToken(parser.get_current_token().span, None);
             Some(Ok(Expr::BinaryOp {
                 left: crate::ast::Box::new(expr.clone()),
                 op: BinaryOperator::MyIntegerDivide,
                 right: crate::ast::Box::new(parser.parse_expr().unwrap()),
+                op_token,
             }))
         } else {
             None

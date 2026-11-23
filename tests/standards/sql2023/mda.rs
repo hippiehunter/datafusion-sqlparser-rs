@@ -171,7 +171,9 @@ fn mda_e01_simple_1d_constructor() {
         Statement::Query(query) => {
             if let sqlparser::ast::SetExpr::Select(select) = query.body.as_ref() {
                 match &select.projection[0] {
-                    SelectItem::UnnamedExpr(Expr::MdArray(MdArray { dimensions, values })) => {
+                    SelectItem::UnnamedExpr(Expr::MdArray(MdArray {
+                        dimensions, values, ..
+                    })) => {
                         // Check dimension
                         assert_eq!(dimensions.len(), 1);
                         assert_eq!(dimensions[0].name.value, "x");
@@ -197,7 +199,9 @@ fn mda_e02_2d_constructor() {
         Statement::Query(query) => {
             if let sqlparser::ast::SetExpr::Select(select) = query.body.as_ref() {
                 match &select.projection[0] {
-                    SelectItem::UnnamedExpr(Expr::MdArray(MdArray { dimensions, values })) => {
+                    SelectItem::UnnamedExpr(Expr::MdArray(MdArray {
+                        dimensions, values, ..
+                    })) => {
                         assert_eq!(dimensions.len(), 2);
                         assert_eq!(dimensions[0].name.value, "x");
                         assert_eq!(dimensions[1].name.value, "y");
@@ -261,7 +265,9 @@ fn mda_e05_dimensions_without_bounds() {
         Statement::Query(query) => {
             if let sqlparser::ast::SetExpr::Select(select) = query.body.as_ref() {
                 match &select.projection[0] {
-                    SelectItem::UnnamedExpr(Expr::MdArray(MdArray { dimensions, values })) => {
+                    SelectItem::UnnamedExpr(Expr::MdArray(MdArray {
+                        dimensions, values, ..
+                    })) => {
                         assert_eq!(dimensions.len(), 2);
                         assert_eq!(dimensions[0].name.value, "x");
                         assert_eq!(dimensions[1].name.value, "y");
@@ -288,7 +294,9 @@ fn mda_e06_empty_constructor() {
         Statement::Query(query) => {
             if let sqlparser::ast::SetExpr::Select(select) = query.body.as_ref() {
                 match &select.projection[0] {
-                    SelectItem::UnnamedExpr(Expr::MdArray(MdArray { dimensions, values })) => {
+                    SelectItem::UnnamedExpr(Expr::MdArray(MdArray {
+                        dimensions, values, ..
+                    })) => {
                         assert_eq!(dimensions.len(), 1);
                         assert_eq!(values.len(), 0);
                     }
@@ -309,7 +317,9 @@ fn mda_e07_3d_constructor() {
         Statement::Query(query) => {
             if let sqlparser::ast::SetExpr::Select(select) = query.body.as_ref() {
                 match &select.projection[0] {
-                    SelectItem::UnnamedExpr(Expr::MdArray(MdArray { dimensions, values })) => {
+                    SelectItem::UnnamedExpr(Expr::MdArray(MdArray {
+                        dimensions, values, ..
+                    })) => {
                         assert_eq!(dimensions.len(), 3);
                         assert_eq!(values.len(), 8);
                     }

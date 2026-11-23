@@ -238,7 +238,7 @@ fn collate_keyword_column(expr: &Expr) -> u64 {
             collate_token.0.start.column
         }
         Expr::BinaryOp { left, .. } => collate_keyword_column(left),
-        Expr::Nested(inner) => collate_keyword_column(inner),
+        Expr::Nested(inner, _) => collate_keyword_column(inner),
         other => panic!("expected a COLLATE clause, got {other:?}"),
     }
 }
@@ -298,13 +298,13 @@ fn test_unary_minus_over_numeric_constants_is_kept_as_written() {
     assert_eq!(pg_expr("- 2147483648"), minus(number("2147483648")));
     assert_eq!(
         pg_expr("-(2147483648)"),
-        minus(Expr::Nested(Box::new(number("2147483648"))))
+        minus(nested(number("2147483648")))
     );
-    assert_eq!(pg_expr("(-2)"), Expr::Nested(Box::new(minus(number("2")))));
+    assert_eq!(pg_expr("(-2)"), nested(minus(number("2"))));
     assert_eq!(pg_expr("- -2"), minus(minus(number("2"))));
     assert_eq!(
         pg_expr("-(-2147483648)"),
-        minus(Expr::Nested(Box::new(minus(number("2147483648")))))
+        minus(nested(minus(number("2147483648"))))
     );
     match pg_expr("-2147483648::int4") {
         Expr::UnaryOp {
@@ -322,10 +322,16 @@ fn test_unary_minus_over_numeric_constants_is_kept_as_written() {
     }
     match pg_expr("(-2147483648)::int4") {
         Expr::Cast { expr, .. } => {
-            assert_eq!(*expr, Expr::Nested(Box::new(minus(number("2147483648")))))
+            assert_eq!(*expr, nested(minus(number("2147483648"))))
         }
         other => panic!("expected (-2147483648)::int4, got {other:?}"),
     }
+}
+
+/// `(expr)` as a test expects it: the parentheses' source extent compares
+/// equal to any.
+fn nested(expr: Expr) -> Expr {
+    Expr::Nested(Box::new(expr), AttachedToken::empty())
 }
 
 fn identifier(name: &str) -> Expr {
@@ -339,7 +345,7 @@ fn test_collate_is_an_infix_operator() {
     assert_eq!(pg_expr("t.c0 COLLATE \"C\""), collate(column.clone()));
     assert_eq!(
         pg_expr("(t.c0 COLLATE \"C\") COLLATE \"C\""),
-        collate(Expr::Nested(Box::new(collate(column))))
+        collate(nested(collate(column)))
     );
 
     match pg_expr("s.f(x) COLLATE \"C\"") {

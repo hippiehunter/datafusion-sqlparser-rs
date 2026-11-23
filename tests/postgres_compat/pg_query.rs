@@ -72,7 +72,7 @@ fn parse_group_by_set_quantifier() {
             modifiers,
         } => {
             assert_eq!(*quantifier, GroupBySetQuantifier::All);
-            assert!(matches!(expressions[..], [Expr::Rollup(_)]));
+            assert!(matches!(expressions[..], [Expr::Rollup(..)]));
             assert!(modifiers.is_empty());
         }
         other => panic!("expected a quantified GROUP BY, got {other:?}"),
@@ -103,7 +103,7 @@ fn parse_grouping_sets_of_parenthesized_lists() {
     let stmt = pg().verified_stmt("SELECT a, b FROM t GROUP BY GROUPING SETS ((a, b), (a), ())");
     match &select_of(&stmt).group_by {
         GroupByExpr::Expressions(exprs, _) => match &exprs[..] {
-            [Expr::GroupingSets(sets)] => assert_eq!(sets.len(), 3),
+            [Expr::GroupingSets(sets, _)] => assert_eq!(sets.len(), 3),
             other => panic!("expected GROUPING SETS, got {other:?}"),
         },
         other => panic!("expected expression GROUP BY, got {other:?}"),
@@ -115,7 +115,7 @@ fn parse_grouping_sets_of_bare_expressions() {
     let stmt = pg().verified_stmt("SELECT a, b FROM t GROUP BY GROUPING SETS (a, b, ())");
     match &select_of(&stmt).group_by {
         GroupByExpr::Expressions(exprs, _) => match &exprs[..] {
-            [Expr::GroupingSetsElements(elements)] => assert_eq!(elements.len(), 3),
+            [Expr::GroupingSetsElements(elements, _)] => assert_eq!(elements.len(), 3),
             other => panic!("expected GROUPING SETS elements, got {other:?}"),
         },
         other => panic!("expected expression GROUP BY, got {other:?}"),
@@ -130,8 +130,8 @@ fn parse_nested_grouping_sets() {
     );
     match &select_of(&stmt).group_by {
         GroupByExpr::Expressions(exprs, _) => match &exprs[..] {
-            [Expr::GroupingSetsElements(elements)] => {
-                assert!(matches!(elements[1], Expr::GroupingSetsElements(_)));
+            [Expr::GroupingSetsElements(elements, _)] => {
+                assert!(matches!(elements[1], Expr::GroupingSetsElements(..)));
             }
             other => panic!("expected GROUPING SETS elements, got {other:?}"),
         },
@@ -147,7 +147,7 @@ fn parse_grouping_sets_mixed_with_plain_expressions() {
     match &select_of(&stmt).group_by {
         GroupByExpr::Expressions(exprs, _) => {
             assert_eq!(exprs.len(), 3);
-            assert!(matches!(exprs[2], Expr::GroupingSetsElements(_)));
+            assert!(matches!(exprs[2], Expr::GroupingSetsElements(..)));
         }
         other => panic!("expected expression GROUP BY, got {other:?}"),
     }
@@ -352,7 +352,7 @@ fn parse_trim_character_list() {
 fn parse_collation_for() {
     // https://www.postgresql.org/docs/current/functions-info.html
     let stmt = pg().verified_stmt("SELECT COLLATION FOR ('foo')");
-    assert!(matches!(only_projection(&stmt), Expr::CollationFor(_)));
+    assert!(matches!(only_projection(&stmt), Expr::CollationFor(..)));
     pg().verified_stmt("SELECT COLLATION FOR ('foo'::TEXT)");
     pg().verified_stmt("SELECT COLLATION FOR ((SELECT a FROM t LIMIT 1))");
 }

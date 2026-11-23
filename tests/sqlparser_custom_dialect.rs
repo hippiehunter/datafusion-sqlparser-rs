@@ -81,6 +81,7 @@ fn custom_infix_parser() -> Result<(), ParserError> {
                     left: Box::new(expr.clone()),
                     op: BinaryOperator::Multiply, // translate Plus to Multiply
                     right: Box::new(parser.parse_expr().unwrap()),
+                    op_token: AttachedToken::empty(),
                 }))
             } else {
                 None

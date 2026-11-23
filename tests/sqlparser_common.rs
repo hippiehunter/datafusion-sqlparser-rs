@@ -463,6 +463,7 @@ fn parse_update_set_from() {
             }])),
             selection: Some(
                 Expr::BinaryOp {
+                    op_token: AttachedToken::empty(),
                     left: Box::new(Expr::CompoundIdentifier(vec![
                         Ident::new("t1"),
                         Ident::new("id")
@@ -537,6 +538,7 @@ fn parse_update_with_table_alias() {
             );
             assert_eq!(
                 Some(Expr::BinaryOp {
+                    op_token: AttachedToken::empty(),
                     left: Box::new(Expr::CompoundIdentifier(vec![
                         Ident::new("u"),
                         Ident::new("username"),
@@ -757,6 +759,7 @@ fn parse_where_delete_statement() {
             assert_eq!(None, using);
             assert_eq!(
                 Expr::BinaryOp {
+                    op_token: AttachedToken::empty(),
                     left: Box::new(Expr::Identifier(Ident::new("name"))),
                     op: Eq,
                     right: Box::new(Expr::value(number("5"))),
@@ -828,6 +831,7 @@ fn parse_where_delete_with_alias_statement() {
             );
             assert_eq!(
                 Expr::BinaryOp {
+                    op_token: AttachedToken::empty(),
                     left: Box::new(Expr::CompoundIdentifier(vec![
                         Ident::new("a"),
                         Ident::new("id"),
@@ -942,10 +946,13 @@ fn parse_select_distinct_tuple() {
     let sql = "SELECT DISTINCT (name, id) FROM customer";
     let select = verified_only_select(sql);
     assert_eq!(
-        &vec![SelectItem::UnnamedExpr(Expr::Tuple(vec![
-            Expr::Identifier(Ident::new("name")),
-            Expr::Identifier(Ident::new("id")),
-        ]))],
+        &vec![SelectItem::UnnamedExpr(Expr::Tuple(
+            vec![
+                Expr::Identifier(Ident::new("name")),
+                Expr::Identifier(Ident::new("id")),
+            ],
+            AttachedToken::empty(),
+        ))],
         &select.projection
     );
 }
@@ -959,9 +966,13 @@ fn parse_outer_join_operator() {
         select.selection,
         Some(
             Expr::BinaryOp {
+                op_token: AttachedToken::empty(),
                 left: Box::new(Expr::Identifier(Ident::new("a"))),
                 op: BinaryOperator::Eq,
-                right: Box::new(Expr::OuterJoin(Box::new(Expr::Identifier(Ident::new("b")))))
+                right: Box::new(Expr::OuterJoin(
+                    Box::new(Expr::Identifier(Ident::new("b"))),
+                    AttachedToken::empty(),
+                ))
             }
             .into()
         )
@@ -972,16 +983,20 @@ fn parse_outer_join_operator() {
         select.selection,
         Some(
             Expr::BinaryOp {
+                op_token: AttachedToken::empty(),
                 left: Box::new(Expr::CompoundIdentifier(vec![
                     Ident::new("t1"),
                     Ident::new("c1")
                 ])),
                 op: BinaryOperator::Eq,
-                right: Box::new(Expr::OuterJoin(Box::new(Expr::CompoundIdentifier(vec![
-                    Ident::new("t2"),
-                    Ident::new("c2"),
-                    Ident::new("d3"),
-                ]))))
+                right: Box::new(Expr::OuterJoin(
+                    Box::new(Expr::CompoundIdentifier(vec![
+                        Ident::new("t2"),
+                        Ident::new("c2"),
+                        Ident::new("d3"),
+                    ])),
+                    AttachedToken::empty(),
+                ))
             }
             .into()
         )
@@ -1173,6 +1188,7 @@ fn parse_select_count_wildcard() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::Function(Function {
+            extent: AttachedToken::empty(),
             name: ObjectName::from(vec![Ident::new("COUNT")]),
             uses_odbc_syntax: false,
             parameters: FunctionArguments::None,
@@ -1198,6 +1214,7 @@ fn parse_select_count_distinct() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::Function(Function {
+            extent: AttachedToken::empty(),
             name: ObjectName::from(vec![Ident::new("COUNT")]),
             uses_odbc_syntax: false,
             parameters: FunctionArguments::None,
@@ -1366,6 +1383,7 @@ fn parse_escaped_single_quote_string_predicate_with_escape() {
 
     assert_eq!(
         Some(Expr::BinaryOp {
+            op_token: AttachedToken::empty(),
             left: Box::new(Expr::Identifier(Ident::new("salary"))),
             op: NotEq,
             right: Box::new(Expr::Value(
@@ -1404,6 +1422,7 @@ fn parse_escaped_single_quote_string_predicate_with_no_escape() {
 
     assert_eq!(
         Some(Expr::BinaryOp {
+            op_token: AttachedToken::empty(),
             left: Box::new(Expr::Identifier(Ident::new("salary"))),
             op: NotEq,
             right: Box::new(Expr::Value(
@@ -1438,9 +1457,11 @@ fn parse_compound_expr_1() {
     let sql = "a + b * c";
     assert_eq!(
         BinaryOp {
+            op_token: AttachedToken::empty(),
             left: Box::new(Identifier(Ident::new("a"))),
             op: Plus,
             right: Box::new(BinaryOp {
+                op_token: AttachedToken::empty(),
                 left: Box::new(Identifier(Ident::new("b"))),
                 op: Multiply,
                 right: Box::new(Identifier(Ident::new("c"))),
@@ -1457,7 +1478,9 @@ fn parse_compound_expr_2() {
     let sql = "a * b + c";
     assert_eq!(
         BinaryOp {
+            op_token: AttachedToken::empty(),
             left: Box::new(BinaryOp {
+                op_token: AttachedToken::empty(),
                 left: Box::new(Identifier(Ident::new("a"))),
                 op: Multiply,
                 right: Box::new(Identifier(Ident::new("b"))),
@@ -1475,6 +1498,7 @@ fn parse_unary_math_with_plus() {
     let sql = "-a + -b";
     assert_eq!(
         BinaryOp {
+            op_token: AttachedToken::empty(),
             left: Box::new(UnaryOp {
                 op: UnaryOperator::Minus,
                 expr: Box::new(Identifier(Ident::new("a"))),
@@ -1497,6 +1521,7 @@ fn parse_unary_math_with_multiply() {
     let sql = "-a * -b";
     assert_eq!(
         BinaryOp {
+            op_token: AttachedToken::empty(),
             left: Box::new(UnaryOp {
                 op: UnaryOperator::Minus,
                 expr: Box::new(Identifier(Ident::new("a"))),
@@ -1519,6 +1544,7 @@ fn parse_mod() {
     let sql = "a % b";
     assert_eq!(
         BinaryOp {
+            op_token: AttachedToken::empty(),
             left: Box::new(Identifier(Ident::new("a"))),
             op: BinaryOperator::Modulo,
             right: Box::new(Identifier(Ident::new("b"))),
@@ -1558,6 +1584,7 @@ fn parse_json_ops_without_colon() {
         let select = dialects.verified_only_select(&format!("SELECT a {} b", str_op));
         assert_eq!(
             SelectItem::UnnamedExpr(Expr::BinaryOp {
+                op_token: AttachedToken::empty(),
                 left: Box::new(Expr::Identifier(Ident::new("a"))),
                 op,
                 right: Box::new(Expr::Identifier(Ident::new("b"))),
@@ -1753,6 +1780,7 @@ fn parse_mod_no_spaces() {
         println!("Parsing {sql}");
         assert_eq!(
             BinaryOp {
+                op_token: AttachedToken::empty(),
                 left: Box::new(Identifier(Ident::new("a1"))),
                 op: BinaryOperator::Modulo,
                 right: Box::new(Identifier(Ident::new("b1"))),
@@ -1812,6 +1840,7 @@ fn parse_is_distinct_from_precedence() {
     // AND and OR bind looser than IS: the predicate ends before them.
     assert_eq!(
         BinaryOp {
+            op_token: AttachedToken::empty(),
             left: Box::new(IsDistinctFrom(
                 Box::new(Identifier(Ident::new("a"))),
                 Box::new(Identifier(Ident::new("b"))),
@@ -1823,6 +1852,7 @@ fn parse_is_distinct_from_precedence() {
     );
     assert_eq!(
         BinaryOp {
+            op_token: AttachedToken::empty(),
             left: Box::new(IsNotDistinctFrom(
                 Box::new(Identifier(Ident::new("a"))),
                 Box::new(Identifier(Ident::new("b"))),
@@ -1837,6 +1867,7 @@ fn parse_is_distinct_from_precedence() {
         IsDistinctFrom(
             Box::new(Identifier(Ident::new("a"))),
             Box::new(BinaryOp {
+                op_token: AttachedToken::empty(),
                 left: Box::new(Identifier(Ident::new("b"))),
                 op: BinaryOperator::Eq,
                 right: Box::new(Identifier(Ident::new("c"))),
@@ -1852,6 +1883,7 @@ fn parse_is_json() {
     let sql = "a IS JSON";
     assert_eq!(
         Expr::IsJson {
+            suffix_token: AttachedToken::empty(),
             expr: Box::new(Expr::Identifier(Ident::new("a"))),
             negated: false,
             json_predicate_type: None,
@@ -1867,6 +1899,7 @@ fn parse_is_json() {
     let sql = "a IS NOT JSON";
     assert_eq!(
         Expr::IsJson {
+            suffix_token: AttachedToken::empty(),
             expr: Box::new(Expr::Identifier(Ident::new("a"))),
             negated: true,
             json_predicate_type: None,
@@ -1882,6 +1915,7 @@ fn parse_is_json() {
     let sql = "a IS JSON VALUE";
     assert_eq!(
         Expr::IsJson {
+            suffix_token: AttachedToken::empty(),
             expr: Box::new(Expr::Identifier(Ident::new("a"))),
             negated: false,
             json_predicate_type: Some(JsonPredicateType::Value),
@@ -1897,6 +1931,7 @@ fn parse_is_json() {
     let sql = "a IS JSON ARRAY";
     assert_eq!(
         Expr::IsJson {
+            suffix_token: AttachedToken::empty(),
             expr: Box::new(Expr::Identifier(Ident::new("a"))),
             negated: false,
             json_predicate_type: Some(JsonPredicateType::Array),
@@ -1912,6 +1947,7 @@ fn parse_is_json() {
     let sql = "a IS JSON OBJECT";
     assert_eq!(
         Expr::IsJson {
+            suffix_token: AttachedToken::empty(),
             expr: Box::new(Expr::Identifier(Ident::new("a"))),
             negated: false,
             json_predicate_type: Some(JsonPredicateType::Object),
@@ -1927,6 +1963,7 @@ fn parse_is_json() {
     let sql = "a IS JSON SCALAR";
     assert_eq!(
         Expr::IsJson {
+            suffix_token: AttachedToken::empty(),
             expr: Box::new(Expr::Identifier(Ident::new("a"))),
             negated: false,
             json_predicate_type: Some(JsonPredicateType::Scalar),
@@ -1942,6 +1979,7 @@ fn parse_is_json() {
     let sql = "a IS JSON WITH UNIQUE KEYS";
     assert_eq!(
         Expr::IsJson {
+            suffix_token: AttachedToken::empty(),
             expr: Box::new(Expr::Identifier(Ident::new("a"))),
             negated: false,
             json_predicate_type: None,
@@ -1957,6 +1995,7 @@ fn parse_is_json() {
     let sql = "a IS JSON WITHOUT UNIQUE KEYS";
     assert_eq!(
         Expr::IsJson {
+            suffix_token: AttachedToken::empty(),
             expr: Box::new(Expr::Identifier(Ident::new("a"))),
             negated: false,
             json_predicate_type: None,
@@ -1972,6 +2011,7 @@ fn parse_is_json() {
     let sql = "a IS NOT JSON OBJECT WITH UNIQUE KEYS";
     assert_eq!(
         Expr::IsJson {
+            suffix_token: AttachedToken::empty(),
             expr: Box::new(Expr::Identifier(Ident::new("a"))),
             negated: true,
             json_predicate_type: Some(JsonPredicateType::Object),
@@ -2034,6 +2074,7 @@ fn parse_not_precedence() {
         Expr::UnaryOp {
             op: UnaryOperator::Not,
             expr: Box::new(Expr::Like {
+                suffix_token: AttachedToken::empty(),
                 expr: Box::new(Expr::Value(
                     (Value::SingleQuotedString("a".into())).with_empty_span()
                 )),
@@ -2077,6 +2118,7 @@ fn parse_null_like() {
     assert_eq!(
         SelectItem::ExprWithAlias {
             expr: Expr::Like {
+                suffix_token: AttachedToken::empty(),
                 expr: Box::new(Expr::Identifier(Ident::new("column1"))),
                 quantifier: None,
                 negated: false,
@@ -2094,6 +2136,7 @@ fn parse_null_like() {
     assert_eq!(
         SelectItem::ExprWithAlias {
             expr: Expr::Like {
+                suffix_token: AttachedToken::empty(),
                 expr: Box::new(Expr::Value((Value::Null).with_empty_span())),
                 quantifier: None,
                 negated: false,
@@ -2120,6 +2163,7 @@ fn parse_ilike() {
         let select = verified_only_select(sql);
         assert_eq!(
             Expr::ILike {
+                suffix_token: AttachedToken::empty(),
                 expr: Box::new(Expr::Identifier(Ident::new("name"))),
                 negated,
                 pattern: Box::new(Expr::Value(
@@ -2139,6 +2183,7 @@ fn parse_ilike() {
         let select = verified_only_select(sql);
         assert_eq!(
             Expr::ILike {
+                suffix_token: AttachedToken::empty(),
                 expr: Box::new(Expr::Identifier(Ident::new("name"))),
                 negated,
                 pattern: Box::new(Expr::Value(
@@ -2176,6 +2221,7 @@ fn parse_like() {
         let select = verified_only_select(sql);
         assert_eq!(
             Expr::Like {
+                suffix_token: AttachedToken::empty(),
                 expr: Box::new(Expr::Identifier(Ident::new("name"))),
                 negated,
                 pattern: Box::new(Expr::Value(
@@ -2195,6 +2241,7 @@ fn parse_like() {
         let select = verified_only_select(sql);
         assert_eq!(
             Expr::Like {
+                suffix_token: AttachedToken::empty(),
                 expr: Box::new(Expr::Identifier(Ident::new("name"))),
                 negated,
                 pattern: Box::new(Expr::Value(
@@ -2325,6 +2372,7 @@ fn parse_in_subquery() {
     let select = verified_only_select(sql);
     assert_eq!(
         Expr::InSubquery {
+            close_paren_token: AttachedToken::empty(),
             expr: Box::new(Expr::Identifier(Ident::new("segment"))),
             subquery: Box::new(verified_query("SELECT segm FROM bar")),
             negated: false,
@@ -2339,6 +2387,7 @@ fn parse_in_union() {
     let select = verified_only_select(sql);
     assert_eq!(
         Expr::InSubquery {
+            close_paren_token: AttachedToken::empty(),
             expr: Box::new(Expr::Identifier(Ident::new("segment"))),
             subquery: Box::new(verified_query(
                 "(SELECT segm FROM bar) UNION (SELECT segm FROM bar2)"
@@ -2359,6 +2408,7 @@ fn parse_in_unnest() {
         let select = verified_only_select(sql);
         assert_eq!(
             Expr::InUnnest {
+                close_paren_token: AttachedToken::empty(),
                 expr: Box::new(Expr::Identifier(Ident::new("segment"))),
                 array_expr: Box::new(verified_expr("expr")),
                 negated,
@@ -2388,6 +2438,7 @@ fn parse_string_agg() {
     let select = verified_only_select(sql);
     assert_eq!(
         SelectItem::UnnamedExpr(Expr::BinaryOp {
+            op_token: AttachedToken::empty(),
             left: Box::new(Expr::Identifier(Ident::new("a"))),
             op: BinaryOperator::StringConcat,
             right: Box::new(Expr::Identifier(Ident::new("b"))),
@@ -2419,6 +2470,7 @@ fn parse_bitwise_ops() {
         let select = dialects.verified_only_select(&format!("SELECT a {} b", str_op));
         assert_eq!(
             SelectItem::UnnamedExpr(Expr::BinaryOp {
+                op_token: AttachedToken::empty(),
                 left: Box::new(Expr::Identifier(Ident::new("a"))),
                 op: op.clone(),
                 right: Box::new(Expr::Identifier(Ident::new("b"))),
@@ -2437,6 +2489,7 @@ fn parse_binary_any() {
             compare_op: BinaryOperator::Eq,
             right: Box::new(Expr::Identifier(Ident::new("b"))),
             is_some: false,
+            close_paren_token: AttachedToken::empty(),
         }),
         select.projection[0]
     );
@@ -2450,6 +2503,7 @@ fn parse_binary_all() {
             left: Box::new(Expr::Identifier(Ident::new("a"))),
             compare_op: BinaryOperator::Eq,
             right: Box::new(Expr::Identifier(Ident::new("b"))),
+            close_paren_token: AttachedToken::empty(),
         }),
         select.projection[0]
     );
@@ -2491,7 +2545,9 @@ fn parse_between_with_expr() {
     let select = verified_only_select(sql);
     assert_eq!(
         Expr::BinaryOp {
+            op_token: AttachedToken::empty(),
             left: Box::new(Expr::BinaryOp {
+                op_token: AttachedToken::empty(),
                 left: Box::new(Expr::value(number("1"))),
                 op: BinaryOperator::Eq,
                 right: Box::new(Expr::value(number("1"))),
@@ -2499,6 +2555,7 @@ fn parse_between_with_expr() {
             op: BinaryOperator::And,
             right: Box::new(Expr::Between {
                 expr: Box::new(Expr::BinaryOp {
+                    op_token: AttachedToken::empty(),
                     left: Box::new(Expr::value(number("1"))),
                     op: BinaryOperator::Plus,
                     right: Box::new(Expr::Identifier(Ident::new("x"))),
@@ -2519,18 +2576,22 @@ fn parse_tuples() {
     let select = verified_only_select(sql);
     assert_eq!(
         vec![
-            SelectItem::UnnamedExpr(Expr::Tuple(vec![
-                Expr::value(number("1")),
-                Expr::value(number("2")),
-            ])),
-            SelectItem::UnnamedExpr(Expr::Nested(Box::new(Expr::Value(
-                (number("1")).with_empty_span()
-            )))),
-            SelectItem::UnnamedExpr(Expr::Tuple(vec![
-                Expr::Value((Value::SingleQuotedString("foo".into())).with_empty_span()),
-                Expr::value(number("3")),
-                Expr::Identifier(Ident::new("baz")),
-            ])),
+            SelectItem::UnnamedExpr(Expr::Tuple(
+                vec![Expr::value(number("1")), Expr::value(number("2")),],
+                AttachedToken::empty(),
+            )),
+            SelectItem::UnnamedExpr(Expr::Nested(
+                Box::new(Expr::Value((number("1")).with_empty_span())),
+                AttachedToken::empty(),
+            )),
+            SelectItem::UnnamedExpr(Expr::Tuple(
+                vec![
+                    Expr::Value((Value::SingleQuotedString("foo".into())).with_empty_span()),
+                    Expr::value(number("3")),
+                    Expr::Identifier(Ident::new("baz")),
+                ],
+                AttachedToken::empty(),
+            )),
         ],
         select.projection
     );
@@ -2785,7 +2846,7 @@ fn parse_group_by_special_grouping_sets() {
                         vec![Expr::Identifier(Ident::new("a")),],
                         vec![Expr::Identifier(Ident::new("b"))],
                         vec![]
-                    ]))]
+                    ], AttachedToken::empty()))]
                 )
             );
         }
@@ -2817,7 +2878,7 @@ fn parse_group_by_grouping_sets_single_values() {
                         vec![Expr::Identifier(Ident::new("b"))],
                         vec![Expr::Identifier(Ident::new("c"))],
                         vec![]
-                    ]))]
+                    ], AttachedToken::empty()))]
                 )
             );
         }
@@ -2832,7 +2893,9 @@ fn parse_select_having() {
     assert_eq!(
         Some(
             Expr::BinaryOp {
+                op_token: AttachedToken::empty(),
                 left: Box::new(Expr::Function(Function {
+                    extent: AttachedToken::empty(),
                     name: ObjectName::from(vec![Ident::new("COUNT")]),
                     uses_odbc_syntax: false,
                     parameters: FunctionArguments::None,
@@ -2926,6 +2989,7 @@ fn parse_cast() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::Cast {
+            extent: AttachedToken::empty(),
             kind: CastKind::Cast,
             expr: Box::new(Expr::Identifier(Ident::new("id"))),
             data_type: DataType::BigInt(None),
@@ -2938,6 +3002,7 @@ fn parse_cast() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::Cast {
+            extent: AttachedToken::empty(),
             kind: CastKind::Cast,
             expr: Box::new(Expr::Identifier(Ident::new("id"))),
             data_type: DataType::TinyInt(None),
@@ -2966,6 +3031,7 @@ fn parse_cast() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::Cast {
+            extent: AttachedToken::empty(),
             kind: CastKind::Cast,
             expr: Box::new(Expr::Identifier(Ident::new("id"))),
             data_type: DataType::Nvarchar(Some(CharacterLength::IntegerLength {
@@ -2981,6 +3047,7 @@ fn parse_cast() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::Cast {
+            extent: AttachedToken::empty(),
             kind: CastKind::Cast,
             expr: Box::new(Expr::Identifier(Ident::new("id"))),
             data_type: DataType::Clob(None),
@@ -2993,6 +3060,7 @@ fn parse_cast() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::Cast {
+            extent: AttachedToken::empty(),
             kind: CastKind::Cast,
             expr: Box::new(Expr::Identifier(Ident::new("id"))),
             data_type: DataType::Clob(Some(50)),
@@ -3005,6 +3073,7 @@ fn parse_cast() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::Cast {
+            extent: AttachedToken::empty(),
             kind: CastKind::Cast,
             expr: Box::new(Expr::Identifier(Ident::new("id"))),
             data_type: DataType::Binary(Some(50)),
@@ -3017,6 +3086,7 @@ fn parse_cast() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::Cast {
+            extent: AttachedToken::empty(),
             kind: CastKind::Cast,
             expr: Box::new(Expr::Identifier(Ident::new("id"))),
             data_type: DataType::Varbinary(Some(BinaryLength::IntegerLength { length: 50 })),
@@ -3029,6 +3099,7 @@ fn parse_cast() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::Cast {
+            extent: AttachedToken::empty(),
             kind: CastKind::Cast,
             expr: Box::new(Expr::Identifier(Ident::new("id"))),
             data_type: DataType::Blob(None),
@@ -3041,6 +3112,7 @@ fn parse_cast() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::Cast {
+            extent: AttachedToken::empty(),
             kind: CastKind::Cast,
             expr: Box::new(Expr::Identifier(Ident::new("id"))),
             data_type: DataType::Blob(Some(50)),
@@ -3053,6 +3125,7 @@ fn parse_cast() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::Cast {
+            extent: AttachedToken::empty(),
             kind: CastKind::Cast,
             expr: Box::new(Expr::Identifier(Ident::new("details"))),
             data_type: DataType::JSONB,
@@ -3068,6 +3141,7 @@ fn parse_try_cast() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::Cast {
+            extent: AttachedToken::empty(),
             kind: CastKind::TryCast,
             expr: Box::new(Expr::Identifier(Ident::new("id"))),
             data_type: DataType::BigInt(None),
@@ -3090,6 +3164,7 @@ fn parse_extract() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::Extract {
+            extent: AttachedToken::empty(),
             field: DateTimeField::Year,
             syntax: ExtractSyntax::From,
             expr: Box::new(Expr::Identifier(Ident::new("d"))),
@@ -3175,6 +3250,7 @@ fn parse_ceil_scale() {
     #[cfg(feature = "bigdecimal")]
     assert_eq!(
         &Expr::Ceil {
+            extent: AttachedToken::empty(),
             expr: Box::new(Expr::Identifier(Ident::new("d"))),
             field: CeilFloorKind::Scale(Value::Number(bigdecimal::BigDecimal::from(2), false)),
         },
@@ -3184,6 +3260,7 @@ fn parse_ceil_scale() {
     #[cfg(not(feature = "bigdecimal"))]
     assert_eq!(
         &Expr::Ceil {
+            extent: AttachedToken::empty(),
             expr: Box::new(Expr::Identifier(Ident::new("d"))),
             field: CeilFloorKind::Scale(Value::Number(2.to_string(), false)),
         },
@@ -3199,6 +3276,7 @@ fn parse_floor_scale() {
     #[cfg(feature = "bigdecimal")]
     assert_eq!(
         &Expr::Floor {
+            extent: AttachedToken::empty(),
             expr: Box::new(Expr::Identifier(Ident::new("d"))),
             field: CeilFloorKind::Scale(Value::Number(bigdecimal::BigDecimal::from(2), false)),
         },
@@ -3208,6 +3286,7 @@ fn parse_floor_scale() {
     #[cfg(not(feature = "bigdecimal"))]
     assert_eq!(
         &Expr::Floor {
+            extent: AttachedToken::empty(),
             expr: Box::new(Expr::Identifier(Ident::new("d"))),
             field: CeilFloorKind::Scale(Value::Number(2.to_string(), false)),
         },
@@ -3221,6 +3300,7 @@ fn parse_ceil_datetime() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::Ceil {
+            extent: AttachedToken::empty(),
             expr: Box::new(Expr::Identifier(Ident::new("d"))),
             field: CeilFloorKind::DateTimeField(DateTimeField::Day),
         },
@@ -3248,6 +3328,7 @@ fn parse_floor_datetime() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::Floor {
+            extent: AttachedToken::empty(),
             expr: Box::new(Expr::Identifier(Ident::new("d"))),
             field: CeilFloorKind::DateTimeField(DateTimeField::Day),
         },
@@ -3278,6 +3359,7 @@ fn parse_listagg() {
 
     assert_eq!(
         &Expr::Function(Function {
+            extent: AttachedToken::empty(),
             name: ObjectName::from(vec![Ident::new("LISTAGG")]),
             uses_odbc_syntax: false,
             parameters: FunctionArguments::None,
@@ -5510,6 +5592,7 @@ fn parse_named_argument_function() {
 
     assert_eq!(
         &Expr::Function(Function {
+            extent: AttachedToken::empty(),
             name: ObjectName::from(vec![Ident::new("FUN")]),
             uses_odbc_syntax: false,
             parameters: FunctionArguments::None,
@@ -5568,6 +5651,7 @@ fn parse_window_functions() {
 
     assert_eq!(
         &Expr::Function(Function {
+            extent: AttachedToken::empty(),
             name: ObjectName::from(vec![Ident::new("row_number")]),
             uses_odbc_syntax: false,
             parameters: FunctionArguments::None,
@@ -5736,6 +5820,7 @@ fn test_parse_named_window() {
         projection: vec![
             SelectItem::ExprWithAlias {
                 expr: Expr::Function(Function {
+                    extent: AttachedToken::empty(),
                     name: ObjectName::from(vec![Ident {
                         value: "MIN".to_string(),
                         quote_style: None,
@@ -5773,6 +5858,7 @@ fn test_parse_named_window() {
             },
             SelectItem::ExprWithAlias {
                 expr: Expr::Function(Function {
+                    extent: AttachedToken::empty(),
                     name: ObjectName::from(vec![Ident {
                         value: "MAX".to_string(),
                         quote_style: None,
@@ -5959,6 +6045,7 @@ fn parse_literal_date() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::TypedString(TypedString {
+            extent: AttachedToken::empty(),
             data_type: DataType::Date,
             value: ValueWithSpan {
                 value: Value::SingleQuotedString("1999-01-01".into()),
@@ -5976,6 +6063,7 @@ fn parse_literal_time() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::TypedString(TypedString {
+            extent: AttachedToken::empty(),
             data_type: DataType::Time(None, TimezoneInfo::None),
             value: ValueWithSpan {
                 value: Value::SingleQuotedString("01:23:34".into()),
@@ -5993,6 +6081,7 @@ fn parse_literal_datetime() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::TypedString(TypedString {
+            extent: AttachedToken::empty(),
             data_type: DataType::Datetime(None),
             value: ValueWithSpan {
                 value: Value::SingleQuotedString("1999-01-01 01:23:34.45".into()),
@@ -6010,6 +6099,7 @@ fn parse_literal_timestamp_without_time_zone() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::TypedString(TypedString {
+            extent: AttachedToken::empty(),
             data_type: DataType::Timestamp(None, TimezoneInfo::None),
             value: ValueWithSpan {
                 value: Value::SingleQuotedString("1999-01-01 01:23:34".into()),
@@ -6029,6 +6119,7 @@ fn parse_literal_timestamp_with_time_zone() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::TypedString(TypedString {
+            extent: AttachedToken::empty(),
             data_type: DataType::Timestamp(None, TimezoneInfo::Tz),
             value: ValueWithSpan {
                 value: Value::SingleQuotedString("1999-01-01 01:23:34Z".into()),
@@ -6050,6 +6141,7 @@ fn parse_interval_all() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::Interval(Interval {
+            extent: AttachedToken::empty(),
             value: Box::new(Expr::Value(
                 (Value::SingleQuotedString(String::from("1-1"))).with_empty_span()
             )),
@@ -6065,6 +6157,7 @@ fn parse_interval_all() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::Interval(Interval {
+            extent: AttachedToken::empty(),
             value: Box::new(Expr::Value(
                 (Value::SingleQuotedString(String::from("01:01.01"))).with_empty_span()
             )),
@@ -6080,6 +6173,7 @@ fn parse_interval_all() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::Interval(Interval {
+            extent: AttachedToken::empty(),
             value: Box::new(Expr::Value(
                 (Value::SingleQuotedString(String::from("1"))).with_empty_span()
             )),
@@ -6095,6 +6189,7 @@ fn parse_interval_all() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::Interval(Interval {
+            extent: AttachedToken::empty(),
             value: Box::new(Expr::Value(
                 (Value::SingleQuotedString(String::from("10"))).with_empty_span()
             )),
@@ -6114,6 +6209,7 @@ fn parse_interval_all() {
     let select = numeric_value_dialects.verified_only_select(sql);
     assert_eq!(
         &Expr::Interval(Interval {
+            extent: AttachedToken::empty(),
             value: Box::new(Expr::value(number("5"))),
             leading_field: Some(DateTimeField::Day),
             leading_precision: None,
@@ -6127,6 +6223,7 @@ fn parse_interval_all() {
     let select = numeric_value_dialects.verified_only_select(sql);
     assert_eq!(
         &Expr::Interval(Interval {
+            extent: AttachedToken::empty(),
             value: Box::new(Expr::value(number("5"))),
             leading_field: Some(DateTimeField::Days),
             leading_precision: None,
@@ -6140,6 +6237,7 @@ fn parse_interval_all() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::Interval(Interval {
+            extent: AttachedToken::empty(),
             value: Box::new(Expr::Value(
                 (Value::SingleQuotedString(String::from("10"))).with_empty_span()
             )),
@@ -6211,6 +6309,7 @@ fn parse_interval_dont_require_unit() {
     let select = dialects.verified_only_select(sql);
     assert_eq!(
         &Expr::Interval(Interval {
+            extent: AttachedToken::empty(),
             value: Box::new(Expr::Value(
                 (Value::SingleQuotedString(String::from("1 DAY"))).with_empty_span()
             )),
@@ -6249,7 +6348,9 @@ fn parse_interval_require_qualifier() {
     assert_eq!(
         expr_from_projection(only(&select.projection)),
         &Expr::Interval(Interval {
+            extent: AttachedToken::empty(),
             value: Box::new(Expr::BinaryOp {
+                op_token: AttachedToken::empty(),
                 left: Box::new(Expr::value(number("1"))),
                 op: BinaryOperator::Plus,
                 right: Box::new(Expr::value(number("1"))),
@@ -6266,7 +6367,9 @@ fn parse_interval_require_qualifier() {
     assert_eq!(
         expr_from_projection(only(&select.projection)),
         &Expr::Interval(Interval {
+            extent: AttachedToken::empty(),
             value: Box::new(Expr::BinaryOp {
+                op_token: AttachedToken::empty(),
                 left: Box::new(Expr::Value(
                     (Value::SingleQuotedString("1".to_string())).with_empty_span()
                 )),
@@ -6287,8 +6390,11 @@ fn parse_interval_require_qualifier() {
     assert_eq!(
         expr_from_projection(only(&select.projection)),
         &Expr::Interval(Interval {
+            extent: AttachedToken::empty(),
             value: Box::new(Expr::BinaryOp {
+                op_token: AttachedToken::empty(),
                 left: Box::new(Expr::BinaryOp {
+                    op_token: AttachedToken::empty(),
                     left: Box::new(Expr::Value(
                         (Value::SingleQuotedString("1".to_string())).with_empty_span()
                     )),
@@ -6319,6 +6425,7 @@ fn parse_interval_disallow_interval_expr() {
     assert_eq!(
         expr_from_projection(only(&select.projection)),
         &Expr::Interval(Interval {
+            extent: AttachedToken::empty(),
             value: Box::new(Expr::Value(
                 (Value::SingleQuotedString(String::from("1 DAY"))).with_empty_span()
             )),
@@ -6341,7 +6448,9 @@ fn parse_interval_disallow_interval_expr() {
     assert_eq!(
         expr_from_projection(only(&select.projection)),
         &Expr::BinaryOp {
+            op_token: AttachedToken::empty(),
             left: Box::new(Expr::Interval(Interval {
+                extent: AttachedToken::empty(),
                 value: Box::new(Expr::Value(
                     (Value::SingleQuotedString(String::from("1 DAY"))).with_empty_span()
                 )),
@@ -6352,6 +6461,7 @@ fn parse_interval_disallow_interval_expr() {
             })),
             op: BinaryOperator::Gt,
             right: Box::new(Expr::Interval(Interval {
+                extent: AttachedToken::empty(),
                 value: Box::new(Expr::Value(
                     (Value::SingleQuotedString(String::from("1 SECOND"))).with_empty_span()
                 )),
@@ -6371,7 +6481,9 @@ fn interval_disallow_interval_expr_gt() {
     assert_eq!(
         expr,
         Expr::BinaryOp {
+            op_token: AttachedToken::empty(),
             left: Box::new(Expr::Interval(Interval {
+                extent: AttachedToken::empty(),
                 value: Box::new(Expr::Value(
                     (Value::SingleQuotedString("1 second".to_string())).with_empty_span()
                 )),
@@ -6406,9 +6518,11 @@ fn interval_disallow_interval_expr_double_colon() {
                 leading_precision: None,
                 last_field: None,
                 fractional_seconds_precision: None,
+                extent: AttachedToken::empty(),
             })),
             data_type: DataType::Text,
             format: None,
+            extent: AttachedToken::empty(),
         }
     )
 }
@@ -6445,7 +6559,9 @@ fn parse_interval_and_or_xor() {
             }],
             selection: Some(
                 Expr::BinaryOp {
+                    op_token: AttachedToken::empty(),
                     left: Box::new(Expr::BinaryOp {
+                        op_token: AttachedToken::empty(),
                         left: Box::new(Expr::Identifier(Ident {
                             value: "d3_date".to_string(),
                             quote_style: None,
@@ -6453,6 +6569,7 @@ fn parse_interval_and_or_xor() {
                         })),
                         op: BinaryOperator::Gt,
                         right: Box::new(Expr::BinaryOp {
+                            op_token: AttachedToken::empty(),
                             left: Box::new(Expr::Identifier(Ident {
                                 value: "d1_date".to_string(),
                                 quote_style: None,
@@ -6460,6 +6577,7 @@ fn parse_interval_and_or_xor() {
                             })),
                             op: BinaryOperator::Plus,
                             right: Box::new(Expr::Interval(Interval {
+                                extent: AttachedToken::empty(),
                                 value: Box::new(Expr::Value(
                                     (Value::SingleQuotedString("5 days".to_string()))
                                         .with_empty_span(),
@@ -6473,6 +6591,7 @@ fn parse_interval_and_or_xor() {
                     }),
                     op: BinaryOperator::And,
                     right: Box::new(Expr::BinaryOp {
+                        op_token: AttachedToken::empty(),
                         left: Box::new(Expr::Identifier(Ident {
                             value: "d2_date".to_string(),
                             quote_style: None,
@@ -6480,6 +6599,7 @@ fn parse_interval_and_or_xor() {
                         })),
                         op: BinaryOperator::Gt,
                         right: Box::new(Expr::BinaryOp {
+                            op_token: AttachedToken::empty(),
                             left: Box::new(Expr::Identifier(Ident {
                                 value: "d1_date".to_string(),
                                 quote_style: None,
@@ -6487,6 +6607,7 @@ fn parse_interval_and_or_xor() {
                             })),
                             op: BinaryOperator::Plus,
                             right: Box::new(Expr::Interval(Interval {
+                                extent: AttachedToken::empty(),
                                 value: Box::new(Expr::Value(
                                     (Value::SingleQuotedString("3 days".to_string()))
                                         .with_empty_span(),
@@ -6604,6 +6725,7 @@ fn parse_json_keyword() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::TypedString(TypedString {
+            extent: AttachedToken::empty(),
             data_type: DataType::JSON,
             value: ValueWithSpan {
                 value: Value::SingleQuotedString(
@@ -6642,6 +6764,7 @@ fn parse_typed_strings() {
     let expr = verified_expr(r#"JSON '{"foo":"bar"}'"#);
     assert_eq!(
         Expr::TypedString(TypedString {
+            extent: AttachedToken::empty(),
             data_type: DataType::JSON,
             value: ValueWithSpan {
                 value: Value::SingleQuotedString(r#"{"foo":"bar"}"#.into()),
@@ -6656,6 +6779,7 @@ fn parse_typed_strings() {
         data_type,
         value,
         uses_odbc_syntax: false,
+        ..
     }) = expr
     {
         assert_eq!(DataType::JSON, data_type);
@@ -6922,17 +7046,26 @@ fn parse_parens() {
     let sql = "(a + b) - (c + d)";
     assert_eq!(
         BinaryOp {
-            left: Box::new(Nested(Box::new(BinaryOp {
-                left: Box::new(Identifier(Ident::new("a"))),
-                op: Plus,
-                right: Box::new(Identifier(Ident::new("b"))),
-            }))),
+            op_token: AttachedToken::empty(),
+            left: Box::new(Nested(
+                Box::new(BinaryOp {
+                    op_token: AttachedToken::empty(),
+                    left: Box::new(Identifier(Ident::new("a"))),
+                    op: Plus,
+                    right: Box::new(Identifier(Ident::new("b"))),
+                }),
+                AttachedToken::empty(),
+            )),
             op: Minus,
-            right: Box::new(Nested(Box::new(BinaryOp {
-                left: Box::new(Identifier(Ident::new("c"))),
-                op: Plus,
-                right: Box::new(Identifier(Ident::new("d"))),
-            }))),
+            right: Box::new(Nested(
+                Box::new(BinaryOp {
+                    op_token: AttachedToken::empty(),
+                    left: Box::new(Identifier(Ident::new("c"))),
+                    op: Plus,
+                    right: Box::new(Identifier(Ident::new("d"))),
+                }),
+                AttachedToken::empty(),
+            )),
         },
         verified_expr(sql)
     );
@@ -6959,6 +7092,7 @@ fn parse_searched_case_expr() {
                 },
                 CaseWhen {
                     condition: BinaryOp {
+                        op_token: AttachedToken::empty(),
                         left: Box::new(Identifier(Ident::new("bar"))),
                         op: Eq,
                         right: Box::new(Expr::value(number("0"))),
@@ -6967,6 +7101,7 @@ fn parse_searched_case_expr() {
                 },
                 CaseWhen {
                     condition: BinaryOp {
+                        op_token: AttachedToken::empty(),
                         left: Box::new(Identifier(Ident::new("bar"))),
                         op: GtEq,
                         right: Box::new(Expr::value(number("0"))),
@@ -7097,6 +7232,7 @@ fn parse_cross_join_constraint() {
         "SELECT * FROM t1 CROSS JOIN t2 ON a = b",
         JoinConstraint::On(
             Expr::BinaryOp {
+                op_token: AttachedToken::empty(),
                 left: Box::new(Expr::Identifier(Ident::new("a"))),
                 op: BinaryOperator::Eq,
                 right: Box::new(Expr::Identifier(Ident::new("b"))),
@@ -7135,6 +7271,7 @@ fn parse_joins_on() {
             global,
             join_operator: f(JoinConstraint::On(
                 Expr::BinaryOp {
+                    op_token: AttachedToken::empty(),
                     left: Box::new(Expr::Identifier("c1".into())),
                     op: BinaryOperator::Eq,
                     right: Box::new(Expr::Identifier("c2".into())),
@@ -7537,7 +7674,7 @@ fn parse_ctes() {
     let sql = &format!("SELECT ({with})");
     let select = verified_only_select(sql);
     match expr_from_projection(only(&select.projection)) {
-        Expr::Subquery(ref subquery) => {
+        Expr::Subquery(ref subquery, _) => {
             assert_ctes_in_select(&cte_sqls, subquery.as_ref());
         }
         _ => panic!("Expected: subquery"),
@@ -7883,12 +8020,14 @@ fn parse_overlay() {
     let select = verified_only_select(sql);
     assert_eq!(
         &Expr::Overlay {
+            extent: AttachedToken::empty(),
             expr: Box::new(Expr::Value(
                 (Value::SingleQuotedString("abcdef".to_string())).with_empty_span()
             )),
             overlay_what: Box::new(Expr::Identifier(Ident::new("name"))),
             overlay_from: Box::new(Expr::value(number("3"))),
             overlay_for: Some(Box::new(Expr::BinaryOp {
+                op_token: AttachedToken::empty(),
                 left: Box::new(Expr::Identifier(Ident::new("id"))),
                 op: BinaryOperator::Plus,
                 right: Box::new(Expr::value(number("1"))),
@@ -7956,6 +8095,7 @@ fn parse_exists_subquery() {
         Expr::Exists {
             negated: false,
             subquery: Box::new(expected_inner.clone()),
+            extent: AttachedToken::empty(),
         },
         Box::into_owned(select.selection.unwrap()),
     );
@@ -7966,6 +8106,7 @@ fn parse_exists_subquery() {
         Expr::Exists {
             negated: true,
             subquery: Box::new(expected_inner),
+            extent: AttachedToken::empty(),
         },
         Box::into_owned(select.selection.unwrap()),
     );
@@ -9002,6 +9143,7 @@ fn parse_double_colon_cast_at_timezone() {
     assert_eq!(
         &Expr::AtTimeZone {
             timestamp: Box::new(Expr::Cast {
+                extent: AttachedToken::empty(),
                 kind: CastKind::DoubleColon,
                 expr: Box::new(Expr::Value(
                     (Value::SingleQuotedString("2001-01-01T00:00:00.000Z".to_string()))
@@ -9286,6 +9428,7 @@ fn test_create_index_with_with_clause() {
     }];
     let with_parameters = vec![
         Expr::BinaryOp {
+            op_token: AttachedToken::empty(),
             left: Box::new(Expr::Identifier(Ident::new("fillfactor"))),
             op: BinaryOperator::Eq,
             right: Box::new(Expr::value(number("70"))),
@@ -9820,7 +9963,9 @@ fn parse_merge() {
             assert_eq!(
                 on,
                 Box::new(Expr::BinaryOp {
+                    op_token: AttachedToken::empty(),
                     left: Box::new(Expr::BinaryOp {
+                        op_token: AttachedToken::empty(),
                         left: Box::new(Expr::CompoundIdentifier(vec![
                             Ident::new("dest"),
                             Ident::new("D"),
@@ -9833,6 +9978,7 @@ fn parse_merge() {
                     }),
                     op: BinaryOperator::And,
                     right: Box::new(Expr::BinaryOp {
+                        op_token: AttachedToken::empty(),
                         left: Box::new(Expr::CompoundIdentifier(vec![
                             Ident::new("dest"),
                             Ident::new("E"),
@@ -9880,6 +10026,7 @@ fn parse_merge() {
                     MergeClause {
                         clause_kind: MergeClauseKind::Matched,
                         predicate: Some(Expr::BinaryOp {
+                            op_token: AttachedToken::empty(),
                             left: Box::new(Expr::CompoundIdentifier(vec![
                                 Ident::new("dest"),
                                 Ident::new("A"),
@@ -10151,6 +10298,7 @@ fn test_placeholder() {
         ast.selection,
         Some(
             Expr::BinaryOp {
+                op_token: AttachedToken::empty(),
                 left: Box::new(Expr::Identifier(Ident::new("id"))),
                 op: BinaryOperator::Eq,
                 right: Box::new(Expr::Value(
@@ -10188,6 +10336,7 @@ fn test_placeholder() {
         ast.selection,
         Some(
             Expr::BinaryOp {
+                op_token: AttachedToken::empty(),
                 left: Box::new(Expr::Identifier(Ident::new("id"))),
                 op: BinaryOperator::Eq,
                 right: Box::new(Expr::Value(
@@ -10458,12 +10607,14 @@ fn parse_offset_and_limit() {
     let ast = verified_query(sql);
     let expected_limit_clause = LimitClause::LimitOffset {
         limit: Some(LimitValue::Expr(Expr::BinaryOp {
+            op_token: AttachedToken::empty(),
             left: Box::new(Expr::value(number("1"))),
             op: BinaryOperator::Plus,
             right: Box::new(Expr::value(number("2"))),
         })),
         offset: Some(Offset {
             value: Expr::BinaryOp {
+                op_token: AttachedToken::empty(),
                 left: Box::new(Expr::value(number("3"))),
                 op: BinaryOperator::Multiply,
                 right: Box::new(Expr::value(number("4"))),
@@ -10506,6 +10657,7 @@ fn parse_time_functions() {
         let sql = format!("SELECT {func_name}()");
         let select = verified_only_select(&sql);
         let select_localtime_func_call_ast = Function {
+            extent: AttachedToken::empty(),
             name: ObjectName::from(vec![Ident::new(func_name)]),
             uses_odbc_syntax: false,
             parameters: FunctionArguments::None,
@@ -10551,6 +10703,7 @@ fn parse_position() {
                 (Value::SingleQuotedString("@".to_string())).with_empty_span()
             )),
             r#in: Box::new(Expr::Identifier(Ident::new("field"))),
+            extent: AttachedToken::empty(),
         },
         verified_expr("POSITION('@' IN field)"),
     );
@@ -10610,6 +10763,7 @@ fn parse_is_boolean() {
     let sql = "a IS NORMALIZED";
     assert_eq!(
         IsNormalized {
+            suffix_token: AttachedToken::empty(),
             expr: Box::new(Identifier(Ident::new("a"))),
             form: None,
             negated: false,
@@ -10620,6 +10774,7 @@ fn parse_is_boolean() {
     let sql = "a IS NOT NORMALIZED";
     assert_eq!(
         IsNormalized {
+            suffix_token: AttachedToken::empty(),
             expr: Box::new(Identifier(Ident::new("a"))),
             form: None,
             negated: true,
@@ -10630,6 +10785,7 @@ fn parse_is_boolean() {
     let sql = "a IS NFKC NORMALIZED";
     assert_eq!(
         IsNormalized {
+            suffix_token: AttachedToken::empty(),
             expr: Box::new(Identifier(Ident::new("a"))),
             form: Some(NormalizationForm::NFKC),
             negated: false,
@@ -10640,6 +10796,7 @@ fn parse_is_boolean() {
     let sql = "a IS NOT NFKD NORMALIZED";
     assert_eq!(
         IsNormalized {
+            suffix_token: AttachedToken::empty(),
             expr: Box::new(Identifier(Ident::new("a"))),
             form: Some(NormalizationForm::NFKD),
             negated: true,
@@ -11495,7 +11652,7 @@ fn parse_pivot_table() {
                         Expr::Value(
                             (Value::Number("30".parse().unwrap(), false)).with_empty_span()
                         ),
-                    ]),
+                    ], AttachedToken::empty()),
                     alias: Some(Ident::new("c1"))
                 },
                 ExprWithAlias {
@@ -11506,7 +11663,7 @@ fn parse_pivot_table() {
                         Expr::Value(
                             (Value::Number("40".parse().unwrap(), false)).with_empty_span()
                         ),
-                    ]),
+                    ], AttachedToken::empty()),
                     alias: Some(Ident::new("c2"))
                 },
             ]),
@@ -11675,24 +11832,27 @@ fn parse_unpivot_table() {
                     expr: Expr::Tuple(vec![
                         Expr::Identifier(Ident::new("Q1")),
                         Expr::Identifier(Ident::new("Q2")),
-                    ]),
+                    ], AttachedToken::empty()),
                     alias: Some(Expr::Identifier(Ident::new("H1"))),
                 },
                 UnpivotInEntry {
                     expr: Expr::Tuple(vec![
                         Expr::Identifier(Ident::new("Q3")),
                         Expr::Identifier(Ident::new("Q4")),
-                    ]),
+                    ], AttachedToken::empty()),
                     alias: Some(Expr::Identifier(Ident::new("H2"))),
                 },
             ]
         );
         assert_eq!(
             *value,
-            Expr::Tuple(vec![
-                Expr::Identifier(Ident::new("first_quarter")),
-                Expr::Identifier(Ident::new("second_quarter")),
-            ])
+            Expr::Tuple(
+                vec![
+                    Expr::Identifier(Ident::new("first_quarter")),
+                    Expr::Identifier(Ident::new("second_quarter")),
+                ],
+                AttachedToken::empty(),
+            )
         );
     }
 
@@ -11720,14 +11880,14 @@ fn parse_unpivot_table() {
                     expr: Expr::Tuple(vec![
                         Expr::CompoundIdentifier(vec![Ident::new("sales"), Ident::new("Q1"),]),
                         Expr::CompoundIdentifier(vec![Ident::new("sales"), Ident::new("Q2"),]),
-                    ]),
+                    ], AttachedToken::empty()),
                     alias: Some(Expr::Identifier(Ident::new("H1"))),
                 },
                 UnpivotInEntry {
                     expr: Expr::Tuple(vec![
                         Expr::CompoundIdentifier(vec![Ident::new("sales"), Ident::new("Q3"),]),
                         Expr::CompoundIdentifier(vec![Ident::new("sales"), Ident::new("Q4"),]),
-                    ]),
+                    ], AttachedToken::empty()),
                     alias: Some(Expr::Identifier(Ident::new("H2"))),
                 },
             ]
@@ -12240,6 +12400,7 @@ fn parse_call() {
     assert_eq!(
         verified_stmt("CALL my_procedure('a')"),
         Statement::Call(Function {
+            extent: AttachedToken::empty(),
             uses_odbc_syntax: false,
             parameters: FunctionArguments::None,
             args: FunctionArguments::List(FunctionArgumentList {
@@ -12655,6 +12816,7 @@ fn parse_connect_by() {
         connect_by: Some(
             ConnectBy {
                 condition: Some(Expr::BinaryOp {
+                    op_token: AttachedToken::empty(),
                     left: Box::new(Expr::Identifier(Ident::new("title"))),
                     op: BinaryOperator::Eq,
                     right: Box::new(Expr::Value(
@@ -12663,11 +12825,13 @@ fn parse_connect_by() {
                 }),
                 nocycle: false,
                 relationships: vec![Expr::BinaryOp {
+                    op_token: AttachedToken::empty(),
                     left: Box::new(Expr::Identifier(Ident::new("manager_id"))),
                     op: BinaryOperator::Eq,
-                    right: Box::new(Expr::Prior(Box::new(Expr::Identifier(Ident::new(
-                        "employee_id",
-                    ))))),
+                    right: Box::new(Expr::Prior(
+                        Box::new(Expr::Identifier(Ident::new("employee_id"))),
+                        AttachedToken::empty(),
+                    )),
                 }],
             }
             .into(),
@@ -12727,6 +12891,7 @@ fn parse_connect_by() {
             into: None,
             selection: Some(
                 Expr::BinaryOp {
+                    op_token: AttachedToken::empty(),
                     left: Box::new(Expr::Identifier(Ident::new("employee_id"))),
                     op: BinaryOperator::NotEq,
                     right: Box::new(Expr::value(number("42"))),
@@ -12740,6 +12905,7 @@ fn parse_connect_by() {
             connect_by: Some(
                 ConnectBy {
                     condition: Some(Expr::BinaryOp {
+                        op_token: AttachedToken::empty(),
                         left: Box::new(Expr::Identifier(Ident::new("title"))),
                         op: BinaryOperator::Eq,
                         right: Box::new(Expr::Value(
@@ -12748,11 +12914,13 @@ fn parse_connect_by() {
                     }),
                     nocycle: false,
                     relationships: vec![Expr::BinaryOp {
+                        op_token: AttachedToken::empty(),
                         left: Box::new(Expr::Identifier(Ident::new("manager_id"))),
                         op: BinaryOperator::Eq,
-                        right: Box::new(Expr::Prior(Box::new(Expr::Identifier(Ident::new(
-                            "employee_id",
-                        ))))),
+                        right: Box::new(Expr::Prior(
+                            Box::new(Expr::Identifier(Ident::new("employee_id"))),
+                            AttachedToken::empty(),
+                        )),
                     }],
                 }
                 .into()
@@ -12806,6 +12974,7 @@ fn test_selective_aggregation() {
         testing_dialects.verified_only_select(sql).projection,
         vec![
             SelectItem::UnnamedExpr(Expr::Function(Function {
+                extent: AttachedToken::empty(),
                 name: ObjectName::from(vec![Ident::new("array_agg")]),
                 uses_odbc_syntax: false,
                 parameters: FunctionArguments::None,
@@ -12828,6 +12997,7 @@ fn test_selective_aggregation() {
             })),
             SelectItem::ExprWithAlias {
                 expr: Expr::Function(Function {
+                    extent: AttachedToken::empty(),
                     name: ObjectName::from(vec![Ident::new("array_agg")]),
                     uses_odbc_syntax: false,
                     parameters: FunctionArguments::None,
@@ -12840,6 +13010,7 @@ fn test_selective_aggregation() {
                         close_paren_token: AttachedToken::empty(),
                     }),
                     filter: Some(Box::new(Expr::Like {
+                        suffix_token: AttachedToken::empty(),
                         negated: false,
                         expr: Box::new(Expr::Identifier(Ident::new("name"))),
                         pattern: Box::new(Expr::Value(
@@ -12880,7 +13051,7 @@ fn test_group_by_grouping_sets() {
                 vec![Expr::Identifier(Ident::new("city")),],
                 vec![Expr::Identifier(Ident::new("car_model"))],
                 vec![]
-            ])],
+            ], AttachedToken::empty())],
             vec![]
         )
     );
@@ -12994,7 +13165,7 @@ fn test_group_by_nothing() {
         .verified_only_select("SELECT count(1) FROM t GROUP BY ()");
     {
         assert_eq!(
-            GroupByExpr::Expressions(vec![Expr::Tuple(vec![])], vec![]),
+            GroupByExpr::Expressions(vec![Expr::Tuple(vec![], AttachedToken::empty())], vec![]),
             group_by
         );
     }
@@ -13006,7 +13177,7 @@ fn test_group_by_nothing() {
             GroupByExpr::Expressions(
                 vec![
                     Identifier(Ident::new("name".to_string())),
-                    Expr::Tuple(vec![])
+                    Expr::Tuple(vec![], AttachedToken::empty())
                 ],
                 vec![]
             ),
@@ -13023,9 +13194,11 @@ fn test_extract_seconds_ok() {
     assert_eq!(
         stmt,
         Expr::Extract {
+            extent: AttachedToken::empty(),
             field: Seconds,
             syntax: ExtractSyntax::From,
             expr: Box::new(Expr::Cast {
+                extent: AttachedToken::empty(),
                 kind: CastKind::DoubleColon,
                 expr: Box::new(Expr::Value(
                     (Value::SingleQuotedString("2 seconds".to_string())).with_empty_span()
@@ -13051,9 +13224,11 @@ fn test_extract_seconds_ok() {
             top: None,
             top_before_distinct: false,
             projection: vec![UnnamedExpr(Expr::Extract {
+                extent: AttachedToken::empty(),
                 field: Seconds,
                 syntax: ExtractSyntax::From,
                 expr: Box::new(Expr::Cast {
+                    extent: AttachedToken::empty(),
                     kind: CastKind::DoubleColon,
                     expr: Box::new(Expr::Value(
                         (Value::SingleQuotedString("2 seconds".to_string())).with_empty_span(),
@@ -13093,6 +13268,7 @@ fn test_extract_seconds_single_quote_ok() {
     assert_eq!(
         stmt,
         Expr::Extract {
+            extent: AttachedToken::empty(),
             field: DateTimeField::Custom(Ident {
                 value: "seconds".to_string(),
                 quote_style: Some('\''),
@@ -13100,6 +13276,7 @@ fn test_extract_seconds_single_quote_ok() {
             }),
             syntax: ExtractSyntax::From,
             expr: Box::new(Expr::Cast {
+                extent: AttachedToken::empty(),
                 kind: CastKind::DoubleColon,
                 expr: Box::new(Expr::Value(
                     (Value::SingleQuotedString("2 seconds".to_string())).with_empty_span()
@@ -13298,6 +13475,7 @@ fn test_create_policy() {
             assert_eq!(
                 using,
                 Some(Expr::BinaryOp {
+                    op_token: AttachedToken::empty(),
                     left: Box::new(Expr::Identifier(Ident::new("c0"))),
                     op: BinaryOperator::Eq,
                     right: Box::new(Expr::Value(
@@ -13308,6 +13486,7 @@ fn test_create_policy() {
             assert_eq!(
                 with_check,
                 Some(Expr::BinaryOp {
+                    op_token: AttachedToken::empty(),
                     left: Box::new(Expr::Value(
                         (Value::Number("1".parse().unwrap(), false)).with_empty_span()
                     )),
@@ -13555,7 +13734,7 @@ fn test_values_is_a_subquery_in_quantified_and_membership_predicates() {
     let select = dialects.verified_only_select("SELECT 1 = ANY(VALUES (1), (2))");
     match expr_from_projection(&select.projection[0]) {
         Expr::AnyOp { right, .. } => match right.as_ref() {
-            Expr::Subquery(query) => {
+            Expr::Subquery(query, _) => {
                 assert!(matches!(query.body.as_ref(), SetExpr::Values(_)))
             }
             other => panic!("expected a VALUES subquery, got {other:?}"),
@@ -13611,7 +13790,9 @@ fn parse_method_expr() {
     let expr =
         verified_expr("LEFT('abc', 1).value('.', 'NVARCHAR(MAX)').value('.', 'NVARCHAR(MAX)')");
     match expr {
-        Expr::CompoundFieldAccess { root, access_chain } => {
+        Expr::CompoundFieldAccess {
+            root, access_chain, ..
+        } => {
             assert!(matches!(*root, Expr::Function(_)));
             assert!(matches!(
                 access_chain[..],
@@ -13628,8 +13809,10 @@ fn parse_method_expr() {
         "(SELECT ',' + name FROM sys.objects FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)')",
     );
     match expr {
-        Expr::CompoundFieldAccess { root, access_chain } => {
-            assert!(matches!(*root, Expr::Subquery(_)));
+        Expr::CompoundFieldAccess {
+            root, access_chain, ..
+        } => {
+            assert!(matches!(*root, Expr::Subquery(..)));
             assert!(matches!(
                 access_chain[..],
                 [AccessExpr::Dot(Expr::Function(_))]
@@ -13639,7 +13822,9 @@ fn parse_method_expr() {
     }
     let expr = verified_expr("CAST(column AS XML).value('.', 'NVARCHAR(MAX)')");
     match expr {
-        Expr::CompoundFieldAccess { root, access_chain } => {
+        Expr::CompoundFieldAccess {
+            root, access_chain, ..
+        } => {
             assert!(matches!(*root, Expr::Cast { .. }));
             assert!(matches!(
                 access_chain[..],
@@ -13656,7 +13841,9 @@ fn parse_method_expr() {
         "CONVERT(XML, '<Book>abc</Book>').value('.', 'NVARCHAR(MAX)').value('.', 'NVARCHAR(MAX)')",
     );
     match expr {
-        Expr::CompoundFieldAccess { root, access_chain } => {
+        Expr::CompoundFieldAccess {
+            root, access_chain, ..
+        } => {
             assert!(matches!(*root, Expr::Convert { .. }));
             assert!(matches!(
                 access_chain[..],
@@ -13951,7 +14138,9 @@ fn parse_composite_access_expr() {
     assert_eq!(
         verified_expr("f(a).b"),
         Expr::CompoundFieldAccess {
+            suffix_token: AttachedToken::empty(),
             root: Box::new(Expr::Function(Function {
+                extent: AttachedToken::empty(),
                 name: ObjectName::from(vec![Ident::new("f")]),
                 uses_odbc_syntax: false,
                 parameters: FunctionArguments::None,
@@ -13977,7 +14166,9 @@ fn parse_composite_access_expr() {
     assert_eq!(
         verified_expr("f(a).b.c"),
         Expr::CompoundFieldAccess {
+            suffix_token: AttachedToken::empty(),
             root: Box::new(Expr::Function(Function {
+                extent: AttachedToken::empty(),
                 name: ObjectName::from(vec![Ident::new("f")]),
                 uses_odbc_syntax: false,
                 parameters: FunctionArguments::None,
@@ -14005,7 +14196,9 @@ fn parse_composite_access_expr() {
     // Composite Access in Select and Where Clauses
     let stmt = verified_only_select("SELECT f(a).b FROM t WHERE f(a).b IS NOT NULL");
     let expr = Expr::CompoundFieldAccess {
+        suffix_token: AttachedToken::empty(),
         root: Box::new(Expr::Function(Function {
+            extent: AttachedToken::empty(),
             name: ObjectName::from(vec![Ident::new("f")]),
             uses_odbc_syntax: false,
             parameters: FunctionArguments::None,
@@ -14522,6 +14715,7 @@ fn test_geometry_type() {
     assert_eq!(
         all_dialects_where(|d| d.supports_geometric_types()).verified_expr(sql),
         Expr::TypedString(TypedString {
+            extent: AttachedToken::empty(),
             data_type: DataType::GeometricType(GeometricTypeKind::Point),
             value: ValueWithSpan {
                 value: Value::SingleQuotedString("1,2".to_string()),
@@ -14535,6 +14729,7 @@ fn test_geometry_type() {
     assert_eq!(
         all_dialects_where(|d| d.supports_geometric_types()).verified_expr(sql),
         Expr::TypedString(TypedString {
+            extent: AttachedToken::empty(),
             data_type: DataType::GeometricType(GeometricTypeKind::Line),
             value: ValueWithSpan {
                 value: Value::SingleQuotedString("1,2,3,4".to_string()),
@@ -14548,6 +14743,7 @@ fn test_geometry_type() {
     assert_eq!(
         all_dialects_where(|d| d.supports_geometric_types()).verified_expr(sql),
         Expr::TypedString(TypedString {
+            extent: AttachedToken::empty(),
             data_type: DataType::GeometricType(GeometricTypeKind::GeometricPath),
             value: ValueWithSpan {
                 value: Value::SingleQuotedString("1,2,3,4".to_string()),
@@ -14560,6 +14756,7 @@ fn test_geometry_type() {
     assert_eq!(
         all_dialects_where(|d| d.supports_geometric_types()).verified_expr(sql),
         Expr::TypedString(TypedString {
+            extent: AttachedToken::empty(),
             data_type: DataType::GeometricType(GeometricTypeKind::GeometricBox),
             value: ValueWithSpan {
                 value: Value::SingleQuotedString("1,2,3,4".to_string()),
@@ -14573,6 +14770,7 @@ fn test_geometry_type() {
     assert_eq!(
         all_dialects_where(|d| d.supports_geometric_types()).verified_expr(sql),
         Expr::TypedString(TypedString {
+            extent: AttachedToken::empty(),
             data_type: DataType::GeometricType(GeometricTypeKind::Circle),
             value: ValueWithSpan {
                 value: Value::SingleQuotedString("1,2,3".to_string()),
@@ -14586,6 +14784,7 @@ fn test_geometry_type() {
     assert_eq!(
         all_dialects_where(|d| d.supports_geometric_types()).verified_expr(sql),
         Expr::TypedString(TypedString {
+            extent: AttachedToken::empty(),
             data_type: DataType::GeometricType(GeometricTypeKind::Polygon),
             value: ValueWithSpan {
                 value: Value::SingleQuotedString("1,2,3,4".to_string()),
@@ -14598,6 +14797,7 @@ fn test_geometry_type() {
     assert_eq!(
         all_dialects_where(|d| d.supports_geometric_types()).verified_expr(sql),
         Expr::TypedString(TypedString {
+            extent: AttachedToken::empty(),
             data_type: DataType::GeometricType(GeometricTypeKind::LineSegment),
             value: ValueWithSpan {
                 value: Value::SingleQuotedString("1,2,3,4".to_string()),

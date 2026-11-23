@@ -2298,7 +2298,7 @@ mod f471_scalar_subquery_values {
                     if let sqlparser::ast::SetExpr::Select(select) = q.body.as_ref() {
                         assert_eq!(select.projection.len(), 2);
                         // Second projection item should be a subquery
-                        if let sqlparser::ast::SelectItem::UnnamedExpr(Expr::Subquery(_)) =
+                        if let sqlparser::ast::SelectItem::UnnamedExpr(Expr::Subquery(..)) =
                             &select.projection[1]
                         {
                             // Scalar subquery confirmed in SELECT list
@@ -2316,7 +2316,7 @@ mod f471_scalar_subquery_values {
                     if let sqlparser::ast::SetExpr::Select(select) = q.body.as_ref() {
                         assert_eq!(select.projection.len(), 3);
                         // Third projection item should be a correlated subquery
-                        if let sqlparser::ast::SelectItem::UnnamedExpr(Expr::Subquery(subquery)) =
+                        if let sqlparser::ast::SelectItem::UnnamedExpr(Expr::Subquery(subquery, _)) =
                             &select.projection[2]
                         {
                             // Verify it's a SELECT query
@@ -2349,7 +2349,7 @@ mod f471_scalar_subquery_values {
                         assert!(select.selection.is_some(), "Expected WHERE clause");
                         // WHERE clause should contain a comparison with subquery
                         if let Some(Expr::BinaryOp { right, .. }) = select.selection.as_deref() {
-                            if let Expr::Subquery(_) = right.as_ref() {
+                            if let Expr::Subquery(..) =right.as_ref() {
                                 // Scalar subquery confirmed in WHERE clause
                             } else {
                                 panic!("Expected Subquery in WHERE clause comparison");
@@ -2367,7 +2367,7 @@ mod f471_scalar_subquery_values {
                 if let Statement::Query(q) = stmt {
                     if let sqlparser::ast::SetExpr::Select(select) = q.body.as_ref() {
                         if let Some(Expr::BinaryOp { right, .. }) = select.selection.as_deref() {
-                            if let Expr::Subquery(subquery) = right.as_ref() {
+                            if let Expr::Subquery(subquery, _) = right.as_ref() {
                                 // Verify the subquery has its own WHERE clause
                                 if let sqlparser::ast::SetExpr::Select(sub_select) =
                                     subquery.body.as_ref()
@@ -2396,7 +2396,7 @@ mod f471_scalar_subquery_values {
                 if let Statement::Query(q) = stmt {
                     if let sqlparser::ast::SetExpr::Select(select) = q.body.as_ref() {
                         // Second projection should be a correlated subquery
-                        if let sqlparser::ast::SelectItem::UnnamedExpr(Expr::Subquery(subquery)) =
+                        if let sqlparser::ast::SelectItem::UnnamedExpr(Expr::Subquery(subquery, _)) =
                             &select.projection[1]
                         {
                             // Verify subquery has WHERE clause (correlation)
@@ -2421,7 +2421,7 @@ mod f471_scalar_subquery_values {
                 if let Statement::Query(q) = stmt {
                     if let sqlparser::ast::SetExpr::Select(select) = q.body.as_ref() {
                         // Second projection should be a correlated subquery
-                        if let sqlparser::ast::SelectItem::UnnamedExpr(Expr::Subquery(subquery)) =
+                        if let sqlparser::ast::SelectItem::UnnamedExpr(Expr::Subquery(subquery, _)) =
                             &select.projection[1]
                         {
                             // Verify it's a SELECT with WHERE clause
@@ -2455,7 +2455,7 @@ mod f471_scalar_subquery_values {
                             &select.projection[0]
                         {
                             if let Expr::BinaryOp { right, .. } = expr {
-                                if let Expr::Subquery(_) = right.as_ref() {
+                                if let Expr::Subquery(..) =right.as_ref() {
                                     // Scalar subquery confirmed in arithmetic expression
                                 } else {
                                     panic!("Expected Subquery in arithmetic expression");
@@ -2477,7 +2477,7 @@ mod f471_scalar_subquery_values {
                     if let sqlparser::ast::SetExpr::Select(select) = q.body.as_ref() {
                         // WHERE clause should have BinaryOp with subquery
                         if let Some(Expr::BinaryOp { left, .. }) = select.selection.as_deref() {
-                            if let Expr::Subquery(_) = left.as_ref() {
+                            if let Expr::Subquery(..) =left.as_ref() {
                                 // Scalar subquery confirmed in comparison
                             } else {
                                 panic!("Expected Subquery in WHERE clause comparison");
@@ -2502,7 +2502,7 @@ mod f471_scalar_subquery_values {
                         assert!(select.having.is_some(), "Expected HAVING clause");
                         // HAVING clause should contain a comparison with subquery
                         if let Some(Expr::BinaryOp { right, .. }) = select.having.as_deref() {
-                            if let Expr::Subquery(subquery) = right.as_ref() {
+                            if let Expr::Subquery(subquery, _) = right.as_ref() {
                                 // Verify the subquery contains a derived table
                                 if let sqlparser::ast::SetExpr::Select(sub_select) =
                                     subquery.body.as_ref()
@@ -3051,7 +3051,7 @@ mod f_series_integration_tests {
                             // Verify subqueries in CASE conditions
                             let CaseWhen { condition, .. } = &conditions[0];
                             if let Expr::BinaryOp { left, .. } = condition {
-                                if matches!(left.as_ref(), Expr::Subquery(_)) {
+                                if matches!(left.as_ref(), Expr::Subquery(..)) {
                                     // Correct structure
                                 } else {
                                     panic!("Expected subquery in CASE condition");

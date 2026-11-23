@@ -230,7 +230,9 @@ fn visited_literals<'a>(
 fn collect_literals(sql: &str, expr: &Expr, literals: &mut Vec<(Span, Value)>) {
     match expr {
         Expr::Value(ValueWithSpan { value, span }) => literals.push((*span, value.clone())),
-        Expr::UnaryOp { expr, .. } | Expr::Nested(expr) => collect_literals(sql, expr, literals),
+        Expr::UnaryOp { expr, .. } | Expr::Nested(expr, _) => {
+            collect_literals(sql, expr, literals)
+        }
         other => panic!("{sql}: not a literal: {other:?}"),
     }
 }
