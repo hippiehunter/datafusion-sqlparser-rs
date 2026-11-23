@@ -7238,6 +7238,21 @@ impl<'a> Parser<'a> {
                         )));
                         self.advance_token();
                     }
+                    // The Trifox client grammar's niladic `NOW` and `SYSDATE`
+                    // are unqualified words: qualified (`t.sysdate`), each
+                    // is the column.
+                    BorrowedToken::Word(word)
+                        if self.options.trifox_client_grammar
+                            && word.quote_style.is_none()
+                            && (word.value.eq_ignore_ascii_case("NOW")
+                                || word.value.eq_ignore_ascii_case("SYSDATE"))
+                            && self.peek_nth_token_ref(1).token != BorrowedToken::LParen =>
+                    {
+                        chain.push(AccessExpr::Dot(Expr::Identifier(
+                            self.word_to_ident(word.clone(), next_token.span),
+                        )));
+                        self.advance_token();
+                    }
                     // Fallback to parsing an arbitrary expression.
                     _ => match self.parse_subexpr(self.dialect.prec_value(Precedence::Period))? {
                         // If we get back a compound field access or identifier,
