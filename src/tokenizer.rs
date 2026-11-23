@@ -1123,17 +1123,25 @@ impl<'a> Tokenizer<'a> {
         let mut location = state.location();
         let whitespace = BorrowedToken::Whitespace(Whitespace::Space);
         let mut skipped_whitespace = false;
+        let mut after_storage_size_keyword = false;
         loop {
             let previous = if skipped_whitespace {
                 Some(&whitespace)
             } else {
                 buf.last().map(|token| &token.token)
             };
-            let Some(token) = self.next_token(&mut state, previous)? else {
+            let Some(token) =
+                self.next_token(&mut state, previous, after_storage_size_keyword)?
+            else {
                 break;
             };
             let span = location.span_to(state.location());
             location = state.location();
+            if !matches!(token, BorrowedToken::Whitespace(_)) {
+                after_storage_size_keyword = matches!(&token, BorrowedToken::Word(word)
+                    if word.quote_style.is_none()
+                        && matches!(word.keyword, Keyword::SIZE | Keyword::MAXSIZE));
+            }
 
             if skip_whitespace
                 && matches!(&token, BorrowedToken::Whitespace(trivia) if !is_optimizer_hint(trivia))
@@ -1178,11 +1186,14 @@ impl<'a> Tokenizer<'a> {
         Ok(Some(BorrowedToken::make_word_borrowed(word, None)))
     }
 
-    /// Get the next token or return None
+    /// Get the next token or return None. `after_storage_size_keyword` is
+    /// whether the last token other than whitespace is an unquoted `SIZE` or
+    /// `MAXSIZE`, after which a number may carry a unit (`SIZE 4G`).
     fn next_token(
         &self,
         chars: &mut State<'a>,
         prev_token: Option<&BorrowedToken<'a>>,
+        after_storage_size_keyword: bool,
     ) -> Result<Option<BorrowedToken<'a>>, TokenizerError> {
         match chars.peek() {
             Some(&ch) => match ch {
@@ -1627,19 +1638,28 @@ impl<'a> Tokenizer<'a> {
                             .copied()
                             .is_some_and(|next| self.dialect.is_identifier_start(next))
                     {
-                        // A lone storage-size suffix letter stays a separate
-                        // Word token (`SIZE 1G` in tablespace DDL parses as
-                        // Number + Word), mirroring the Oracle float-suffix
-                        // carve-out below. Anything longer or different is
-                        // the malformed-literal error PostgreSQL raises.
-                        let size_suffix = chars.peek().copied().is_some_and(|next| {
-                            matches!(
-                                next,
-                                'k' | 'K' | 'm' | 'M' | 'g' | 'G' | 't' | 'T' | 'p' | 'P'
-                            )
-                        }) && !chars
-                            .peek_nth(1)
-                            .is_some_and(|after| self.dialect.is_identifier_part(after));
+                        // The size of a datafile is the one place a number
+                        // carries a unit: right after `SIZE` or `MAXSIZE`,
+                        // `4G` and `100GB` are a number and a unit word the
+                        // parser reads as one storage size. Anywhere else,
+                        // `SELECT 1G` included, the letters are the trailing
+                        // junk PostgreSQL refuses.
+                        let unit_letter = |ch: Option<char>| {
+                            matches!(ch, Some('k' | 'K' | 'm' | 'M' | 'g' | 'G' | 't' | 'T'))
+                        };
+                        let unit_length = if !after_storage_size_keyword
+                            || !unit_letter(chars.peek().copied())
+                        {
+                            0
+                        } else if matches!(chars.peek_nth(1), Some('b' | 'B')) {
+                            2
+                        } else {
+                            1
+                        };
+                        let size_suffix = unit_length != 0
+                            && !chars
+                                .peek_nth(unit_length)
+                                .is_some_and(|after| self.dialect.is_identifier_part(after));
                         if !size_suffix {
                             return self.tokenizer_error(
                                 literal_start,
@@ -4096,6 +4116,12 @@ mod tests {
             ("1x", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
             ("1e5x", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
             ("0x1Fg", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            // A size unit outside a datafile size (astrm/ora/LANE_PB5/
+            // 01_block_options 26).
+            ("1G", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            ("1K", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            ("1.5M", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            ("4GB", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
         ] {
             let sql = format!("SELECT {literal} + 1");
             let error = Tokenizer::new(&dialect, &sql)
@@ -4134,6 +4160,43 @@ mod tests {
             ],
             Tokenizer::new(&dialect, "1..2").tokenize().unwrap(),
         );
+
+        // After `SIZE` or `MAXSIZE`, whitespace and comments between, a
+        // number is followed by its unit word; any other letters, or a
+        // quoted `"SIZE"`, leave them trailing junk.
+        for (sql, number, unit) in [
+            ("SIZE 4G", "4", "G"),
+            ("MAXSIZE 100GB", "100", "GB"),
+            ("SIZE /* c */\n64m", "64", "m"),
+            ("size 1kb", "1", "kb"),
+            ("SIZE 1T", "1", "T"),
+        ] {
+            let tokens = Tokenizer::new(&dialect, sql)
+                .tokenize()
+                .unwrap_or_else(|error| panic!("{sql}: {error}"))
+                .into_iter()
+                .filter(|token| !matches!(token, BorrowedToken::Whitespace(_)))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                tokens[1..],
+                [
+                    Token::Number(number.to_string(), false),
+                    Token::make_word(unit, None),
+                ],
+                "{sql}"
+            );
+        }
+        for (sql, column) in [
+            ("SIZE 4X", 6),
+            ("SIZE 4GBX", 6),
+            ("SIZE 4P", 6),
+            ("\"SIZE\" 4G", 8),
+            ("SIZE (4G)", 7),
+        ] {
+            let error = Tokenizer::new(&dialect, sql).tokenize().expect_err(sql);
+            assert_eq!(error.message, TRAILING_JUNK_AFTER_NUMERIC_LITERAL, "{sql}");
+            assert_eq!(error.location, Location::new(1, column), "{sql}");
+        }
 
         // SQL Server reads `1_000` as the number 1 aliased `_000`, as before.
         compare(

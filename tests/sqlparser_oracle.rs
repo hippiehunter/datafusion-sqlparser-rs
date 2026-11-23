@@ -7809,3 +7809,521 @@ fn oracle_into_targets_are_assignable_expressions() {
         assert!(Parser::parse_sql(&OracleDialect {}, sql).is_err(), "{sql}");
     }
 }
+
+/// FETCH, EXECUTE IMMEDIATE's INTO and RETURNING INTO, and a static
+/// RETURNING INTO store in collection elements and fields of them as a
+/// SELECT INTO does; EXECUTE IMMEDIATE keeps each USING argument's mode and
+/// takes Oracle's clause orders, `RETURN` spelling and `RETURNING BULK
+/// COLLECT INTO` (astrm/ora/LANE_PB5/04_oracle_dynamic 1-14).
+#[test]
+fn oracle_fetch_and_dynamic_sql_targets_and_binds_are_typed() {
+    let statement = parse_one(
+        "BEGIN \
+         FETCH cur INTO r.f(i), t(1).a; \
+         EXECUTE IMMEDIATE 'SELECT v FROM t WHERE id = :1' INTO c(i) USING IN 2; \
+         EXECUTE IMMEDIATE 'BEGIN :1 := :1 + 1; :2 := 7; END;' USING IN OUT a, OUT b, IN d, e; \
+         EXECUTE IMMEDIATE 'UPDATE t SET v = v WHERE id = :1 RETURNING v INTO :2' USING 1 RETURN INTO c(i); \
+         EXECUTE IMMEDIATE 'UPDATE t SET v = v RETURNING v INTO :1' RETURNING BULK COLLECT INTO c; \
+         EXECUTE IMMEDIATE 'SELECT v FROM t' BULK COLLECT INTO c USING 0; \
+         UPDATE t SET v = v WHERE id = 2 RETURNING v INTO c(2); \
+         END;",
+    );
+    assert_eq!(parse_one(&statement.to_string()), statement);
+    let Statement::PlSqlBlock(block) = &statement else {
+        panic!("expected PL/SQL block");
+    };
+    let element = |target: &Expr, collection: &str| {
+        matches!(target, Expr::Function(function)
+            if function.name.to_string().eq_ignore_ascii_case(collection)
+                && matches!(&function.args, FunctionArguments::List(list) if list.args.len() == 1))
+    };
+    let execute = |index: usize| match &block.statements[index] {
+        Statement::PlSqlExecuteImmediate(execute) => execute.clone(),
+        other => panic!("expected EXECUTE IMMEDIATE at {index}, got {other:?}"),
+    };
+
+    let Statement::PlSqlFetch(fetch) = &block.statements[0] else {
+        panic!("expected FETCH");
+    };
+    assert_eq!(fetch.targets.len(), 2);
+    assert!(element(&fetch.targets[0], "r.f"));
+    match &fetch.targets[1] {
+        Expr::CompoundFieldAccess { root, access_chain } => {
+            assert!(element(root.as_ref(), "t"));
+            assert!(matches!(
+                access_chain.as_slice(),
+                [sqlparser::ast::AccessExpr::Dot(Expr::Identifier(field))]
+                    if field.value.eq_ignore_ascii_case("a")
+            ));
+        }
+        other => panic!("expected t(1).a, got {other:?}"),
+    }
+
+    let into = execute(1);
+    assert!(!into.bulk_collect && into.returning_into.is_empty());
+    assert!(matches!(into.into.as_slice(), [target] if element(target, "c")));
+    assert_eq!(
+        into.using.iter().map(|argument| argument.mode).collect::<Vec<_>>(),
+        [sqlparser::ast::PlSqlParameterMode::In]
+    );
+
+    let modes = execute(2);
+    assert_eq!(
+        modes.using.iter().map(|argument| argument.mode).collect::<Vec<_>>(),
+        [
+            sqlparser::ast::PlSqlParameterMode::InOut,
+            sqlparser::ast::PlSqlParameterMode::Out,
+            sqlparser::ast::PlSqlParameterMode::In,
+            sqlparser::ast::PlSqlParameterMode::In,
+        ]
+    );
+    assert!(modes.into.is_empty() && modes.returning_into.is_empty());
+
+    let returning = execute(3);
+    assert!(returning.into.is_empty() && !returning.bulk_collect);
+    assert_eq!(returning.using.len(), 1);
+    assert!(matches!(returning.returning_into.as_slice(), [target] if element(target, "c")));
+    assert!(returning.to_string().ends_with(" USING 1 RETURNING INTO c(i)"), "{returning}");
+
+    let bulk_returning = execute(4);
+    assert!(bulk_returning.bulk_collect && bulk_returning.into.is_empty());
+    assert_eq!(bulk_returning.returning_into.len(), 1);
+    assert!(bulk_returning.to_string().ends_with(" RETURNING BULK COLLECT INTO c"), "{bulk_returning}");
+
+    let bulk_into = execute(5);
+    assert!(bulk_into.bulk_collect && bulk_into.returning_into.is_empty());
+    assert_eq!((bulk_into.into.len(), bulk_into.using.len()), (1, 1));
+
+    let Statement::PlStatementInto(PlStatementInto { into, .. }) = &block.statements[6] else {
+        panic!("expected UPDATE ... RETURNING INTO");
+    };
+    assert!(matches!(into.targets.as_slice(), [target] if element(target, "c")));
+
+    // An INTO and a RETURNING INTO together are PLS-00429 at the statement;
+    // a clause out of Oracle's order, a non-target and a RETURNING list are
+    // refused at the token Oracle names (04_oracle_dynamic 3, 4, 5, 10, 11, 13).
+    match Parser::parse_sql(
+        &OracleDialect {},
+        "BEGIN EXECUTE IMMEDIATE 'SELECT v FROM t' INTO x USING 1 RETURNING INTO y; END;",
+    ) {
+        Err(ParserError::GrammarRejection(rejection)) => {
+            assert_eq!(rejection.oracle_code, Some(OracleErrorCode::Pls(429)));
+            assert_eq!(rejection.location, Location::new(1, 7));
+        }
+        other => panic!("expected PLS-00429, got {other:?}"),
+    }
+    for (sql, column) in [
+        (
+            "BEGIN EXECUTE IMMEDIATE 'UPDATE t SET v = v RETURNING v INTO :1' RETURNING INTO x USING 1; END;",
+            83,
+        ),
+        ("BEGIN EXECUTE IMMEDIATE 'SELECT v FROM t' USING 1 INTO x; END;", 52),
+        ("BEGIN FETCH cur INTO x + 1; END;", 24),
+        ("BEGIN EXECUTE IMMEDIATE 'SELECT 1 FROM dual' INTO x + 1; END;", 53),
+        ("BEGIN EXECUTE IMMEDIATE 'UPDATE t SET v = v' RETURNING v INTO x; END;", 56),
+    ] {
+        let error = Parser::parse_sql(&OracleDialect {}, sql).expect_err(sql);
+        assert_eq!(error.location(), Some(Location::new(1, column)), "{sql}: {error}");
+    }
+}
+
+/// A bind with a field, `:NEW.col`, `:OLD.col`, a REFERENCING alias's
+/// `:n.col` and a quoted field, is the placeholder with an ordinary field
+/// access, wherever it is written: an assignment target, an operand, a
+/// SELECT list (astrm/ora/LANE_PB5/04_oracle_dynamic 15).
+#[test]
+fn oracle_bind_field_is_a_placeholder_with_field_access() {
+    let bind_field = |expr: &Expr, bind: &str, field: &str, quoted: bool| {
+        matches!(expr, Expr::CompoundFieldAccess { root, access_chain }
+            if matches!(root.as_ref(), Expr::Value(value)
+                if matches!(&value.value, Value::Placeholder(name) if name.eq_ignore_ascii_case(bind)))
+            && matches!(access_chain.as_slice(),
+                [sqlparser::ast::AccessExpr::Dot(Expr::Identifier(ident))]
+                    if ident.value.eq_ignore_ascii_case(field)
+                        && ident.quote_style.is_some() == quoted))
+    };
+    let statement = parse_one(
+        "BEGIN \
+         :n.v := :o.v + :n.id; \
+         :NEW.\"V\" := :OLD.v; \
+         SELECT :new.v INTO x FROM dual; \
+         END;",
+    );
+    assert_eq!(parse_one(&statement.to_string()), statement);
+    let Statement::PlSqlBlock(block) = &statement else {
+        panic!("expected PL/SQL block");
+    };
+    let assignment = |index: usize| match &block.statements[index] {
+        Statement::SqlPsmAssignment(assignment) => assignment.clone(),
+        other => panic!("expected an assignment at {index}, got {other:?}"),
+    };
+    let first = assignment(0);
+    assert!(bind_field(&first.target, ":n", "v", false), "{first:?}");
+    let Expr::BinaryOp { left, right, .. } = &first.value else {
+        panic!("expected :o.v + :n.id");
+    };
+    assert!(bind_field(left.as_ref(), ":o", "v", false));
+    assert!(bind_field(right.as_ref(), ":n", "id", false));
+    let second = assignment(1);
+    assert!(bind_field(&second.target, ":new", "V", true), "{second:?}");
+    assert!(bind_field(&second.value, ":old", "v", false));
+    let Statement::PlStatementInto(PlStatementInto { statement: query, .. }) = &block.statements[2]
+    else {
+        panic!("expected SELECT ... INTO");
+    };
+    let Statement::Query(query) = query.as_ref() else {
+        panic!("expected query");
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        panic!("expected select");
+    };
+    assert!(matches!(
+        &select.projection[0],
+        SelectItem::UnnamedExpr(expr) if bind_field(expr, ":new", "v", false)
+    ));
+
+    parse_one(
+        "CREATE OR REPLACE TRIGGER trg BEFORE UPDATE ON t \
+         REFERENCING NEW AS n OLD AS o FOR EACH ROW \
+         BEGIN :n.v := :o.v + :n.id; END;",
+    );
+}
+
+/// The one operation of an Oracle `ALTER TABLE`, which prints as written.
+fn oracle_alter_operation(sql: &str) -> AlterTableOperation {
+    let statement = parse_one(sql);
+    assert_eq!(statement.to_string(), sql);
+    assert_eq!(parse_one(&statement.to_string()), statement, "{sql}");
+    let Statement::AlterTable(sqlparser::ast::AlterTable { operations, .. }) = statement else {
+        panic!("expected ALTER TABLE: {sql}");
+    };
+    let [operation] = operations.as_slice() else {
+        panic!("expected one operation: {sql}");
+    };
+    operation.clone()
+}
+
+/// Oracle's column drops, `SET UNUSED`, the drop of unused columns, and a
+/// constraint's state change are typed operations; a parenthesized list is
+/// one operation holding every column (astrm/ora/LANE_S/sx16_oracle_alter_forms
+/// D1-D4, U1; LANE_PB5/05_oracle_alter_forms, 06_oracle_unused_online).
+#[test]
+fn oracle_alter_table_drop_unused_and_constraint_state_are_typed() {
+    use sqlparser::ast::{
+        OracleConstraintIndexAction, OracleConstraintState, OracleConstraintTarget,
+        OracleDropColumnOption::{CascadeConstraints, Invalidate},
+        OracleDropColumns, OracleModifyConstraint, OracleSetUnusedColumns,
+    };
+    let idents = |names: &[&str]| names.iter().map(|name| Ident::new(*name)).collect::<Vec<_>>();
+
+    for (sql, expected) in [
+        (
+            "ALTER TABLE T DROP (N, K)",
+            OracleDropColumns {
+                columns: idents(&["N", "K"]),
+                parenthesized: true,
+                options: vec![],
+                checkpoint: None,
+            },
+        ),
+        (
+            "ALTER TABLE T DROP COLUMN \"lower_q\"",
+            OracleDropColumns {
+                columns: vec![Ident::with_quote('"', "lower_q")],
+                parenthesized: false,
+                options: vec![],
+                checkpoint: None,
+            },
+        ),
+        (
+            "ALTER TABLE T DROP (A) INVALIDATE CASCADE CONSTRAINTS",
+            OracleDropColumns {
+                columns: idents(&["A"]),
+                parenthesized: true,
+                options: vec![Invalidate, CascadeConstraints],
+                checkpoint: None,
+            },
+        ),
+        (
+            "ALTER TABLE T DROP COLUMN B CASCADE CONSTRAINTS INVALIDATE CHECKPOINT 100",
+            OracleDropColumns {
+                columns: idents(&["B"]),
+                parenthesized: false,
+                options: vec![CascadeConstraints, Invalidate],
+                checkpoint: Some(100),
+            },
+        ),
+    ] {
+        assert_eq!(
+            oracle_alter_operation(sql),
+            AlterTableOperation::OracleDropColumns(expected),
+            "{sql}"
+        );
+    }
+
+    for (sql, expected) in [
+        (
+            "ALTER TABLE T SET UNUSED (B)",
+            OracleSetUnusedColumns {
+                columns: idents(&["B"]),
+                parenthesized: true,
+                options: vec![],
+                online: false,
+            },
+        ),
+        (
+            "ALTER TABLE T SET UNUSED COLUMN C CASCADE CONSTRAINTS",
+            OracleSetUnusedColumns {
+                columns: idents(&["C"]),
+                parenthesized: false,
+                options: vec![CascadeConstraints],
+                online: false,
+            },
+        ),
+        (
+            "ALTER TABLE T SET UNUSED (E, F) INVALIDATE ONLINE",
+            OracleSetUnusedColumns {
+                columns: idents(&["E", "F"]),
+                parenthesized: true,
+                options: vec![Invalidate],
+                online: true,
+            },
+        ),
+    ] {
+        assert_eq!(
+            oracle_alter_operation(sql),
+            AlterTableOperation::OracleSetUnusedColumns(expected),
+            "{sql}"
+        );
+    }
+
+    for (sql, continue_interrupted, checkpoint) in [
+        ("ALTER TABLE T DROP UNUSED COLUMNS", false, None),
+        ("ALTER TABLE T DROP UNUSED COLUMNS CHECKPOINT 10", false, Some(10)),
+        ("ALTER TABLE T DROP COLUMNS CONTINUE", true, None),
+    ] {
+        assert_eq!(
+            oracle_alter_operation(sql),
+            AlterTableOperation::OracleDropUnusedColumns {
+                continue_interrupted,
+                checkpoint
+            },
+            "{sql}"
+        );
+    }
+
+    let state = |rely, enable, validate| OracleConstraintState {
+        initially: None,
+        rely,
+        enable,
+        validate,
+    };
+    for (sql, expected) in [
+        (
+            "ALTER TABLE T MODIFY CONSTRAINT CK DISABLE",
+            OracleModifyConstraint {
+                target: OracleConstraintTarget::Named(Ident::new("CK")),
+                state: state(None, Some(false), None),
+                cascade: false,
+                index: None,
+            },
+        ),
+        (
+            "ALTER TABLE T MODIFY CONSTRAINT CK ENABLE NOVALIDATE",
+            OracleModifyConstraint {
+                target: OracleConstraintTarget::Named(Ident::new("CK")),
+                state: state(None, Some(true), Some(false)),
+                cascade: false,
+                index: None,
+            },
+        ),
+        (
+            "ALTER TABLE T MODIFY CONSTRAINT CK RELY",
+            OracleModifyConstraint {
+                target: OracleConstraintTarget::Named(Ident::new("CK")),
+                state: state(Some(true), None, None),
+                cascade: false,
+                index: None,
+            },
+        ),
+        (
+            "ALTER TABLE T MODIFY CONSTRAINT UQ DISABLE CASCADE DROP INDEX",
+            OracleModifyConstraint {
+                target: OracleConstraintTarget::Named(Ident::new("UQ")),
+                state: state(None, Some(false), None),
+                cascade: true,
+                index: Some(OracleConstraintIndexAction::Drop),
+            },
+        ),
+        (
+            "ALTER TABLE T MODIFY PRIMARY KEY DISABLE KEEP INDEX",
+            OracleModifyConstraint {
+                target: OracleConstraintTarget::PrimaryKey,
+                state: state(None, Some(false), None),
+                cascade: false,
+                index: Some(OracleConstraintIndexAction::Keep),
+            },
+        ),
+        (
+            "ALTER TABLE T MODIFY UNIQUE (Q, R) NORELY ENABLE VALIDATE",
+            OracleModifyConstraint {
+                target: OracleConstraintTarget::Unique(idents(&["Q", "R"])),
+                state: state(Some(false), Some(true), Some(true)),
+                cascade: false,
+                index: None,
+            },
+        ),
+        (
+            "ALTER TABLE T MODIFY CONSTRAINT CK INITIALLY DEFERRED",
+            OracleModifyConstraint {
+                target: OracleConstraintTarget::Named(Ident::new("CK")),
+                state: OracleConstraintState {
+                    initially: Some(sqlparser::ast::DeferrableInitial::Deferred),
+                    ..OracleConstraintState::default()
+                },
+                cascade: false,
+                index: None,
+            },
+        ),
+    ] {
+        assert_eq!(
+            oracle_alter_operation(sql),
+            AlterTableOperation::OracleModifyConstraint(expected),
+            "{sql}"
+        );
+    }
+
+    // The forms already typed keep every written item: a multi-column ADD
+    // or MODIFY is one operation holding its list.
+    match oracle_alter_operation(
+        "ALTER TABLE T ADD (D NUMBER DEFAULT 5 NOT NULL, E VARCHAR2(3) DEFAULT 'zz', \"MiXed\" NUMBER)",
+    ) {
+        AlterTableOperation::OracleAddColumns { columns } => assert_eq!(columns.len(), 3),
+        other => panic!("expected ADD (...), got {other:?}"),
+    }
+    match oracle_alter_operation("ALTER TABLE T MODIFY (E VARCHAR2(8), W VARCHAR2(2))") {
+        AlterTableOperation::OracleModifyColumns {
+            columns,
+            parenthesized: true,
+        } => assert_eq!(columns.len(), 2),
+        other => panic!("expected MODIFY (...), got {other:?}"),
+    }
+    for sql in [
+        "ALTER TABLE T MODIFY D DEFAULT 9",
+        "ALTER TABLE T MODIFY V NOT NULL",
+        "ALTER TABLE T MODIFY (W VARCHAR2(20) DEFAULT 'q' NOT NULL)",
+    ] {
+        assert!(
+            matches!(
+                oracle_alter_operation(sql),
+                AlterTableOperation::OracleModifyColumns { .. }
+            ),
+            "{sql}"
+        );
+    }
+    assert!(matches!(
+        oracle_alter_operation("ALTER TABLE T RENAME COLUMN E TO E2"),
+        AlterTableOperation::RenameColumn { .. }
+    ));
+    assert!(matches!(
+        oracle_alter_operation("ALTER TABLE T ADD CONSTRAINT UQ UNIQUE (ID, D)"),
+        AlterTableOperation::AddConstraint { .. }
+    ));
+    assert!(matches!(
+        oracle_alter_operation("ALTER TABLE T DROP CONSTRAINT CK CASCADE"),
+        AlterTableOperation::DropConstraint {
+            drop_behavior: Some(sqlparser::ast::DropBehavior::Cascade),
+            ..
+        }
+    ));
+
+    // Refusals, at the token Oracle names (05_oracle_alter_forms D4, D5, D7,
+    // U3, C5; 06_oracle_unused_online O2, O6, O7, O8).
+    for (sql, code, column) in [
+        ("ALTER TABLE T DROP (D) CASCADE", Some(OracleErrorCode::Ora(2000)), 31),
+        ("ALTER TABLE T DROP (D) INVALIDATE INVALIDATE", Some(OracleErrorCode::Ora(12990)), 35),
+        (
+            "ALTER TABLE T SET UNUSED (F) CASCADE CONSTRAINTS CASCADE CONSTRAINTS",
+            Some(OracleErrorCode::Ora(12990)),
+            58,
+        ),
+        ("ALTER TABLE T DROP (F) CHECKPOINT 0", Some(OracleErrorCode::Ora(12989)), 35),
+        ("ALTER TABLE T SET UNUSED (G) CHECKPOINT 10", Some(OracleErrorCode::Ora(12980)), 30),
+        ("ALTER TABLE T SET UNUSED (B) CASCADE CONSTRAINTS ONLINE", None, 50),
+        ("ALTER TABLE T DROP COLUMN (D)", None, 27),
+        ("ALTER TABLE T DROP ()", None, 21),
+        ("ALTER TABLE T SET UNUSED ()", None, 27),
+    ] {
+        let error = Parser::parse_sql(&OracleDialect {}, sql).expect_err(sql);
+        assert_eq!(error.location(), Some(Location::new(1, column)), "{sql}: {error}");
+        if let Some(code) = code {
+            assert!(
+                matches!(&error, ParserError::GrammarRejection(rejection)
+                    if rejection.oracle_code == Some(code)),
+                "{sql}: {error:?}"
+            );
+        }
+    }
+    for sql in [
+        "ALTER TABLE T MODIFY CONSTRAINT CK",
+        "ALTER TABLE T MODIFY CONSTRAINT CK ENABLE DISABLE",
+        "ALTER TABLE T MODIFY CONSTRAINT CK NOVALIDATE ENABLE",
+        "ALTER TABLE T MODIFY CONSTRAINT CK ENABLE RELY",
+        "ALTER TABLE T MODIFY CONSTRAINT CK NOT DEFERRABLE",
+        "ALTER TABLE T MODIFY CONSTRAINT CK VALIDATE CASCADE",
+        "ALTER TABLE T MODIFY CONSTRAINT CK KEEP INDEX",
+    ] {
+        assert!(Parser::parse_sql(&OracleDialect {}, sql).is_err(), "{sql}");
+    }
+}
+
+/// OraDB's XMLTABLE: `PASSING BY VALUE expr AS name`, `RETURNING SEQUENCE
+/// BY REF`, a DEFAULT namespace, and no COLUMNS clause.
+#[test]
+fn oracle_xmltable_returning_sequence_and_optional_columns() {
+    let xml_table = |sql: &str| {
+        let statement = parse_one(sql);
+        assert_eq!(parse_one(&statement.to_string()), statement, "{sql}");
+        let Statement::Query(query) = &statement else {
+            panic!("expected query: {sql}");
+        };
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            panic!("expected select: {sql}");
+        };
+        select.from[0].relation.clone()
+    };
+    match xml_table(
+        "SELECT * FROM XMLTABLE(XMLNAMESPACES(DEFAULT 'http://e.com/ns'), '/r/i' \
+         PASSING BY VALUE doc AS d RETURNING SEQUENCE BY REF COLUMNS v NUMBER PATH '.')",
+    ) {
+        sqlparser::ast::TableFactor::XmlTable {
+            namespaces,
+            passing,
+            returning_sequence_by_ref,
+            columns,
+            ..
+        } => {
+            assert!(returning_sequence_by_ref);
+            assert_eq!(namespaces[0].name, None);
+            assert_eq!(
+                passing.arguments[0].mechanism,
+                Some(sqlparser::ast::XmlPassingMechanism::ByValue)
+            );
+            assert!(passing.arguments[0].alias.is_some());
+            assert_eq!(columns.len(), 1);
+        }
+        other => panic!("expected XMLTABLE, got {other:?}"),
+    }
+    for sql in [
+        "SELECT COLUMN_VALUE FROM XMLTABLE('1 to 3')",
+        "SELECT * FROM XMLTABLE('/r/i' PASSING doc)",
+        "SELECT * FROM XMLTABLE('/r/i' PASSING doc RETURNING SEQUENCE BY REF)",
+    ] {
+        match xml_table(sql) {
+            sqlparser::ast::TableFactor::XmlTable { columns, .. } => {
+                assert!(columns.is_empty(), "{sql}")
+            }
+            other => panic!("expected XMLTABLE: {sql}, got {other:?}"),
+        }
+    }
+}

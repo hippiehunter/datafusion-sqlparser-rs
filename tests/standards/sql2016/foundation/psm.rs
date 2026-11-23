@@ -605,10 +605,7 @@ mod cursor_operations {
                 assert_eq!(name.value, "cur");
                 assert_eq!(direction, FetchDirection::Next);
                 assert_eq!(position, Some(FetchPosition::From));
-                assert!(into.is_some());
-                if let Some(obj_name) = into {
-                    assert_eq!(obj_name.to_string(), "x");
-                }
+                assert_eq!(into.map(|into| into.to_string()).as_deref(), Some("INTO x"));
             }
             _ => panic!("Expected Fetch statement, got {:?}", stmt),
         }

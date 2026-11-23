@@ -1176,6 +1176,68 @@ fn parse_import_foreign_schema_full() {
     }
 }
 
+/// The LIMIT TO and EXCEPT names are relation names of up to three parts,
+/// quoted or not, with PostgreSQL's ignored `ONLY` and `*` (FACTS_BATCH2_PG
+/// SD-4 4; astrm/ora/LANE_PB5/03_import_relation_expr).
+#[test]
+fn parse_import_foreign_schema_qualified_names() {
+    let tables = |sql: &str| match pg_and_generic().verified_stmt(sql) {
+        Statement::ImportForeignSchema(ImportForeignSchemaStatement { tables, .. }) => tables,
+        other => panic!("expected IMPORT FOREIGN SCHEMA, got {other:?}"),
+    };
+    let names = tables(
+        "IMPORT FOREIGN SCHEMA rem LIMIT TO (rem.t1, otherschema.\"MixedCase\", db.x.t1, t2) \
+         FROM SERVER srv INTO l8",
+    );
+    assert_eq!(
+        names.iter().map(|name| name.0.len()).collect::<Vec<_>>(),
+        [2, 2, 3, 1]
+    );
+    assert_eq!(
+        names[1].0.last().and_then(ObjectNamePart::as_ident),
+        Some(&Ident::with_quote('"', "MixedCase"))
+    );
+    tables("IMPORT FOREIGN SCHEMA rem EXCEPT (other.t1) FROM SERVER srv INTO l9");
+
+    for (sql, canonical) in [
+        (
+            "IMPORT FOREIGN SCHEMA rem LIMIT TO (ONLY t1) FROM SERVER srv INTO l1",
+            "IMPORT FOREIGN SCHEMA rem LIMIT TO (t1) FROM SERVER srv INTO l1",
+        ),
+        (
+            "IMPORT FOREIGN SCHEMA rem LIMIT TO (s.t1 *, t2) FROM SERVER srv INTO l2",
+            "IMPORT FOREIGN SCHEMA rem LIMIT TO (s.t1, t2) FROM SERVER srv INTO l2",
+        ),
+        (
+            "IMPORT FOREIGN SCHEMA rem EXCEPT (ONLY (t1)) FROM SERVER srv INTO l3",
+            "IMPORT FOREIGN SCHEMA rem EXCEPT (t1) FROM SERVER srv INTO l3",
+        ),
+    ] {
+        pg_and_generic().one_statement_parses_to(sql, canonical);
+    }
+
+    for (sql, column, message) in [
+        (
+            "IMPORT FOREIGN SCHEMA rem LIMIT TO (a.b.c.t1) FROM SERVER srv INTO l3",
+            37,
+            Some("improper qualified name (too many dotted names): a.b.c.t1"),
+        ),
+        ("IMPORT FOREIGN SCHEMA rem LIMIT TO () FROM SERVER srv INTO l3", 37, None),
+        ("IMPORT FOREIGN SCHEMA rem LIMIT TO (t1 x) FROM SERVER srv INTO l3", 40, None),
+        ("IMPORT FOREIGN SCHEMA rem LIMIT TO (ONLY t1 *) FROM SERVER srv INTO l3", 45, None),
+    ] {
+        let error = Parser::parse_sql(&PostgreSqlDialect {}, sql).expect_err(sql);
+        assert_eq!(
+            error.location(),
+            Some(sqlparser::tokenizer::Location::new(1, column)),
+            "{sql}: {error}"
+        );
+        if let Some(message) = message {
+            assert!(error.to_string().contains(message), "{sql}: {error}");
+        }
+    }
+}
+
 // ============================================================================
 // Edge Cases and Error Handling Tests
 // ============================================================================

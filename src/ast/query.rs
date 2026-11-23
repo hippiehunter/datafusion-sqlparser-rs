@@ -1910,7 +1910,12 @@ pub enum TableFactor {
         row_expression: Expr,
         /// The PASSING clause specifying the document expression.
         passing: XmlPassingClause,
-        /// The columns to be extracted from each generated row.
+        /// OraDB `RETURNING SEQUENCE BY REF`: the rows keep a reference to
+        /// the source document, so a column's path may read outside its row.
+        returning_sequence_by_ref: bool,
+        /// The columns to be extracted from each generated row. Empty when
+        /// an OraDB XMLTABLE writes no COLUMNS clause: its one column is
+        /// `COLUMN_VALUE`, each row's item.
         columns: Vec<XmlTableColumn>,
         /// The alias for the table.
         alias: Option<TableAlias>,
@@ -3306,6 +3311,7 @@ impl fmt::Display for TableFactor {
                 lateral,
                 row_expression,
                 passing,
+                returning_sequence_by_ref,
                 columns,
                 alias,
                 namespaces,
@@ -3321,11 +3327,14 @@ impl fmt::Display for TableFactor {
                         display_comma_separated(namespaces)
                     )?;
                 }
-                write!(
-                    f,
-                    "{row_expression}{passing} COLUMNS {columns})",
-                    columns = display_comma_separated(columns)
-                )?;
+                write!(f, "{row_expression}{passing}")?;
+                if *returning_sequence_by_ref {
+                    write!(f, " RETURNING SEQUENCE BY REF")?;
+                }
+                if !columns.is_empty() {
+                    write!(f, " COLUMNS {}", display_comma_separated(columns))?;
+                }
+                write!(f, ")")?;
                 if let Some(alias) = alias {
                     write!(f, " AS {alias}")?;
                 }
@@ -4792,15 +4801,21 @@ impl fmt::Display for XmlTableColumn {
 pub struct XmlPassingArgument {
     pub expr: Expr,
     pub alias: Option<Ident>,
-    pub by_value: bool, // True if BY VALUE is specified
+    /// `BY REF` or `BY VALUE` written before the argument.
+    pub mechanism: Option<XmlPassingMechanism>,
+    /// PostgreSQL's `BY REF` or `BY VALUE` written after the argument.
+    pub trailing_mechanism: Option<XmlPassingMechanism>,
 }
 
 impl fmt::Display for XmlPassingArgument {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.by_value {
-            write!(f, "BY VALUE ")?;
+        if let Some(mechanism) = &self.mechanism {
+            write!(f, "{mechanism} ")?;
         }
         write!(f, "{}", self.expr)?;
+        if let Some(mechanism) = &self.trailing_mechanism {
+            write!(f, " {mechanism}")?;
+        }
         if let Some(alias) = &self.alias {
             write!(f, " AS {alias}")?;
         }
@@ -4827,20 +4842,24 @@ impl fmt::Display for XmlPassingClause {
 
 /// Represents a single XML namespace definition in the XMLNAMESPACES clause.
 ///
-/// `namespace_uri AS namespace_name`
+/// `namespace_uri AS namespace_name`, or `DEFAULT namespace_uri`
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct XmlNamespaceDefinition {
     /// The namespace URI (a text expression).
     pub uri: Expr,
-    /// The alias for the namespace (a simple identifier).
-    pub name: Ident,
+    /// The prefix the namespace is bound to; `None` for the `DEFAULT`
+    /// namespace, which unprefixed names are in.
+    pub name: Option<Ident>,
 }
 
 impl fmt::Display for XmlNamespaceDefinition {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} AS {}", self.uri, self.name)
+        match &self.name {
+            Some(name) => write!(f, "{} AS {name}", self.uri),
+            None => write!(f, "DEFAULT {}", self.uri),
+        }
     }
 }
 

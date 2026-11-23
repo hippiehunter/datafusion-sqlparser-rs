@@ -27,12 +27,13 @@ use crate::postgres_compat::common::*;
 use sqlparser::ast::{
     ArgMode, AtomicBlock, BeginEndStatements, ConditionalStatements, CreateFunctionBody,
     CursorScrollOption, DataType, DiagnosticsItem, Expr, ForLoopVariant, FunctionBehavior,
-    FunctionCalledOnNull, FunctionParallel, GetDiagnosticsKind, OpenFor, PlBlock,
-    PlSqlDeclaration, PlStatementInto, ProcedureBody, RoutineAttribute, SetExpr, SqlPsmDataType,
-    Statement,
+    FunctionCalledOnNull, FunctionParallel, GetDiagnosticsKind, Ident, OpenFor, PlBlock,
+    PlCompileOption, PlSqlDeclaration, PlStatementInto, PlVariableConflict, ProcedureBody,
+    RoutineAttribute, SetExpr, SqlPsmDataType, Statement,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::Location;
 
 // =============================================================================
 // Helpers
@@ -1561,5 +1562,207 @@ fn test_perform_rejects_unconsumed_query_tokens() {
             Parser::parse_sql(&PostgreSqlDialect {}, &sql).is_err(),
             "accepted: {sql}"
         );
+    }
+}
+
+// =============================================================================
+// Compile options
+// =============================================================================
+
+/// The `#` compile options a body writes before its outermost block, kept
+/// typed in written order; the last of a kind wins (PostgreSQL 18,
+/// astrm/ora/LANE_PB5/01_block_options 1-5, 13, 16, 17, 22).
+#[test]
+fn test_compile_options_before_the_outermost_block() {
+    let body_block = |source: &str| {
+        let statement = round_trip(&format!(
+            "CREATE FUNCTION f(x INT) RETURNS INT LANGUAGE plpgsql AS $${source}$$"
+        ));
+        match extract_create_function(&statement).function_body.clone() {
+            Some(CreateFunctionBody::PlBlock(block)) => block,
+            other => panic!("expected a PL/pgSQL block body, got {other:?}"),
+        }
+    };
+
+    let block = body_block("\n#variable_conflict use_column\nDECLARE r int;\nBEGIN RETURN x; END ");
+    assert_eq!(
+        block.options,
+        [PlCompileOption::VariableConflict(PlVariableConflict::UseColumn)]
+    );
+    assert_eq!(block.variable_conflict(), Some(PlVariableConflict::UseColumn));
+    assert_eq!(block.block.declarations.len(), 1);
+
+    let block = body_block(
+        "\n# VARIABLE_CONFLICT USE_VARIABLE\n#print_strict_params on\n\
+         #variable_conflict use_column\n#option dump\n<<lbl>>\nBEGIN RETURN 1; END ",
+    );
+    assert_eq!(
+        block.options,
+        [
+            PlCompileOption::VariableConflict(PlVariableConflict::UseVariable),
+            PlCompileOption::PrintStrictParams(true),
+            PlCompileOption::VariableConflict(PlVariableConflict::UseColumn),
+            PlCompileOption::Dump,
+        ]
+    );
+    assert_eq!(block.variable_conflict(), Some(PlVariableConflict::UseColumn));
+    assert_eq!(block.print_strict_params(), Some(true));
+    assert_eq!(
+        block.block.label.as_ref().map(|label| label.value.as_str()),
+        Some("lbl")
+    );
+    assert_eq!(
+        block
+            .options
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        [
+            "#variable_conflict use_variable",
+            "#print_strict_params on",
+            "#variable_conflict use_column",
+            "#option dump",
+        ]
+    );
+
+    for (source, expected) in [
+        ("#print_strict_params \"on\" BEGIN RETURN 1; END", Some(true)),
+        ("#print_strict_params OFF BEGIN RETURN 1; END", Some(false)),
+        ("BEGIN RETURN 1; END", None),
+    ] {
+        assert_eq!(body_block(source).print_strict_params(), expected, "{source}");
+    }
+    assert_eq!(
+        body_block("\n-- c\n  /* d */ #variable_conflict error\nBEGIN RETURN 1; END ")
+            .variable_conflict(),
+        Some(PlVariableConflict::Error)
+    );
+    assert_eq!(
+        body_block("\n#variable_conflict\nuse_column\nBEGIN RETURN 1; END ").variable_conflict(),
+        Some(PlVariableConflict::UseColumn)
+    );
+    assert!(body_block("BEGIN RETURN 1; END").options.is_empty());
+
+    match round_trip("DO $$#variable_conflict use_column\nBEGIN NULL; END$$") {
+        Statement::Do(statement) => match statement.body {
+            sqlparser::ast::DoBody::Block(block) => assert_eq!(
+                block.variable_conflict(),
+                Some(PlVariableConflict::UseColumn)
+            ),
+            other => panic!("expected a structured DO body, got {other:?}"),
+        },
+        other => panic!("expected Statement::Do, got {other:?}"),
+    }
+}
+
+/// A compile option anywhere but before the outermost block, an unknown
+/// option or value, and a quoted option name are refused at the token
+/// PostgreSQL 18 names, positioned in the body
+/// (astrm/ora/LANE_PB5/01_block_options 6-11, 15, 18, 20, 21, 23).
+#[test]
+fn test_compile_option_errors_are_positioned() {
+    for (source, line, column, message) in [
+        ("\n<<lbl>>\n#variable_conflict use_column\nBEGIN RETURN 1; END ", 3, 1, None),
+        ("\nDECLARE\n#variable_conflict use_column\nr int;\nBEGIN RETURN 1; END ", 3, 1, None),
+        ("\nBEGIN\n#variable_conflict use_column\nRETURN 1; END ", 3, 1, None),
+        ("\n#foo bar\nBEGIN RETURN 1; END ", 2, 2, Some("syntax error at or near \"foo\"")),
+        (
+            "\n#variable_conflict maybe\nBEGIN RETURN 1; END ",
+            2,
+            20,
+            Some("syntax error at or near \"maybe\""),
+        ),
+        (
+            "\n#print_strict_params maybe\nBEGIN RETURN 1; END ",
+            2,
+            22,
+            Some("unrecognized print_strict_params option maybe"),
+        ),
+        (
+            "\n#print_strict_params true\nBEGIN RETURN 1; END ",
+            2,
+            22,
+            Some("unrecognized print_strict_params option true"),
+        ),
+        ("\n#option foo\nBEGIN RETURN 1; END ", 2, 9, Some("syntax error at or near \"foo\"")),
+        (" #variable_conflict use_column; BEGIN RETURN 1; END ", 1, 31, None),
+        ("\n#\nBEGIN RETURN 1; END ", 3, 1, Some("syntax error at or near \"BEGIN\"")),
+        (
+            "\n#\"variable_conflict\" use_column\nBEGIN RETURN 1; END ",
+            2,
+            2,
+            Some("syntax error at or near \"\"variable_conflict\"\""),
+        ),
+    ] {
+        let sql = format!("CREATE FUNCTION f() RETURNS INT LANGUAGE plpgsql AS $${source}$$");
+        let error = Parser::parse_sql(&PostgreSqlDialect {}, &sql).expect_err(&sql);
+        assert_eq!(error.location(), Some(Location::new(line, column)), "{sql}: {error}");
+        if let Some(message) = message {
+            assert!(error.to_string().contains(message), "{sql}: {error}");
+        }
+    }
+}
+
+// =============================================================================
+// FETCH INTO
+// =============================================================================
+
+/// `FETCH ... INTO` stores in a list of targets, each a name or a qualified
+/// one, as `SELECT ... INTO` does; `STRICT`, an element and an empty list
+/// item are refused (astrm/ora/LANE_PB5/02_fetch_into 1-5).
+#[test]
+fn test_fetch_into_a_target_list() {
+    let function = |sql: &str| {
+        format!(
+            "CREATE FUNCTION f() RETURNS VOID LANGUAGE plpgsql AS $$ \
+             DECLARE c refcursor; a int; b text; r record; \
+             BEGIN {sql}; END $$"
+        )
+    };
+    let block = function_block(&function("FETCH c INTO a, b; FETCH NEXT FROM c INTO lbl.a, r.f"));
+    let into = |index: usize| match &block.statements[index] {
+        Statement::Fetch {
+            into: Some(into), ..
+        } => into.clone(),
+        other => panic!("expected FETCH ... INTO at {index}, got {other:?}"),
+    };
+    let first = into(0);
+    assert!(!first.strict && !first.bulk_collect);
+    assert_eq!(
+        first.targets,
+        [
+            Expr::Identifier(Ident::new("a")),
+            Expr::Identifier(Ident::new("b")),
+        ]
+    );
+    assert_eq!(
+        into(1).targets,
+        [
+            Expr::CompoundIdentifier(vec![Ident::new("lbl"), Ident::new("a")]),
+            Expr::CompoundIdentifier(vec![Ident::new("r"), Ident::new("f")]),
+        ]
+    );
+    assert_eq!(
+        block.statements[1].to_string(),
+        "FETCH NEXT FROM c INTO lbl.a, r.f"
+    );
+
+    for (sql, column, message) in [
+        (
+            "CREATE FUNCTION f() RETURNS VOID LANGUAGE plpgsql AS $$BEGIN FETCH c INTO STRICT a; END$$",
+            20,
+            Some("syntax error at or near \"STRICT\""),
+        ),
+        (
+            "CREATE FUNCTION f() RETURNS VOID LANGUAGE plpgsql AS $$BEGIN FETCH c INTO a, ; END$$",
+            23,
+            None,
+        ),
+    ] {
+        let error = Parser::parse_sql(&PostgreSqlDialect {}, sql).expect_err(sql);
+        assert_eq!(error.location(), Some(Location::new(1, column)), "{sql}: {error}");
+        if let Some(message) = message {
+            assert!(error.to_string().contains(message), "{sql}: {error}");
+        }
     }
 }

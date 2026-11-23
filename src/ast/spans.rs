@@ -1381,6 +1381,20 @@ impl Spanned for AlterTableOperation {
                 parenthesized: _,
             } => union_spans(columns.iter().map(Spanned::span)),
             AlterTableOperation::OracleDefaultCollation { collation } => collation.span,
+            AlterTableOperation::OracleDropColumns(drop) => {
+                union_spans(drop.columns.iter().map(|column| column.span))
+            }
+            AlterTableOperation::OracleSetUnusedColumns(unused) => {
+                union_spans(unused.columns.iter().map(|column| column.span))
+            }
+            AlterTableOperation::OracleDropUnusedColumns { .. } => Span::empty(),
+            AlterTableOperation::OracleModifyConstraint(modify) => match &modify.target {
+                crate::ast::OracleConstraintTarget::Named(name) => name.span,
+                crate::ast::OracleConstraintTarget::PrimaryKey => Span::empty(),
+                crate::ast::OracleConstraintTarget::Unique(columns) => {
+                    union_spans(columns.iter().map(|column| column.span))
+                }
+            },
             AlterTableOperation::DisableRowLevelSecurity => Span::empty(),
             AlterTableOperation::DisableRule { name } => name.span,
             AlterTableOperation::DisableTrigger { name } => name.span,

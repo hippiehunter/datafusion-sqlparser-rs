@@ -82,7 +82,9 @@ pub use self::ddl::{
     IdentityPropertyOrder, IndexColumn, IndexOption, IndexType, KeyOrIndexDisplay,
     NullsDistinctOption, OperatorArgTypes, OperatorClassItem, OperatorPurpose,
     OracleCreateMaterializedViewOptions, OracleCreateViewOptions, OracleMaterializedViewBuild,
-    OracleModifyColumn, OracleObjectView, OraclePartitionBound, OraclePartitionDefinition,
+    OracleConstraintIndexAction, OracleConstraintState, OracleConstraintTarget,
+    OracleDropColumnOption, OracleDropColumns, OracleModifyColumn, OracleModifyConstraint,
+    OracleObjectView, OraclePartitionBound, OraclePartitionDefinition, OracleSetUnusedColumns,
     OracleViewConstraint, Owner,
     Partition, PartitionByClause, PartitionKeyDef, PartitionKeyExpr, PartitionStrategy,
     ProcedureParam, ReferentialAction, RenameTableNameKind, ReplicaIdentity, SplitPartitionTarget,
@@ -4872,9 +4874,15 @@ pub enum PlSqlForAllBounds {
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub struct PlSqlExecuteImmediate {
     pub sql: Expr,
+    /// `BULK COLLECT` before the `INTO` of whichever of `into` and
+    /// `returning_into` the statement has; Oracle takes at most one of them.
     pub bulk_collect: bool,
+    /// `[BULK COLLECT] INTO targets`, a query's row or rows.
     pub into: Vec<Expr>,
+    /// The bind arguments, each with its written mode (`IN` when none).
     pub using: Vec<PlSqlUsingArgument>,
+    /// `{RETURNING | RETURN} [BULK COLLECT] INTO targets`, a DML statement's
+    /// `RETURNING` values; written only after `USING` or alone.
     pub returning_into: Vec<Expr>,
 }
 
@@ -5723,11 +5731,9 @@ impl fmt::Display for PlSqlForAllBounds {
 impl fmt::Display for PlSqlExecuteImmediate {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "EXECUTE IMMEDIATE {}", self.sql)?;
-        if self.bulk_collect {
-            write!(f, " BULK COLLECT")?;
-        }
+        let bulk_collect = if self.bulk_collect { " BULK COLLECT" } else { "" };
         if !self.into.is_empty() {
-            write!(f, " INTO {}", display_comma_separated(&self.into))?;
+            write!(f, "{bulk_collect} INTO {}", display_comma_separated(&self.into))?;
         }
         if !self.using.is_empty() {
             write!(f, " USING {}", display_comma_separated(&self.using))?;
@@ -5735,7 +5741,7 @@ impl fmt::Display for PlSqlExecuteImmediate {
         if !self.returning_into.is_empty() {
             write!(
                 f,
-                " RETURNING INTO {}",
+                " RETURNING{bulk_collect} INTO {}",
                 display_comma_separated(&self.returning_into)
             )?;
         }
@@ -6273,6 +6279,9 @@ pub struct PlBlock {
     /// The value of the string constant: for a dollar-quoted body, the exact
     /// text between its delimiters.
     pub source: String,
+    /// The compile options written before the block, in written order. A
+    /// later option of a kind overrides an earlier one.
+    pub options: Vec<PlCompileOption>,
     /// `source` parsed as a block.
     pub block: BeginEndStatements,
 }
@@ -6280,6 +6289,80 @@ pub struct PlBlock {
 impl fmt::Display for PlBlock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", DollarQuoted(&self.source))
+    }
+}
+
+impl PlBlock {
+    /// The `#variable_conflict` the body sets, the last one written.
+    pub fn variable_conflict(&self) -> Option<PlVariableConflict> {
+        self.options.iter().rev().find_map(|option| match option {
+            PlCompileOption::VariableConflict(conflict) => Some(*conflict),
+            _ => None,
+        })
+    }
+
+    /// The `#print_strict_params` the body sets, the last one written.
+    pub fn print_strict_params(&self) -> Option<bool> {
+        self.options.iter().rev().find_map(|option| match option {
+            PlCompileOption::PrintStrictParams(on) => Some(*on),
+            _ => None,
+        })
+    }
+}
+
+/// A PL/pgSQL compile option, written before a body's outermost block
+/// (before its label, if any): `#variable_conflict`, `#print_strict_params`
+/// or `#option dump`. PostgreSQL accepts them nowhere else.
+///
+/// <https://www.postgresql.org/docs/current/plpgsql-implementation.html#PLPGSQL-VAR-SUBST>
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum PlCompileOption {
+    /// `#variable_conflict error | use_variable | use_column`.
+    VariableConflict(PlVariableConflict),
+    /// `#print_strict_params on | off`: whether a `STRICT` failure reports
+    /// the query's parameters.
+    PrintStrictParams(bool),
+    /// `#option dump`: print the compiled body to the server log.
+    Dump,
+}
+
+impl fmt::Display for PlCompileOption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PlCompileOption::VariableConflict(conflict) => {
+                write!(f, "#variable_conflict {conflict}")
+            }
+            PlCompileOption::PrintStrictParams(on) => {
+                write!(f, "#print_strict_params {}", if *on { "on" } else { "off" })
+            }
+            PlCompileOption::Dump => f.write_str("#option dump"),
+        }
+    }
+}
+
+/// How a PL/pgSQL body reads a name that both a variable and a column of a
+/// statement's tables answer to.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum PlVariableConflict {
+    /// The name is ambiguous, an error.
+    Error,
+    /// The name is the variable.
+    UseVariable,
+    /// The name is the column.
+    UseColumn,
+}
+
+impl fmt::Display for PlVariableConflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            PlVariableConflict::Error => "error",
+            PlVariableConflict::UseVariable => "use_variable",
+            PlVariableConflict::UseColumn => "use_column",
+        })
     }
 }
 
@@ -8219,8 +8302,9 @@ pub enum Statement {
         direction: FetchDirection,
         /// Optional position - when None, defaults to NEXT
         position: Option<FetchPosition>,
-        /// Optional, It's possible to fetch rows form cursor to the table
-        into: Option<ObjectName>,
+        /// The targets a PL/pgSQL `FETCH ... INTO a, b` stores the row in,
+        /// read as a `SELECT ... INTO` reads them, without `STRICT`.
+        into: Option<PlIntoTargets>,
     },
     /// ```sql
     /// MOVE
@@ -11947,7 +12031,7 @@ impl fmt::Display for Statement {
                 write!(f, " {name}")?;
 
                 if let Some(into) = into {
-                    write!(f, " INTO {into}")?;
+                    write!(f, " {into}")?;
                 }
 
                 Ok(())
@@ -16711,7 +16795,11 @@ pub struct ImportForeignSchemaStatement {
     pub token: AttachedToken,
     pub remote_schema: Ident,
     pub limit_type: Option<ImportForeignSchemaLimitType>,
-    pub tables: Vec<Ident>,
+    /// The `LIMIT TO` or `EXCEPT` names, each a relation name of up to three
+    /// parts. PostgreSQL compares only the last part with the remote
+    /// relations; the qualifiers, and an `ONLY` or `*` written with a name,
+    /// do not change what is imported.
+    pub tables: Vec<ObjectName>,
     pub server: ObjectName,
     pub local_schema: Ident,
     pub options: Option<Vec<CreateServerOption>>,

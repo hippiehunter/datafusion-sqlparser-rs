@@ -10591,3 +10591,76 @@ fn parse_interval_literal_needs_a_string_constant() {
         );
     }
 }
+
+/// XMLTABLE keeps a PASSING mechanism written before or after its
+/// argument, a DEFAULT namespace (which the planner refuses, FACTS_BATCH2_PG
+/// F-23 3), and column options in any order, each at most once; COLUMNS is
+/// required.
+#[test]
+fn parse_xmltable_passing_namespaces_and_column_options() {
+    let xml_table = |sql: &str| match pg().verified_only_select(sql).from[0].relation.clone() {
+        TableFactor::XmlTable {
+            namespaces,
+            passing,
+            columns,
+            returning_sequence_by_ref,
+            ..
+        } => {
+            assert!(!returning_sequence_by_ref);
+            (namespaces, passing, columns)
+        }
+        other => panic!("expected XMLTABLE, got {other:?}"),
+    };
+
+    let (_, passing, _) = xml_table(
+        "SELECT * FROM XMLTABLE('/r/i' PASSING BY REF doc BY VALUE COLUMNS v INT PATH '.')",
+    );
+    assert_eq!(passing.arguments[0].mechanism, Some(XmlPassingMechanism::ByRef));
+    assert_eq!(
+        passing.arguments[0].trailing_mechanism,
+        Some(XmlPassingMechanism::ByValue)
+    );
+    let (_, passing, _) = xml_table("SELECT * FROM XMLTABLE('/r/i' PASSING doc COLUMNS v INT)");
+    assert_eq!(
+        (&passing.arguments[0].mechanism, &passing.arguments[0].trailing_mechanism),
+        (&None, &None)
+    );
+
+    let (namespaces, _, _) = xml_table(
+        "SELECT * FROM XMLTABLE(XMLNAMESPACES(DEFAULT 'http://e.com/ns', 'http://x' AS x), '/r' PASSING doc COLUMNS v INT)",
+    );
+    assert_eq!(namespaces[0].name, None);
+    assert_eq!(namespaces[1].name, Some(Ident::new("x")));
+
+    for (sql, canonical) in [
+        (
+            "SELECT * FROM XMLTABLE('/r' PASSING doc COLUMNS name TEXT NOT NULL DEFAULT 'none' PATH 'n')",
+            "SELECT * FROM XMLTABLE('/r' PASSING doc COLUMNS name TEXT PATH 'n' DEFAULT 'none' NOT NULL)",
+        ),
+        (
+            "SELECT * FROM XMLTABLE('/r' PASSING doc COLUMNS x TEXT NULL DEFAULT 'a')",
+            "SELECT * FROM XMLTABLE('/r' PASSING doc COLUMNS x TEXT DEFAULT 'a')",
+        ),
+    ] {
+        pg().one_statement_parses_to(sql, canonical);
+    }
+
+    let column = "SELECT * FROM XMLTABLE('/r' PASSING doc COLUMNS a TEXT ";
+    for (options, message, column_number) in [
+        ("PATH 'x' PATH 'y'", "only one PATH value per column is allowed", 65),
+        ("DEFAULT 1 DEFAULT 2", "only one DEFAULT value is allowed", 66),
+        (
+            "NULL NOT NULL",
+            "conflicting or redundant NULL / NOT NULL declarations for column \"a\"",
+            61,
+        ),
+    ] {
+        let sql = format!("{column}{options})");
+        let error = pg().parse_sql_statements(&sql).expect_err(&sql);
+        assert!(error.to_string().contains(message), "{sql}: {error}");
+        assert_eq!(error.location(), Some(Location::new(1, column_number)), "{sql}");
+    }
+    assert!(pg()
+        .parse_sql_statements("SELECT * FROM XMLTABLE('/r' PASSING doc)")
+        .is_err());
+}

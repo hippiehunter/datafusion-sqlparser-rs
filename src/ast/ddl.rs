@@ -280,6 +280,23 @@ pub enum AlterTableOperation {
     /// Oracle `DEFAULT COLLATION <name>`: the collation the table's character
     /// columns added from now on take.
     OracleDefaultCollation { collation: Ident },
+    /// Oracle `DROP COLUMN c` or `DROP (c [, c]...)`. A parenthesized list is
+    /// one operation: Oracle drops its columns together or not at all.
+    OracleDropColumns(OracleDropColumns),
+    /// Oracle `SET UNUSED COLUMN c` or `SET UNUSED (c [, c]...)`: the
+    /// columns disappear from the table at once, their storage reclaimed by
+    /// a later `DROP UNUSED COLUMNS`.
+    OracleSetUnusedColumns(OracleSetUnusedColumns),
+    /// Oracle `DROP UNUSED COLUMNS [CHECKPOINT n]`, or `DROP COLUMNS CONTINUE
+    /// [CHECKPOINT n]` (`continue_interrupted`), which finishes a column drop
+    /// that was interrupted.
+    OracleDropUnusedColumns {
+        continue_interrupted: bool,
+        checkpoint: Option<u64>,
+    },
+    /// Oracle `MODIFY {CONSTRAINT c | PRIMARY KEY | UNIQUE (c, ...)}
+    /// <state> [CASCADE] [{KEEP | DROP} INDEX]`.
+    OracleModifyConstraint(OracleModifyConstraint),
     /// `RENAME CONSTRAINT <old_constraint_name> TO <new_constraint_name>`
     ///
     /// Note: this is a PostgreSQL-specific operation.
@@ -799,6 +816,23 @@ impl fmt::Display for AlterTableOperation {
             AlterTableOperation::OracleDefaultCollation { collation } => {
                 write!(f, "DEFAULT COLLATION {collation}")
             }
+            AlterTableOperation::OracleDropColumns(drop) => drop.fmt(f),
+            AlterTableOperation::OracleSetUnusedColumns(unused) => unused.fmt(f),
+            AlterTableOperation::OracleDropUnusedColumns {
+                continue_interrupted,
+                checkpoint,
+            } => {
+                f.write_str(if *continue_interrupted {
+                    "DROP COLUMNS CONTINUE"
+                } else {
+                    "DROP UNUSED COLUMNS"
+                })?;
+                if let Some(checkpoint) = checkpoint {
+                    write!(f, " CHECKPOINT {checkpoint}")?;
+                }
+                Ok(())
+            }
+            AlterTableOperation::OracleModifyConstraint(modify) => modify.fmt(f),
             AlterTableOperation::RenameConstraint { old_name, new_name } => {
                 write!(f, "RENAME CONSTRAINT {old_name} TO {new_name}")
             }
@@ -1552,6 +1586,201 @@ impl fmt::Display for OracleModifyColumn {
             write!(f, " {option}")?;
         }
         Ok(())
+    }
+}
+
+/// The columns an Oracle `DROP` or `SET UNUSED` names: `COLUMN c`, or a
+/// parenthesized list.
+fn fmt_oracle_column_list(
+    f: &mut fmt::Formatter,
+    columns: &[Ident],
+    parenthesized: bool,
+) -> fmt::Result {
+    if parenthesized {
+        write!(f, "({})", display_comma_separated(columns))
+    } else {
+        write!(f, "COLUMN {}", display_comma_separated(columns))
+    }
+}
+
+/// An option of an Oracle `DROP` or `SET UNUSED` of columns, each written at
+/// most once, in any order.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum OracleDropColumnOption {
+    /// `CASCADE CONSTRAINTS`: drop the multi-column constraints and the
+    /// referential constraints that name the columns.
+    CascadeConstraints,
+    /// `INVALIDATE`: invalidate the dependent objects.
+    Invalidate,
+}
+
+impl fmt::Display for OracleDropColumnOption {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            OracleDropColumnOption::CascadeConstraints => "CASCADE CONSTRAINTS",
+            OracleDropColumnOption::Invalidate => "INVALIDATE",
+        })
+    }
+}
+
+/// Oracle `DROP {COLUMN c | (c [, c]...)} [{CASCADE CONSTRAINTS |
+/// INVALIDATE}...] [CHECKPOINT n]`.
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub struct OracleDropColumns {
+    /// One column for `DROP COLUMN c`, one or more for `DROP (c, ...)`.
+    pub columns: Vec<Ident>,
+    /// `DROP (c, ...)` rather than `DROP COLUMN c`.
+    pub parenthesized: bool,
+    /// The options in written order.
+    pub options: Vec<OracleDropColumnOption>,
+    /// `CHECKPOINT n`, a positive row count.
+    pub checkpoint: Option<u64>,
+}
+
+impl fmt::Display for OracleDropColumns {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("DROP ")?;
+        fmt_oracle_column_list(f, &self.columns, self.parenthesized)?;
+        for option in &self.options {
+            write!(f, " {option}")?;
+        }
+        if let Some(checkpoint) = self.checkpoint {
+            write!(f, " CHECKPOINT {checkpoint}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Oracle `SET UNUSED {COLUMN c | (c [, c]...)} [{CASCADE CONSTRAINTS |
+/// INVALIDATE}...] [ONLINE]`.
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub struct OracleSetUnusedColumns {
+    /// One column for `SET UNUSED COLUMN c`, one or more for `SET UNUSED
+    /// (c, ...)`.
+    pub columns: Vec<Ident>,
+    /// `SET UNUSED (c, ...)` rather than `SET UNUSED COLUMN c`.
+    pub parenthesized: bool,
+    /// The options in written order.
+    pub options: Vec<OracleDropColumnOption>,
+    /// `ONLINE`, which Oracle refuses after `CASCADE CONSTRAINTS`.
+    pub online: bool,
+}
+
+impl fmt::Display for OracleSetUnusedColumns {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("SET UNUSED ")?;
+        fmt_oracle_column_list(f, &self.columns, self.parenthesized)?;
+        for option in &self.options {
+            write!(f, " {option}")?;
+        }
+        if self.online {
+            f.write_str(" ONLINE")?;
+        }
+        Ok(())
+    }
+}
+
+/// The constraint an Oracle `MODIFY` of a constraint's state names.
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum OracleConstraintTarget {
+    /// `CONSTRAINT name`.
+    Named(Ident),
+    /// `PRIMARY KEY`: the table's primary key.
+    PrimaryKey,
+    /// `UNIQUE (c, ...)`: the unique key on exactly these columns.
+    Unique(Vec<Ident>),
+}
+
+impl fmt::Display for OracleConstraintTarget {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            OracleConstraintTarget::Named(name) => write!(f, "CONSTRAINT {name}"),
+            OracleConstraintTarget::PrimaryKey => f.write_str("PRIMARY KEY"),
+            OracleConstraintTarget::Unique(columns) => {
+                write!(f, "UNIQUE ({})", display_comma_separated(columns))
+            }
+        }
+    }
+}
+
+/// An Oracle constraint state a `MODIFY` sets, in Oracle's order:
+/// `[INITIALLY {IMMEDIATE | DEFERRED}] [RELY | NORELY] [ENABLE | DISABLE]
+/// [VALIDATE | NOVALIDATE]`, at least one of them. Each `None` leaves that
+/// property as it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub struct OracleConstraintState {
+    pub initially: Option<DeferrableInitial>,
+    /// `RELY` (true) or `NORELY` (false).
+    pub rely: Option<bool>,
+    /// `ENABLE` (true) or `DISABLE` (false).
+    pub enable: Option<bool>,
+    /// `VALIDATE` (true) or `NOVALIDATE` (false).
+    pub validate: Option<bool>,
+}
+
+impl fmt::Display for OracleConstraintState {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let words = [
+            self.initially.map(|initially| match initially {
+                DeferrableInitial::Immediate => "INITIALLY IMMEDIATE",
+                DeferrableInitial::Deferred => "INITIALLY DEFERRED",
+            }),
+            self.rely.map(|rely| if rely { "RELY" } else { "NORELY" }),
+            self.enable
+                .map(|enable| if enable { "ENABLE" } else { "DISABLE" }),
+            self.validate
+                .map(|validate| if validate { "VALIDATE" } else { "NOVALIDATE" }),
+        ];
+        let words = words.into_iter().flatten().collect::<Vec<_>>();
+        write!(f, "{}", display_separated(&words, " "))
+    }
+}
+
+/// What a disabled Oracle unique or primary key does with its index.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum OracleConstraintIndexAction {
+    /// `KEEP INDEX`.
+    Keep,
+    /// `DROP INDEX`.
+    Drop,
+}
+
+/// Oracle `MODIFY {CONSTRAINT c | PRIMARY KEY | UNIQUE (c, ...)} <state>`,
+/// with `[CASCADE] [{KEEP | DROP} INDEX]` after a `DISABLE`.
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub struct OracleModifyConstraint {
+    pub target: OracleConstraintTarget,
+    pub state: OracleConstraintState,
+    /// `CASCADE`: disable the constraints that depend on this one.
+    pub cascade: bool,
+    pub index: Option<OracleConstraintIndexAction>,
+}
+
+impl fmt::Display for OracleModifyConstraint {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "MODIFY {} {}", self.target, self.state)?;
+        if self.cascade {
+            f.write_str(" CASCADE")?;
+        }
+        match self.index {
+            Some(OracleConstraintIndexAction::Keep) => f.write_str(" KEEP INDEX"),
+            Some(OracleConstraintIndexAction::Drop) => f.write_str(" DROP INDEX"),
+            None => Ok(()),
+        }
     }
 }
 

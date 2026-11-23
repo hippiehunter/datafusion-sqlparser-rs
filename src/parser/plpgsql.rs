@@ -170,7 +170,7 @@ impl Parser<'_> {
     /// element and in a field of one (`c(5)`, `c(i).f`, `r.c(i)`), the same
     /// targets an assignment writes, read as the expression parser reads
     /// them; a bind (`:b`) is a target too.
-    fn parse_pl_into_target(&self) -> Result<Expr, ParserError> {
+    pub(super) fn parse_pl_into_target(&self) -> Result<Expr, ParserError> {
         if self.features.supports_plpgsql {
             let mut parts = vec![self.parse_identifier()?];
             while self.consume_token(&BorrowedToken::Period) {

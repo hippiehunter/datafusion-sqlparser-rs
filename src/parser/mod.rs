@@ -13187,7 +13187,7 @@ impl<'a> Parser<'a> {
     /// the statement is written in is the grammar of the SQL its body runs.
     fn parse_pl_block(&self, source: String) -> Result<PlBlock, ParserError> {
         let dialect = self.dialect;
-        let block = {
+        let (options, block) = {
             let tokens = Tokenizer::new(dialect, &source)
                 .with_bracket_quoted_identifiers(self.options.bracket_quoted_identifiers)
                 .tokenize_with_location()?;
@@ -13195,9 +13195,77 @@ impl<'a> Parser<'a> {
                 .with_options(self.options.clone())
                 .with_tokens_with_locations(tokens);
             let _procedural = parser.enter_procedural_body();
-            parser.parse_sql_psm_block()?
+            let options = parser.parse_pl_compile_options()?;
+            (options, parser.parse_sql_psm_block()?)
         };
-        Ok(PlBlock { source, block })
+        Ok(PlBlock {
+            source,
+            options,
+            block,
+        })
+    }
+
+    /// The PL/pgSQL compile options before a body's outermost block, each
+    /// `#` and its words (PostgreSQL 18, astrm/ora/LANE_PB5/01_block_options):
+    /// `#variable_conflict error | use_variable | use_column`,
+    /// `#print_strict_params on | off`, `#option dump`. The option names and
+    /// the `variable_conflict` and `dump` values are unquoted words in any
+    /// case; any other word or a quoted one is a syntax error at it. The
+    /// `print_strict_params` value is any word, folded unless quoted, that
+    /// must then be `on` or `off`.
+    fn parse_pl_compile_options(&self) -> Result<Vec<PlCompileOption>, ParserError> {
+        let mut options = Vec::new();
+        if !self.features.supports_plpgsql {
+            return Ok(options);
+        }
+        let unquoted_word = |token: &TokenWithSpan<'_>, expected: &str| {
+            matches!(&token.token, BorrowedToken::Word(word)
+                if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(expected))
+        };
+        while self.consume_token(&BorrowedToken::Sharp) {
+            let name = self.next_token();
+            let option = if unquoted_word(&name, "variable_conflict") {
+                let value = self.next_token();
+                PlCompileOption::VariableConflict(if unquoted_word(&value, "error") {
+                    PlVariableConflict::Error
+                } else if unquoted_word(&value, "use_variable") {
+                    PlVariableConflict::UseVariable
+                } else if unquoted_word(&value, "use_column") {
+                    PlVariableConflict::UseColumn
+                } else {
+                    return Err(Self::postgres_syntax_error(&value));
+                })
+            } else if unquoted_word(&name, "print_strict_params") {
+                let value = self.next_token();
+                let BorrowedToken::Word(word) = &value.token else {
+                    return Err(Self::postgres_syntax_error(&value));
+                };
+                let setting = match word.quote_style {
+                    Some(_) => word.value.to_string(),
+                    None => word.value.to_lowercase(),
+                };
+                PlCompileOption::PrintStrictParams(match setting.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => {
+                        return Err(ParserError::at(
+                            format!("unrecognized print_strict_params option {setting}"),
+                            value.span.start,
+                        ))
+                    }
+                })
+            } else if unquoted_word(&name, "option") {
+                let value = self.next_token();
+                if !unquoted_word(&value, "dump") {
+                    return Err(Self::postgres_syntax_error(&value));
+                }
+                PlCompileOption::Dump
+            } else {
+                return Err(Self::postgres_syntax_error(&name));
+            };
+            options.push(option);
+        }
+        Ok(options)
     }
 
     /// Parse a full SQL/PSM block structure
@@ -16896,13 +16964,14 @@ impl<'a> Parser<'a> {
 
         let name = self.parse_identifier()?;
 
+        // PL/pgSQL's FETCH INTO takes a list of targets without STRICT:
+        // `INTO STRICT a` is a syntax error at STRICT (astrm/ora/LANE_PB5/
+        // 02_fetch_into).
         let into = if self.parse_keyword(Keyword::INTO) {
-            let mut targets = self.parse_object_name(false)?;
-            while self.consume_token(&BorrowedToken::Comma) {
-                let next = self.parse_object_name(false)?;
-                targets.0.extend(next.0);
+            if self.features.supports_plpgsql && self.peek_keyword(Keyword::STRICT) {
+                return Err(Self::postgres_syntax_error(self.peek_token_ref()));
             }
-            Some(targets)
+            Some(self.parse_pl_into_targets(false)?)
         } else {
             None
         };
@@ -16920,7 +16989,7 @@ impl<'a> Parser<'a> {
         let cursor = self.parse_identifier()?;
         let bulk_collect = self.parse_keywords(&[Keyword::BULK, Keyword::COLLECT]);
         self.expect_keyword(Keyword::INTO)?;
-        let targets = self.parse_comma_separated(Parser::parse_expr)?;
+        let targets = self.parse_comma_separated(Parser::parse_pl_into_target)?;
         let limit = if self.parse_keyword(Keyword::LIMIT) {
             Some(self.parse_expr()?)
         } else {
@@ -16961,12 +17030,23 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    /// `EXECUTE IMMEDIATE sql` followed by one of Oracle's three clause
+    /// orders: `[BULK COLLECT] INTO targets [USING args]`, `USING args
+    /// [{RETURNING | RETURN} [BULK COLLECT] INTO targets]`, or `{RETURNING |
+    /// RETURN} [BULK COLLECT] INTO targets`. Any other order ends the
+    /// statement before the out-of-order clause, as Oracle refuses it there
+    /// (astrm/ora/LANE_PB5/04_oracle_dynamic 4, 5); a returning clause after
+    /// an INTO is PLS-00429 at the statement (3).
     fn parse_plsql_execute_immediate(&self) -> Result<Statement, ParserError> {
+        let execute_start = self.get_current_token().span.start;
         self.expect_keyword(Keyword::IMMEDIATE)?;
         let sql = self.parse_expr()?;
-        let bulk_collect = self.parse_keywords(&[Keyword::BULK, Keyword::COLLECT]);
-        let into = if self.parse_keyword(Keyword::INTO) {
-            self.parse_comma_separated(Parser::parse_expr)?
+        let mut bulk_collect = self.parse_keywords(&[Keyword::BULK, Keyword::COLLECT]);
+        let into = if bulk_collect || self.parse_keyword(Keyword::INTO) {
+            if bulk_collect {
+                self.expect_keyword(Keyword::INTO)?;
+            }
+            self.parse_comma_separated(Parser::parse_pl_into_target)?
         } else {
             vec![]
         };
@@ -16975,9 +17055,20 @@ impl<'a> Parser<'a> {
         } else {
             vec![]
         };
-        let returning_into = if self.parse_keyword(Keyword::RETURNING) {
+        let returning_into = if self.peek_one_of_keywords(&[Keyword::RETURNING, Keyword::RETURN])
+            .is_some()
+        {
+            if !into.is_empty() {
+                return Err(oracle_rejection(
+                    OracleErrorCode::Pls(429),
+                    "unsupported feature with RETURNING clause",
+                    execute_start,
+                ));
+            }
+            self.advance_token();
+            bulk_collect = self.parse_keywords(&[Keyword::BULK, Keyword::COLLECT]);
             self.expect_keyword(Keyword::INTO)?;
-            self.parse_comma_separated(Parser::parse_expr)?
+            self.parse_comma_separated(Parser::parse_pl_into_target)?
         } else {
             vec![]
         };
@@ -19352,6 +19443,205 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Whether the `n`th token ahead (0 is the next) is the unquoted keyword
+    /// `keyword`.
+    fn nth_token_is_keyword(&self, n: usize, keyword: Keyword) -> bool {
+        matches!(&self.peek_nth_token_ref(n).token, BorrowedToken::Word(word)
+            if word.quote_style.is_none() && word.keyword == keyword)
+    }
+
+    /// The Oracle column drop after `DROP` (astrm/ora/LANE_PB5/
+    /// 05_oracle_alter_forms, 06_oracle_unused_online): `UNUSED COLUMNS` or
+    /// `COLUMNS CONTINUE` with an optional checkpoint, or `COLUMN c` or `(c,
+    /// ...)` with its options and checkpoint.
+    fn parse_oracle_drop_columns(&self) -> Result<AlterTableOperation, ParserError> {
+        for (words, continue_interrupted) in [
+            ([Keyword::UNUSED, Keyword::COLUMNS], false),
+            ([Keyword::COLUMNS, Keyword::CONTINUE], true),
+        ] {
+            if self.parse_keywords(&words) {
+                return Ok(AlterTableOperation::OracleDropUnusedColumns {
+                    continue_interrupted,
+                    checkpoint: self.parse_oracle_checkpoint()?,
+                });
+            }
+        }
+        let (columns, parenthesized) = self.parse_oracle_column_list()?;
+        let options = self.parse_oracle_drop_column_options()?;
+        let checkpoint = self.parse_oracle_checkpoint()?;
+        Ok(AlterTableOperation::OracleDropColumns(OracleDropColumns {
+            columns,
+            parenthesized,
+            options,
+            checkpoint,
+        }))
+    }
+
+    /// The Oracle `SET UNUSED` of columns after `SET UNUSED`: `COLUMN c` or
+    /// `(c, ...)`, its options and `ONLINE`. `ONLINE` cannot follow `CASCADE
+    /// CONSTRAINTS`, and a checkpoint is ORA-12980 (06_oracle_unused_online
+    /// O2, 05 U3).
+    fn parse_oracle_set_unused_columns(&self) -> Result<AlterTableOperation, ParserError> {
+        let (columns, parenthesized) = self.parse_oracle_column_list()?;
+        let options = self.parse_oracle_drop_column_options()?;
+        let online = self.peek_keyword(Keyword::ONLINE);
+        if online {
+            if options.contains(&OracleDropColumnOption::CascadeConstraints) {
+                return Err(self.error_at_next("ONLINE cannot follow CASCADE CONSTRAINTS"));
+            }
+            self.advance_token();
+        }
+        if self.peek_keyword(Keyword::CHECKPOINT) {
+            return Err(oracle_rejection(
+                OracleErrorCode::Ora(12980),
+                "checkpoint option not allowed with SET UNUSED",
+                self.peek_token_ref().span.start,
+            ));
+        }
+        Ok(AlterTableOperation::OracleSetUnusedColumns(
+            OracleSetUnusedColumns {
+                columns,
+                parenthesized,
+                options,
+                online,
+            },
+        ))
+    }
+
+    /// The columns of an Oracle `DROP` or `SET UNUSED`: `COLUMN c`, one
+    /// column, or a parenthesized list of one or more.
+    fn parse_oracle_column_list(&self) -> Result<(Vec<Ident>, bool), ParserError> {
+        let parenthesized = self.consume_token(&BorrowedToken::LParen);
+        let columns = if parenthesized {
+            let columns = self.parse_comma_separated(Parser::parse_identifier)?;
+            self.expect_token(&BorrowedToken::RParen)?;
+            columns
+        } else {
+            self.expect_keyword_is(Keyword::COLUMN)?;
+            vec![self.parse_identifier()?]
+        };
+        for column in &columns {
+            self.refuse_oracle_reserved_name(column, OracleNamePosition::Column)?;
+        }
+        Ok((columns, parenthesized))
+    }
+
+    /// `{CASCADE CONSTRAINTS | INVALIDATE}...`, each at most once (ORA-12990
+    /// at a repeat's last word); `CASCADE` alone is ORA-02000 after it.
+    fn parse_oracle_drop_column_options(
+        &self,
+    ) -> Result<Vec<OracleDropColumnOption>, ParserError> {
+        let mut options = Vec::new();
+        loop {
+            let option = if self.parse_keyword(Keyword::INVALIDATE) {
+                OracleDropColumnOption::Invalidate
+            } else if self.parse_keyword(Keyword::CASCADE) {
+                if !self.parse_keyword(Keyword::CONSTRAINTS) {
+                    let location = if self.peek_token_ref().token == BorrowedToken::EOF {
+                        self.get_current_token().span.end
+                    } else {
+                        self.peek_token_ref().span.start
+                    };
+                    return Err(oracle_rejection(
+                        OracleErrorCode::Ora(2000),
+                        "missing CONSTRAINTS keyword",
+                        location,
+                    ));
+                }
+                OracleDropColumnOption::CascadeConstraints
+            } else {
+                return Ok(options);
+            };
+            if options.contains(&option) {
+                return Err(oracle_rejection(
+                    OracleErrorCode::Ora(12990),
+                    "duplicate option specified",
+                    self.get_current_token().span.start,
+                ));
+            }
+            options.push(option);
+        }
+    }
+
+    /// `CHECKPOINT n` of an Oracle column drop, `n` positive (ORA-12989 at
+    /// the number).
+    fn parse_oracle_checkpoint(&self) -> Result<Option<u64>, ParserError> {
+        if !self.parse_keyword(Keyword::CHECKPOINT) {
+            return Ok(None);
+        }
+        let checkpoint = self.parse_literal_uint()?;
+        if checkpoint == 0 {
+            return Err(oracle_rejection(
+                OracleErrorCode::Ora(12989),
+                "invalid value for checkpoint interval",
+                self.get_current_token().span.start,
+            ));
+        }
+        Ok(Some(checkpoint))
+    }
+
+    /// The Oracle constraint state change after `MODIFY`: the constraint,
+    /// then `[INITIALLY {IMMEDIATE | DEFERRED}] [RELY | NORELY] [ENABLE |
+    /// DISABLE] [VALIDATE | NOVALIDATE]` in that order, at least one, then
+    /// after a `DISABLE` `[CASCADE] [{KEEP | DROP} INDEX]` (astrm/ora/LANE_PB5/
+    /// 05_oracle_alter_forms C1-C13, 06_oracle_unused_online O9).
+    fn parse_oracle_modify_constraint(&self) -> Result<AlterTableOperation, ParserError> {
+        let target = if self.parse_keyword(Keyword::CONSTRAINT) {
+            OracleConstraintTarget::Named(self.parse_identifier()?)
+        } else if self.parse_keywords(&[Keyword::PRIMARY, Keyword::KEY]) {
+            OracleConstraintTarget::PrimaryKey
+        } else {
+            self.expect_keyword_is(Keyword::UNIQUE)?;
+            self.expect_token(&BorrowedToken::LParen)?;
+            let columns = self.parse_comma_separated(Parser::parse_identifier)?;
+            self.expect_token(&BorrowedToken::RParen)?;
+            OracleConstraintTarget::Unique(columns)
+        };
+        let mut state = OracleConstraintState::default();
+        if self.parse_keyword(Keyword::INITIALLY) {
+            state.initially = Some(
+                match self.expect_one_of_keywords(&[Keyword::IMMEDIATE, Keyword::DEFERRED])? {
+                    Keyword::IMMEDIATE => DeferrableInitial::Immediate,
+                    _ => DeferrableInitial::Deferred,
+                },
+            );
+        }
+        let either = |yes: Keyword, no: Keyword| {
+            if self.parse_keyword(yes) {
+                Some(true)
+            } else if self.parse_keyword(no) {
+                Some(false)
+            } else {
+                None
+            }
+        };
+        state.rely = either(Keyword::RELY, Keyword::NORELY);
+        state.enable = either(Keyword::ENABLE, Keyword::DISABLE);
+        state.validate = either(Keyword::VALIDATE, Keyword::NOVALIDATE);
+        if state == OracleConstraintState::default() {
+            return Err(self.error_at_next(
+                "a constraint state: INITIALLY, RELY, NORELY, ENABLE, DISABLE, VALIDATE or NOVALIDATE",
+            ));
+        }
+        let disabled = state.enable == Some(false);
+        let cascade = disabled && self.parse_keyword(Keyword::CASCADE);
+        let index = if disabled && self.parse_keywords(&[Keyword::KEEP, Keyword::INDEX]) {
+            Some(OracleConstraintIndexAction::Keep)
+        } else if disabled && self.parse_keywords(&[Keyword::DROP, Keyword::INDEX]) {
+            Some(OracleConstraintIndexAction::Drop)
+        } else {
+            None
+        };
+        Ok(AlterTableOperation::OracleModifyConstraint(
+            OracleModifyConstraint {
+                target,
+                state,
+                cascade,
+                index,
+            },
+        ))
+    }
+
     pub fn parse_alter_table_operation(&self) -> Result<AlterTableOperation, ParserError> {
         if dialect_of!(self is PostgreSqlDialect) {
             if let Some(operation) = self.parse_pg_alter_table_action()? {
@@ -19541,6 +19831,19 @@ impl<'a> Parser<'a> {
             } else {
                 return self.expected("ROW LEVEL SECURITY after FORCE", self.peek_token());
             }
+        } else if self.dialect.is::<OracleDialect>()
+            && self.peek_keyword(Keyword::DROP)
+            && (self.peek_nth_token_ref(1).token == BorrowedToken::LParen
+                || self.nth_token_is_keyword(1, Keyword::COLUMN)
+                || self.nth_token_is_keyword(1, Keyword::COLUMNS)
+                || self.nth_token_is_keyword(1, Keyword::UNUSED))
+        {
+            self.advance_token();
+            self.parse_oracle_drop_columns()?
+        } else if self.dialect.is::<OracleDialect>()
+            && self.parse_keywords(&[Keyword::SET, Keyword::UNUSED])
+        {
+            self.parse_oracle_set_unused_columns()?
         } else if self.parse_keyword(Keyword::DROP) {
             if self.parse_keywords(&[Keyword::IF, Keyword::EXISTS, Keyword::PARTITION]) {
                 self.expect_token(&BorrowedToken::LParen)?;
@@ -19637,6 +19940,15 @@ impl<'a> Parser<'a> {
             AlterTableOperation::OracleDefaultCollation {
                 collation: self.parse_identifier()?,
             }
+        } else if self.dialect.is::<OracleDialect>()
+            && self.peek_keyword(Keyword::MODIFY)
+            && (self.nth_token_is_keyword(1, Keyword::CONSTRAINT)
+                || self.nth_token_is_keyword(1, Keyword::UNIQUE)
+                || (self.nth_token_is_keyword(1, Keyword::PRIMARY)
+                    && self.nth_token_is_keyword(2, Keyword::KEY)))
+        {
+            self.advance_token();
+            self.parse_oracle_modify_constraint()?
         } else if self.parse_keyword(Keyword::MODIFY) {
             if self.dialect.is::<OracleDialect>() {
                 let parenthesized = self.consume_token(&BorrowedToken::LParen);
@@ -26308,8 +26620,22 @@ impl<'a> Parser<'a> {
         };
         let row_expression = self.parse_expr()?;
         let passing = self.parse_xml_passing_clause()?;
-        self.expect_keyword_is(Keyword::COLUMNS)?;
-        let columns = self.parse_comma_separated(Parser::parse_xml_table_column)?;
+        let returning_sequence_by_ref = self.dialect.is::<OracleDialect>()
+            && self.parse_keywords(&[
+                Keyword::RETURNING,
+                Keyword::SEQUENCE,
+                Keyword::BY,
+                Keyword::REF,
+            ]);
+        // OraDB's COLUMNS clause is optional (one COLUMN_VALUE column
+        // without it); PostgreSQL's is required.
+        let columns = if self.dialect.is::<OracleDialect>() && !self.peek_keyword(Keyword::COLUMNS)
+        {
+            vec![]
+        } else {
+            self.expect_keyword_is(Keyword::COLUMNS)?;
+            self.parse_comma_separated(Parser::parse_xml_table_column)?
+        };
         self.expect_token(&BorrowedToken::RParen)?;
         let alias = self.maybe_parse_table_alias()?;
         Ok(TableFactor::XmlTable {
@@ -26317,18 +26643,31 @@ impl<'a> Parser<'a> {
             namespaces,
             row_expression,
             passing,
+            returning_sequence_by_ref,
             columns,
             alias,
         })
     }
 
+    /// `uri AS name`, or `DEFAULT uri`, the default namespace.
     fn parse_xml_namespace_definition(&self) -> Result<XmlNamespaceDefinition, ParserError> {
+        if self.parse_keyword(Keyword::DEFAULT) {
+            return Ok(XmlNamespaceDefinition {
+                uri: self.parse_expr()?,
+                name: None,
+            });
+        }
         let uri = self.parse_expr()?;
         self.expect_keyword_is(Keyword::AS)?;
-        let name = self.parse_identifier()?;
+        let name = Some(self.parse_identifier()?);
         Ok(XmlNamespaceDefinition { uri, name })
     }
 
+    /// An XMLTABLE column: `name FOR ORDINALITY`, or `name type` and its
+    /// options in any order, each at most once: `PATH expr`, `DEFAULT expr`
+    /// (or the standard's `DEFAULT expr ON EMPTY` and `{NULL | DEFAULT expr}
+    /// ON ERROR`), and `NULL` or `NOT NULL`. A repeated option is refused
+    /// at its keyword with PostgreSQL's message.
     fn parse_xml_table_column(&self) -> Result<XmlTableColumn, ParserError> {
         let name = self.parse_identifier()?;
 
@@ -26341,37 +26680,54 @@ impl<'a> Parser<'a> {
             let mut default = None;
             let mut default_on_empty = None;
             let mut on_error = None;
+            let mut nullability: Option<bool> = None;
+            let conflicting_nullability = |start: Location| {
+                ParserError::at(
+                    format!(
+                        "conflicting or redundant NULL / NOT NULL declarations for column \"{}\"",
+                        name.value
+                    ),
+                    start,
+                )
+            };
 
-            if self.parse_keyword(Keyword::PATH) {
-                path = Some(self.parse_expr()?);
-            }
-
-            // Parse DEFAULT expr [ON EMPTY]
-            if self.parse_keyword(Keyword::DEFAULT) {
-                let default_expr = self.parse_expr()?;
-                if self.parse_keywords(&[Keyword::ON, Keyword::EMPTY]) {
-                    default_on_empty = Some(default_expr);
+            loop {
+                let start = self.peek_token_ref().span.start;
+                if self.parse_keyword(Keyword::PATH) {
+                    if path.is_some() {
+                        return Err(ParserError::at(
+                            "only one PATH value per column is allowed",
+                            start,
+                        ));
+                    }
+                    path = Some(self.parse_expr()?);
+                } else if self.parse_keyword(Keyword::DEFAULT) {
+                    let value = self.parse_expr()?;
+                    let slot_taken = if self.parse_keywords(&[Keyword::ON, Keyword::EMPTY]) {
+                        default_on_empty.replace(value).is_some()
+                    } else if self.parse_keywords(&[Keyword::ON, Keyword::ERROR]) {
+                        on_error.replace(XmlTableOnError::Value(value)).is_some()
+                    } else {
+                        default.replace(value).is_some()
+                    };
+                    if slot_taken {
+                        return Err(ParserError::at("only one DEFAULT value is allowed", start));
+                    }
+                } else if self.parse_keywords(&[Keyword::NULL, Keyword::ON, Keyword::ERROR]) {
+                    if on_error.replace(XmlTableOnError::Null).is_some() {
+                        return Err(ParserError::at("only one ON ERROR behavior is allowed", start));
+                    }
+                } else if self.parse_keywords(&[Keyword::NOT, Keyword::NULL]) {
+                    if nullability.replace(false).is_some() {
+                        return Err(conflicting_nullability(start));
+                    }
+                } else if self.parse_keyword(Keyword::NULL) {
+                    if nullability.replace(true).is_some() {
+                        return Err(conflicting_nullability(start));
+                    }
                 } else {
-                    default = Some(default_expr);
+                    break;
                 }
-            }
-
-            // Parse NULL ON ERROR or DEFAULT expr ON ERROR
-            if self.parse_keyword(Keyword::NULL) {
-                if self.parse_keywords(&[Keyword::ON, Keyword::ERROR]) {
-                    on_error = Some(XmlTableOnError::Null);
-                }
-            } else if self.parse_keyword(Keyword::DEFAULT) {
-                let error_expr = self.parse_expr()?;
-                if self.parse_keywords(&[Keyword::ON, Keyword::ERROR]) {
-                    on_error = Some(XmlTableOnError::Value(error_expr));
-                }
-            }
-
-            let not_null = self.parse_keywords(&[Keyword::NOT, Keyword::NULL]);
-            if !not_null && on_error.is_none() {
-                // NULL is the default but can be specified explicitly (if not already handled above)
-                let _ = self.parse_keyword(Keyword::NULL);
             }
 
             XmlTableColumnOption::NamedInfo {
@@ -26380,19 +26736,22 @@ impl<'a> Parser<'a> {
                 default,
                 default_on_empty,
                 on_error,
-                nullable: !not_null,
+                nullable: nullability.unwrap_or(true),
             }
         };
         Ok(XmlTableColumn { name, option })
     }
 
+    /// `PASSING argument, ...`, each `[BY {REF | VALUE}] expr [BY {REF |
+    /// VALUE}] [AS name]`: PostgreSQL writes the mechanism before or after
+    /// its one argument, OraDB `BY VALUE` before each.
     fn parse_xml_passing_clause(&self) -> Result<XmlPassingClause, ParserError> {
         let mut arguments = vec![];
         if self.parse_keyword(Keyword::PASSING) {
             loop {
-                let by_value =
-                    self.parse_keyword(Keyword::BY) && self.expect_keyword(Keyword::VALUE).is_ok();
+                let mechanism = self.parse_xml_passing_mechanism()?;
                 let expr = self.parse_expr()?;
+                let trailing_mechanism = self.parse_xml_passing_mechanism()?;
                 let alias = if self.parse_keyword(Keyword::AS) {
                     Some(self.parse_identifier()?)
                 } else {
@@ -26401,7 +26760,8 @@ impl<'a> Parser<'a> {
                 arguments.push(XmlPassingArgument {
                     expr,
                     alias,
-                    by_value,
+                    mechanism,
+                    trailing_mechanism,
                 });
                 if !self.consume_token(&BorrowedToken::Comma) {
                     break;
@@ -32564,12 +32924,12 @@ impl<'a> Parser<'a> {
 
         let (limit_type, tables) = if self.parse_keywords(&[Keyword::LIMIT, Keyword::TO]) {
             self.expect_token(&BorrowedToken::LParen)?;
-            let tables = self.parse_comma_separated(Parser::parse_identifier)?;
+            let tables = self.parse_comma_separated(Parser::parse_import_foreign_schema_table)?;
             self.expect_token(&BorrowedToken::RParen)?;
             (Some(ImportForeignSchemaLimitType::LimitTo), tables)
         } else if self.parse_keyword(Keyword::EXCEPT) {
             self.expect_token(&BorrowedToken::LParen)?;
-            let tables = self.parse_comma_separated(Parser::parse_identifier)?;
+            let tables = self.parse_comma_separated(Parser::parse_import_foreign_schema_table)?;
             self.expect_token(&BorrowedToken::RParen)?;
             (Some(ImportForeignSchemaLimitType::Except), tables)
         } else {
@@ -32594,6 +32954,44 @@ impl<'a> Parser<'a> {
                 options,
             },
         ))
+    }
+
+    /// A relation in the `LIMIT TO` or `EXCEPT` list of `IMPORT FOREIGN
+    /// SCHEMA`: PostgreSQL's `relation_expr`, `name`, `name *`, `ONLY name`
+    /// or `ONLY (name)`, a name of up to three parts (PostgreSQL 18,
+    /// astrm/ora/LANE_PB5/03_import_relation_expr). An import has no
+    /// inheritance to select, so the `ONLY` or `*` is read and not kept.
+    fn parse_import_foreign_schema_table(&self) -> Result<ObjectName, ParserError> {
+        if !self.parse_keyword(Keyword::ONLY) {
+            let name = self.parse_import_foreign_schema_table_name()?;
+            let _ = self.consume_token(&BorrowedToken::Mul);
+            return Ok(name);
+        }
+        if !self.consume_token(&BorrowedToken::LParen) {
+            return self.parse_import_foreign_schema_table_name();
+        }
+        let name = self.parse_import_foreign_schema_table_name()?;
+        self.expect_token(&BorrowedToken::RParen)?;
+        Ok(name)
+    }
+
+    /// The `[catalog.][schema.]name` of a relation in an `IMPORT FOREIGN
+    /// SCHEMA` list; more parts are PostgreSQL's `improper qualified name`
+    /// at the name.
+    fn parse_import_foreign_schema_table_name(&self) -> Result<ObjectName, ParserError> {
+        let start = self.peek_token_ref().span.start;
+        let mut parts = vec![ObjectNamePart::Identifier(self.parse_identifier()?)];
+        while self.consume_token(&BorrowedToken::Period) {
+            parts.push(ObjectNamePart::Identifier(self.parse_identifier()?));
+        }
+        let name = ObjectName(parts);
+        if name.0.len() > 3 {
+            return Err(ParserError::at(
+                format!("improper qualified name (too many dotted names): {name}"),
+                start,
+            ));
+        }
+        Ok(name)
     }
 
     /// Parse OPTIONS clause for SQL/MED statements: OPTIONS (key 'value', ...)
