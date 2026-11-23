@@ -849,6 +849,27 @@ impl HierarchicalPseudoColumn {
     }
 }
 
+/// The semantics a row pattern navigation or aggregate is evaluated with
+/// ([`Expr::RowPatternSemantics`]).
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum RowPatternSemantics {
+    /// `RUNNING`: over the rows of the match mapped so far.
+    Running,
+    /// `FINAL`: over every row of the complete match.
+    Final,
+}
+
+impl fmt::Display for RowPatternSemantics {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            RowPatternSemantics::Running => "RUNNING",
+            RowPatternSemantics::Final => "FINAL",
+        })
+    }
+}
+
 impl fmt::Display for HierarchicalPseudoColumn {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(match self {
@@ -1436,6 +1457,9 @@ pub enum Expr {
     /// `expr COLLATE collation`
     Collate {
         expr: Box<Expr>,
+        /// The `COLLATE` keyword, where PostgreSQL locates a refusal of the
+        /// clause (an operand type without collations, an unknown name).
+        collate_token: AttachedToken,
         collation: ObjectName,
     },
     /// Nested expression e.g. `(foo > bar)` or `(1)`
@@ -1635,6 +1659,17 @@ pub enum Expr {
     HierarchicalPseudoColumn {
         pseudocolumn: HierarchicalPseudoColumn,
         token: AttachedToken,
+    },
+    /// `RUNNING op` or `FINAL op` in a `MATCH_RECOGNIZE` clause's `DEFINE`
+    /// or `MEASURES`: the semantics a `FIRST`, `LAST` or aggregate call `op`
+    /// is evaluated with. The word is the prefix only before a call
+    /// (`RUNNING LAST(v)`); anywhere else it is an ordinary name. It binds
+    /// like unary minus: `FINAL LAST(v) * 2` is `(FINAL LAST(v)) * 2`.
+    RowPatternSemantics {
+        semantics: RowPatternSemantics,
+        expr: Box<Expr>,
+        /// The `RUNNING` or `FINAL` keyword, so the expression's span covers it.
+        semantics_token: AttachedToken,
     },
     /// Oracle's quantified comparison with an expression list:
     /// `expr op ANY | SOME | ALL (e1, e2, ...)`. The list has at least one
@@ -2338,7 +2373,16 @@ impl fmt::Display for Expr {
                         | UnaryOperator::QuestionPipe
                         | UnaryOperator::Custom(_)
                         | UnaryOperator::PGCustomUnaryOperator(_)
-                ) {
+                ) || (matches!(op, UnaryOperator::Minus | UnaryOperator::Plus)
+                    // `- -2` printed without the space would open a comment.
+                    && matches!(
+                        expr.as_ref(),
+                        Expr::UnaryOp {
+                            op: UnaryOperator::Minus | UnaryOperator::Plus,
+                            ..
+                        }
+                    ))
+                {
                     write!(f, "{op} {expr}")
                 } else {
                     write!(f, "{op}{expr}")
@@ -2418,7 +2462,9 @@ impl fmt::Display for Expr {
                 CeilFloorKind::Scale(s) => write!(f, "FLOOR({expr}, {s})"),
             },
             Expr::Position { expr, r#in } => write!(f, "POSITION({expr} IN {in})"),
-            Expr::Collate { expr, collation } => write!(f, "{expr} COLLATE {collation}"),
+            Expr::Collate {
+                expr, collation, ..
+            } => write!(f, "{expr} COLLATE {collation}"),
             Expr::Nested(ast) => write!(f, "({ast})"),
             Expr::Value(v) => write!(f, "{v}"),
             Expr::Prefixed { prefix, value } => write!(f, "{prefix} {value}"),
@@ -2734,6 +2780,9 @@ impl fmt::Display for Expr {
             Expr::Prior(expr) => write!(f, "PRIOR {expr}"),
             Expr::ConnectByRoot { expr, .. } => write!(f, "CONNECT_BY_ROOT {expr}"),
             Expr::HierarchicalPseudoColumn { pseudocolumn, .. } => write!(f, "{pseudocolumn}"),
+            Expr::RowPatternSemantics {
+                semantics, expr, ..
+            } => write!(f, "{semantics} {expr}"),
             Expr::QuantifiedList {
                 left,
                 compare_op,
@@ -7614,10 +7663,12 @@ pub enum Statement {
         to: bool,
         /// The target of 'COPY TO', or the source of 'COPY FROM'
         target: CopyTarget,
-        /// WITH options (from PostgreSQL version 9.0)
+        /// The options in the order written, in either of PostgreSQL's
+        /// spellings: `WITH (FORMAT csv, HEADER)` or the pre-9.0
+        /// `BINARY` / `CSV HEADER DELIMITER AS ','` / `[USING] DELIMITERS ','`
+        /// one, which reads into the same options (`COPY BINARY t` is
+        /// `FORMAT binary`).
         options: Vec<CopyOption>,
-        /// WITH options (before PostgreSQL version 9.0)
-        legacy_options: Vec<CopyLegacyOption>,
         /// Predicate applied to input rows by COPY FROM.
         selection: Option<Expr>,
         /// VALUES a vector of values to be copied
@@ -12013,7 +12064,6 @@ impl fmt::Display for Statement {
                 to,
                 target,
                 options,
-                legacy_options,
                 selection,
                 values,
             } => {
@@ -12033,9 +12083,6 @@ impl fmt::Display for Statement {
                 write!(f, " {} {}", if *to { "TO" } else { "FROM" }, target)?;
                 if !options.is_empty() {
                     write!(f, " ({})", display_comma_separated(options))?;
-                }
-                if !legacy_options.is_empty() {
-                    write!(f, " {}", display_separated(legacy_options, " "))?;
                 }
                 if let Some(selection) = selection {
                     write!(f, " WHERE {selection}")?;
@@ -16911,6 +16958,29 @@ pub enum OnCommit {
     Drop,
 }
 
+/// The columns a `COPY` `FORCE_QUOTE`, `FORCE_NOT_NULL` or `FORCE_NULL`
+/// option applies to.
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum CopyForceColumns {
+    /// `*`: every column copied.
+    All,
+    /// `( column_name [, ...] )`
+    Columns(Vec<Ident>),
+}
+
+impl fmt::Display for CopyForceColumns {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            CopyForceColumns::All => write!(f, "*"),
+            CopyForceColumns::Columns(columns) => {
+                write!(f, "({})", display_comma_separated(columns))
+            }
+        }
+    }
+}
+
 /// An option in `COPY` statement.
 ///
 /// <https://www.postgresql.org/docs/14/sql-copy.html>
@@ -16935,11 +17005,11 @@ pub enum CopyOption {
     /// ESCAPE 'escape_character'
     Escape(char),
     /// FORCE_QUOTE { ( column_name [, ...] ) | * }
-    ForceQuote(Vec<Ident>),
-    /// FORCE_NOT_NULL ( column_name [, ...] )
-    ForceNotNull(Vec<Ident>),
-    /// FORCE_NULL ( column_name [, ...] )
-    ForceNull(Vec<Ident>),
+    ForceQuote(CopyForceColumns),
+    /// FORCE_NOT_NULL { ( column_name [, ...] ) | * }
+    ForceNotNull(CopyForceColumns),
+    /// FORCE_NULL { ( column_name [, ...] ) | * }
+    ForceNull(CopyForceColumns),
     /// ENCODING 'encoding_name'
     Encoding(String),
     /// ON_ERROR { stop | ignore } (PostgreSQL 17+)
@@ -16961,18 +17031,28 @@ impl fmt::Display for CopyOption {
             Format(name) => write!(f, "FORMAT {name}"),
             Freeze(true) => write!(f, "FREEZE"),
             Freeze(false) => write!(f, "FREEZE FALSE"),
-            Delimiter(char) => write!(f, "DELIMITER '{char}'"),
+            Delimiter(char) => write!(
+                f,
+                "DELIMITER '{}'",
+                value::escape_single_quote_string(&char.to_string())
+            ),
             Null(string) => write!(f, "NULL '{}'", value::escape_single_quote_string(string)),
             HeaderMatch => write!(f, "HEADER MATCH"),
             Header(true) => write!(f, "HEADER"),
             Header(false) => write!(f, "HEADER FALSE"),
-            Quote(char) => write!(f, "QUOTE '{char}'"),
-            Escape(char) => write!(f, "ESCAPE '{char}'"),
-            ForceQuote(columns) => write!(f, "FORCE_QUOTE ({})", display_comma_separated(columns)),
-            ForceNotNull(columns) => {
-                write!(f, "FORCE_NOT_NULL ({})", display_comma_separated(columns))
-            }
-            ForceNull(columns) => write!(f, "FORCE_NULL ({})", display_comma_separated(columns)),
+            Quote(char) => write!(
+                f,
+                "QUOTE '{}'",
+                value::escape_single_quote_string(&char.to_string())
+            ),
+            Escape(char) => write!(
+                f,
+                "ESCAPE '{}'",
+                value::escape_single_quote_string(&char.to_string())
+            ),
+            ForceQuote(columns) => write!(f, "FORCE_QUOTE {columns}"),
+            ForceNotNull(columns) => write!(f, "FORCE_NOT_NULL {columns}"),
+            ForceNull(columns) => write!(f, "FORCE_NULL {columns}"),
             Encoding(name) => write!(f, "ENCODING '{}'", value::escape_single_quote_string(name)),
             OnError(mode) => write!(f, "ON_ERROR {mode}"),
             RejectLimit(n) => write!(f, "REJECT_LIMIT {n}"),

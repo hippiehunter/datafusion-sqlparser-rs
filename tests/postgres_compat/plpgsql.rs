@@ -421,6 +421,37 @@ fn test_execute_into_strict() {
     }
 }
 
+/// PL/pgSQL stores an INTO in variables and record fields only: an array
+/// element or slice is a syntax error at its `[`, in SELECT, EXECUTE and
+/// FETCH alike, where an assignment does write one (PostgreSQL 18,
+/// astrm/ora/LANE_S/s4_grammar_batch_pg).
+#[test]
+fn test_into_targets_are_no_array_elements() {
+    let function = |sql: &str| {
+        format!(
+            "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql \
+             AS $$ DECLARE a int[]; c refcursor; BEGIN {sql}; END $$"
+        )
+    };
+    for sql in [
+        "SELECT 9 INTO a[2]",
+        "SELECT INTO a[2] 9",
+        "SELECT ARRAY[8, 9] INTO a[1:2]",
+        "EXECUTE 'SELECT 9' INTO a[2]",
+        "EXECUTE 'SELECT 9' INTO a[1:2]",
+        "FETCH c INTO a[2]",
+    ] {
+        assert!(
+            Parser::parse_sql(&PostgreSqlDialect {}, &function(sql)).is_err(),
+            "{sql}"
+        );
+    }
+    for sql in ["a[2] := 9", "a[1:2] := ARRAY[8, 9]"] {
+        Parser::parse_sql(&PostgreSqlDialect {}, &function(sql))
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+}
+
 #[test]
 fn test_execute_into_and_using_in_either_order() {
     let with_into_first = only_body_statement(

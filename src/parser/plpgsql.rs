@@ -29,11 +29,12 @@ use alloc::{string::ToString, vec, vec::Vec};
 use super::{merge_pl_into, Parser, ParserError};
 use crate::{
     ast::{
-        AtomicBlock, AttachedToken, Box, ConditionalStatementBlock, ConditionalStatements,
-        CreateFunctionBody, DataType, DiagnosticsItem, Expr, ForLoopVariant, FunctionBehavior,
-        FunctionCalledOnNull, FunctionParallel, Ident, ObjectName, PlIntoTargets, PlpgsqlAssert,
-        Query, ReturnStatementValue, RoutineAttribute, SelectInto, SetExpr, SqlPsmAssignment,
-        SqlPsmDataType, SqlPsmQueryAssignment, Statement,
+        AccessExpr, AtomicBlock, AttachedToken, Box, ConditionalStatementBlock,
+        ConditionalStatements, CreateFunctionBody, DataType, DiagnosticsItem, Expr,
+        ForLoopVariant, FunctionArguments, FunctionBehavior, FunctionCalledOnNull,
+        FunctionParallel, Ident, ObjectName, PlIntoTargets, PlpgsqlAssert, Query,
+        ReturnStatementValue, RoutineAttribute, SelectInto, SetExpr, SqlPsmAssignment,
+        SqlPsmDataType, SqlPsmQueryAssignment, Statement, Value, ValueWithSpan,
     },
     dialect::Precedence,
     keywords::Keyword,
@@ -43,6 +44,33 @@ use crate::{
 /// The `WHEN` arms of a PL/pgSQL `CASE` statement, paired with the per-arm
 /// value lists that [`crate::ast::CaseStatement::when_values`] records.
 type CaseWhenArms = (Vec<ConditionalStatementBlock>, Vec<Option<Vec<Expr>>>);
+
+/// Whether `target` names something a PL/SQL `INTO` can store in: a
+/// variable or bind, a field of one, an element of a collection
+/// (`c(i)`, `r.c(i)`) and a field of an element (`c(i).f`).
+fn is_plsql_into_target(target: &Expr) -> bool {
+    match target {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
+        Expr::Value(ValueWithSpan {
+            value: Value::Placeholder(_),
+            ..
+        }) => true,
+        Expr::Function(function) => {
+            matches!(function.args, FunctionArguments::List(_))
+                && matches!(function.parameters, FunctionArguments::None)
+                && function.filter.is_none()
+                && function.over.is_none()
+                && function.within_group.is_empty()
+        }
+        Expr::CompoundFieldAccess { root, access_chain } => {
+            is_plsql_into_target(root)
+                && access_chain
+                    .iter()
+                    .all(|access| matches!(access, AccessExpr::Dot(Expr::Identifier(_))))
+        }
+        _ => false,
+    }
+}
 
 impl Parser<'_> {
     /// Whether an `INTO` may be written anywhere in the statement being
@@ -133,18 +161,35 @@ impl Parser<'_> {
         })
     }
 
-    /// A variable a procedural `INTO` stores in: a name, or a qualified one
-    /// (`rec.field`, `label.var`).
+    /// A variable a procedural `INTO` stores in.
+    ///
+    /// PL/pgSQL takes a name or a qualified one (`rec.field`, `label.var`)
+    /// and nothing more: `INTO a[2]` is a syntax error at the `[` in
+    /// `SELECT`, `EXECUTE` and `FETCH` alike (PostgreSQL 18, astrm
+    /// LANE_S/s4_grammar_batch_pg). PL/SQL also stores in a collection
+    /// element and in a field of one (`c(5)`, `c(i).f`, `r.c(i)`), the same
+    /// targets an assignment writes, read as the expression parser reads
+    /// them; a bind (`:b`) is a target too.
     fn parse_pl_into_target(&self) -> Result<Expr, ParserError> {
-        let mut parts = vec![self.parse_identifier()?];
-        while self.consume_token(&BorrowedToken::Period) {
-            parts.push(self.parse_identifier()?);
+        if self.features.supports_plpgsql {
+            let mut parts = vec![self.parse_identifier()?];
+            while self.consume_token(&BorrowedToken::Period) {
+                parts.push(self.parse_identifier()?);
+            }
+            return Ok(if parts.len() == 1 {
+                Expr::Identifier(parts.remove(0))
+            } else {
+                Expr::CompoundIdentifier(parts)
+            });
         }
-        Ok(if parts.len() == 1 {
-            Expr::Identifier(parts.remove(0))
+        let start = self.peek_token();
+        let prefix = self.parse_prefix()?;
+        let target = self.parse_compound_expr(prefix, Vec::new())?;
+        if is_plsql_into_target(&target) {
+            Ok(target)
         } else {
-            Expr::CompoundIdentifier(parts)
-        })
+            self.expected("a variable", start)
+        }
     }
 
     /// Parse a statement introduced by a PL/pgSQL `<<label>>`.

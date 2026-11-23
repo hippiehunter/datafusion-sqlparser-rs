@@ -1445,6 +1445,11 @@ impl<'a> Tokenizer<'a> {
                         return Ok(Some(Token::DoubleDot));
                     }
 
+                    // PostgreSQL reports a malformed literal at its start
+                    // (`trailing junk after numeric literal at or near
+                    // "1__000"`).
+                    let literal_start = chars.location();
+
                     // Some dialects support underscore as number separator
                     // There can only be one at a time and it must be followed by another digit
                     let is_number_separator = |ch: char, next_char: Option<char>| {
@@ -1465,20 +1470,46 @@ impl<'a> Tokenizer<'a> {
                         && matches!(chars.peek(), Some('x' | 'X' | 'o' | 'O' | 'b' | 'B'))
                     {
                         let Some(literal) = tokenize_radix_integer(chars) else {
-                            return self.tokenizer_error(
-                                chars.location(),
-                                "Invalid radix numeric literal",
-                            );
+                            // A prefix with no digit after it (`0x`, `0o_`)
+                            // is an invalid integer of its radix; a prefix
+                            // running into other characters (`0o8`, `0x__1`)
+                            // is trailing junk.
+                            let after_prefix = match chars.peek_nth(1) {
+                                Some('_') => chars.peek_nth(2),
+                                other => other,
+                            };
+                            let message = if after_prefix
+                                .is_some_and(|next| self.dialect.is_identifier_part(next))
+                            {
+                                TRAILING_JUNK_AFTER_NUMERIC_LITERAL
+                            } else {
+                                match chars.peek() {
+                                    Some('x' | 'X') => "invalid hexadecimal integer",
+                                    Some('o' | 'O') => "invalid octal integer",
+                                    _ => "invalid binary integer",
+                                }
+                            };
+                            return self.tokenizer_error(literal_start, message);
                         };
                         s += literal.as_str();
-                        let invalid_suffix = chars.peek().copied().is_some_and(|next| {
-                            self.dialect.is_identifier_part(next) || next == '.'
-                        });
-                        if self.features.requires_numeric_literal_delimiter && invalid_suffix {
-                            return self.tokenizer_error(
-                                chars.location(),
-                                "Invalid character after radix numeric literal",
-                            );
+                        if self.features.requires_numeric_literal_delimiter {
+                            match chars.peek().copied() {
+                                Some(next) if self.dialect.is_identifier_part(next) => {
+                                    return self.tokenizer_error(
+                                        literal_start,
+                                        TRAILING_JUNK_AFTER_NUMERIC_LITERAL,
+                                    );
+                                }
+                                // `0x1F.5` is two constants in a row, a
+                                // syntax error at the second.
+                                Some('.') => {
+                                    return self.tokenizer_error(
+                                        chars.location(),
+                                        "syntax error at or near \".\"",
+                                    );
+                                }
+                                _ => {}
+                            }
                         }
                         return Ok(Some(Token::Number(s, false)));
                     }
@@ -1581,8 +1612,8 @@ impl<'a> Tokenizer<'a> {
                         && !numeric_literal_underscores_are_valid(&s)
                     {
                         return self.tokenizer_error(
-                            chars.location(),
-                            "Invalid underscore in numeric literal",
+                            literal_start,
+                            TRAILING_JUNK_AFTER_NUMERIC_LITERAL,
                         );
                     }
 
@@ -1611,8 +1642,8 @@ impl<'a> Tokenizer<'a> {
                             .is_some_and(|after| self.dialect.is_identifier_part(after));
                         if !size_suffix {
                             return self.tokenizer_error(
-                                chars.location(),
-                                "Invalid character after numeric literal",
+                                literal_start,
+                                TRAILING_JUNK_AFTER_NUMERIC_LITERAL,
                             );
                         }
                     }
@@ -3314,6 +3345,11 @@ pub(crate) fn operator_run_length(prefix: &str, trailing: &str) -> usize {
     end.saturating_sub(prefix.len())
 }
 
+/// PostgreSQL's refusal of a numeric literal that runs into identifier
+/// characters or misplaces an underscore (`123abc`, `1__000`, `0x1G`),
+/// located at the literal's start.
+const TRAILING_JUNK_AFTER_NUMERIC_LITERAL: &str = "trailing junk after numeric literal";
+
 /// Tokenize the radix marker and digits of a PostgreSQL non-decimal integer
 /// literal, positioned just after the leading `0`. Returns `None` (consuming
 /// nothing) when what follows is not such a literal.
@@ -3986,8 +4022,127 @@ mod tests {
         // rather than splitting into a number and a word.
         for sql in ["SELECT 10_00_", "SELECT 10___0"] {
             let err = Tokenizer::new(&dialect, sql).tokenize().unwrap_err();
-            assert_eq!(err.message, "Invalid character after numeric literal");
+            assert_eq!(err.message, TRAILING_JUNK_AFTER_NUMERIC_LITERAL);
+            assert_eq!(err.location, Location::new(1, 8));
         }
+    }
+
+    /// The numeric spellings PostgreSQL 18 accepts and refuses
+    /// (astrm/ora/LANE_S/s4_grammar_batch_pg): every accepted one is one
+    /// number token as written; every refused one is refused at the
+    /// literal's start, except a second constant right after a radix
+    /// integer (`0x1F.5`), refused at its `.`. Other dialects keep their own
+    /// reading.
+    #[test]
+    fn tokenize_postgres_numeric_spellings() {
+        let dialect = PostgreSqlDialect {};
+        for literal in [
+            "1.e5",
+            "5.",
+            ".5",
+            "1e+5",
+            "1e-5",
+            "1E5",
+            "0x1F",
+            "0X1f",
+            "0o17",
+            "0O17",
+            "0b101",
+            "0B101",
+            "1_000",
+            "1_000.5",
+            "1_000.000_5",
+            "1e1_0",
+            "0x_1F",
+            "0x1_F",
+            "0xFFFFFFFFFFFFFFFF",
+        ] {
+            let sql = format!("SELECT {literal}");
+            let tokens = Tokenizer::new(&dialect, &sql)
+                .tokenize()
+                .unwrap_or_else(|error| panic!("{literal}: {error}"));
+            compare(
+                vec![
+                    Token::make_keyword("SELECT"),
+                    Token::Whitespace(Whitespace::Space),
+                    Token::Number(literal.to_string(), false),
+                ],
+                tokens,
+            );
+        }
+        for (literal, message) in [
+            ("1__000", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            ("1_000_", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            ("1000_", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            ("1_.5", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            ("1._5", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            ("0x", "invalid hexadecimal integer"),
+            ("0o", "invalid octal integer"),
+            ("0b", "invalid binary integer"),
+            ("0x1G", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            ("0o8", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            ("0b2", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            ("0x__1", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            ("1.5e", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            ("1e", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            ("1e+", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            ("123abc", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            ("0xabc_", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            ("5.a", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            ("1_e5", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            ("1e_5", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            ("0.5_", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            ("1.5_e5", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            ("1x", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            ("1e5x", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+            ("0x1Fg", TRAILING_JUNK_AFTER_NUMERIC_LITERAL),
+        ] {
+            let sql = format!("SELECT {literal} + 1");
+            let error = Tokenizer::new(&dialect, &sql)
+                .tokenize()
+                .expect_err(literal);
+            assert_eq!(error.message, message, "{literal}");
+            assert_eq!(error.location, Location::new(1, 8), "{literal}");
+        }
+        let error = Tokenizer::new(&dialect, "SELECT 0x1F.5")
+            .tokenize()
+            .expect_err("0x1F.5");
+        assert_eq!(error.location, Location::new(1, 12));
+
+        // `_1000` is an identifier; `1.2.3` and `1..2` are two tokens each
+        // side of the second period, refused by the parser.
+        compare(
+            vec![
+                Token::make_keyword("SELECT"),
+                Token::Whitespace(Whitespace::Space),
+                Token::make_word("_1000", None),
+            ],
+            Tokenizer::new(&dialect, "SELECT _1000").tokenize().unwrap(),
+        );
+        compare(
+            vec![
+                Token::Number("1.2".to_string(), false),
+                Token::Number(".3".to_string(), false),
+            ],
+            Tokenizer::new(&dialect, "1.2.3").tokenize().unwrap(),
+        );
+        compare(
+            vec![
+                Token::Number("1".to_string(), false),
+                Token::DoubleDot,
+                Token::Number("2".to_string(), false),
+            ],
+            Tokenizer::new(&dialect, "1..2").tokenize().unwrap(),
+        );
+
+        // SQL Server reads `1_000` as the number 1 aliased `_000`, as before.
+        compare(
+            vec![
+                Token::Number("1".to_string(), false),
+                Token::make_word("_000", None),
+            ],
+            Tokenizer::new(&MsSqlDialect {}, "1_000").tokenize().unwrap(),
+        );
     }
 
     #[test]
@@ -4019,7 +4174,7 @@ mod tests {
         // exponent, is trailing junk in PostgreSQL.
         for sql in ["SELECT 1ea", "SELECT 1e-10a"] {
             let err = Tokenizer::new(&dialect, sql).tokenize().unwrap_err();
-            assert_eq!(err.message, "Invalid character after numeric literal");
+            assert_eq!(err.message, TRAILING_JUNK_AFTER_NUMERIC_LITERAL);
         }
     }
 

@@ -327,7 +327,6 @@ impl Spanned for Statement {
                 to: _,
                 target: _,
                 options: _,
-                legacy_options: _,
                 selection,
                 values: _,
             } => source
@@ -1880,8 +1879,13 @@ impl Spanned for Expr {
                 .union(&overlay_what.span())
                 .union(&overlay_from.span())
                 .union_opt(&overlay_for.as_ref().map(|i| i.span())),
-            Expr::Collate { expr, collation } => expr
+            Expr::Collate {
+                expr,
+                collate_token,
+                collation,
+            } => expr
                 .span()
+                .union(&collate_token.0)
                 .union(&union_spans(collation.0.iter().map(|i| i.span()))),
             Expr::Nested(expr) => expr.span(),
             Expr::Value(value) => value.span(),
@@ -2056,6 +2060,11 @@ impl Spanned for Expr {
                 operator_token,
             } => operator_token.0.union(&expr.span()),
             Expr::HierarchicalPseudoColumn { token, .. } => token.0,
+            Expr::RowPatternSemantics {
+                expr,
+                semantics_token,
+                ..
+            } => semantics_token.0.union(&expr.span()),
             Expr::QuantifiedList { left, list, .. } => union_spans(
                 iter::once(left.span()).chain(list.iter().map(|item| item.span())),
             ),

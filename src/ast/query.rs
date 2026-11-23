@@ -2215,6 +2215,8 @@ pub enum AfterMatchSkip {
     ToFirst(Ident),
     /// `TO LAST <symbol>`
     ToLast(Ident),
+    /// `TO <symbol>`, written without FIRST or LAST
+    To(Ident),
 }
 
 impl fmt::Display for AfterMatchSkip {
@@ -2225,6 +2227,7 @@ impl fmt::Display for AfterMatchSkip {
             AfterMatchSkip::ToNextRow => write!(f, "TO NEXT ROW"),
             AfterMatchSkip::ToFirst(symbol) => write!(f, "TO FIRST {symbol}"),
             AfterMatchSkip::ToLast(symbol) => write!(f, "TO LAST {symbol}"),
+            AfterMatchSkip::To(symbol) => write!(f, "TO {symbol}"),
         }
     }
 }
@@ -2320,8 +2323,10 @@ impl fmt::Display for MatchRecognizeSymbol {
 pub enum MatchRecognizePattern {
     /// A named symbol such as `S1` or a virtual symbol such as `^`.
     Symbol(MatchRecognizeSymbol),
-    /// {- symbol -}
-    Exclude(MatchRecognizeSymbol),
+    /// `{- pattern -}`: rows the pattern maps take part in the match and are
+    /// left out of `ALL ROWS PER MATCH` output. The pattern is any pattern:
+    /// `{- A -}`, `{- A* -}`, `{- A B | C -}`.
+    Exclude(Box<MatchRecognizePattern>),
     /// PERMUTE(symbol_1, ..., symbol_n)
     Permute(Vec<MatchRecognizeSymbol>),
     /// pattern_1 pattern_2 ... pattern_n
@@ -2330,8 +2335,14 @@ pub enum MatchRecognizePattern {
     Group(Box<MatchRecognizePattern>),
     /// pattern_1 | pattern_2 | ... | pattern_n
     Alternation(Vec<MatchRecognizePattern>),
-    /// e.g. pattern*
-    Repetition(Box<MatchRecognizePattern>, RepetitionQuantifier),
+    /// A primary pattern and its quantifier: `A*`, `(A B){2,3}`. A
+    /// `reluctant` quantifier is written with a trailing `?` (`A*?`, `A??`)
+    /// and prefers the fewest repetitions.
+    Repetition {
+        pattern: Box<MatchRecognizePattern>,
+        quantifier: RepetitionQuantifier,
+        reluctant: bool,
+    },
 }
 
 impl fmt::Display for MatchRecognizePattern {
@@ -2339,12 +2350,22 @@ impl fmt::Display for MatchRecognizePattern {
         use MatchRecognizePattern::*;
         match self {
             Symbol(symbol) => write!(f, "{symbol}"),
-            Exclude(symbol) => write!(f, "{{- {symbol} -}}"),
+            Exclude(pattern) => write!(f, "{{- {pattern} -}}"),
             Permute(symbols) => write!(f, "PERMUTE({})", display_comma_separated(symbols)),
             Concat(patterns) => write!(f, "{}", display_separated(patterns, " ")),
             Group(pattern) => write!(f, "({pattern})"),
             Alternation(patterns) => write!(f, "{}", display_separated(patterns, " | ")),
-            Repetition(pattern, op) => write!(f, "{pattern}{op}"),
+            Repetition {
+                pattern,
+                quantifier,
+                reluctant,
+            } => {
+                write!(f, "{pattern}{quantifier}")?;
+                if *reluctant {
+                    write!(f, "?")?;
+                }
+                Ok(())
+            }
         }
     }
 }

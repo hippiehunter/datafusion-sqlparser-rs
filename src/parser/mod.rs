@@ -888,6 +888,10 @@ enum ParserState {
     /// CREATE TABLE foo (abc BIGINT NOT NULL);
     /// ```
     ColumnDefinition,
+    /// The state when parsing an expression of a `MATCH_RECOGNIZE` clause's
+    /// `MEASURES` or `DEFINE`, where `RUNNING` and `FINAL` before a call are
+    /// the row pattern semantics prefixes ([`Expr::RowPatternSemantics`]).
+    RowPattern,
 }
 
 /// A SQL Parser
@@ -5959,6 +5963,7 @@ impl<'a> Parser<'a> {
         {
             expr = Expr::Collate {
                 expr: Box::new(expr),
+                collate_token: self.attached_token_from_current(),
                 collation: self.parse_object_name(false)?,
             };
         }
@@ -6544,6 +6549,29 @@ impl<'a> Parser<'a> {
                     operator_token: AttachedToken(w_span, None),
                 }))
             }
+            // In a MATCH_RECOGNIZE clause RUNNING and FINAL qualify the call
+            // that follows them (`RUNNING LAST(v)`, `FINAL COUNT(*)`); before
+            // anything else they are names (`running + final` reads two
+            // columns, `RUNNING v` is the column `running` aliased `v`), as
+            // Oracle reads them.
+            Keyword::RUNNING | Keyword::FINAL
+                if matches!(self.state.get(), ParserState::RowPattern)
+                    && matches!(self.peek_token_ref().token, BorrowedToken::Word(_))
+                    && self.peek_nth_token_ref(1).token == BorrowedToken::LParen =>
+            {
+                let semantics = if w.keyword == Keyword::RUNNING {
+                    RowPatternSemantics::Running
+                } else {
+                    RowPatternSemantics::Final
+                };
+                let expr =
+                    self.parse_subexpr(self.dialect.prec_value(Precedence::UnaryPlusMinus))?;
+                Ok(Some(Expr::RowPatternSemantics {
+                    semantics,
+                    expr: Box::new(expr),
+                    semantics_token: AttachedToken(w_span, None),
+                }))
+            }
             Keyword::PERIOD if self.peek_token() == BorrowedToken::LParen => {
                 Ok(Some(self.parse_period_constructor()?))
             }
@@ -7078,6 +7106,7 @@ impl<'a> Parser<'a> {
         {
             Ok(Expr::Collate {
                 expr: Box::new(expr),
+                collate_token: self.attached_token_from_current(),
                 collation: self.parse_object_name(false)?,
             })
         } else {
@@ -9932,6 +9961,7 @@ impl<'a> Parser<'a> {
                 // tighter than it: `t.c0 COLLATE "C"`, `x::text COLLATE "C"`.
                 Keyword::COLLATE => Ok(Expr::Collate {
                     expr: Box::new(expr),
+                    collate_token: self.attached_token_from_current(),
                     collation: self.parse_object_name(false)?,
                 }),
                 Keyword::MEMBER => {
@@ -20630,10 +20660,15 @@ impl<'a> Parser<'a> {
     /// Parse a copy statement
     pub fn parse_copy(&self) -> Result<Statement, ParserError> {
         let source;
+        let mut options = vec![];
         if self.consume_token(&BorrowedToken::LParen) {
             source = CopySource::Query(self.parse_query()?);
             self.expect_token(&BorrowedToken::RParen)?;
         } else {
+            // PostgreSQL's pre-9.0 `COPY BINARY table`, `FORMAT binary`.
+            if self.parse_keyword(Keyword::BINARY) {
+                options.push(CopyOption::Format(Ident::new("binary")));
+            }
             let table_name = self.parse_object_name(false)?;
             let columns = self.parse_parenthesized_column_list(Optional, false)?;
             source = CopySource::Table {
@@ -20668,15 +20703,31 @@ impl<'a> Parser<'a> {
                 filename: self.parse_literal_string()?,
             }
         };
-        let _ = self.parse_keyword(Keyword::WITH); // [ WITH ]
-        let mut options = vec![];
-        if self.consume_token(&BorrowedToken::LParen) {
-            options = self.parse_comma_separated(Parser::parse_copy_option)?;
-            self.expect_token(&BorrowedToken::RParen)?;
+        // `[USING] DELIMITERS 'c'`, PostgreSQL's oldest spelling of the
+        // delimiter, written before the other options of a table's COPY.
+        if matches!(source, CopySource::Table { .. }) {
+            let delimiters = if self.parse_keyword(Keyword::USING) {
+                self.expect_keyword_is(Keyword::DELIMITERS)?;
+                true
+            } else {
+                self.parse_keyword(Keyword::DELIMITERS)
+            };
+            if delimiters {
+                options.push(CopyOption::Delimiter(self.parse_literal_char()?));
+            }
         }
-        let mut legacy_options = vec![];
-        while let Some(opt) = self.maybe_parse(|parser| parser.parse_copy_legacy_option())? {
-            legacy_options.push(opt);
+        let _ = self.parse_keyword(Keyword::WITH); // [ WITH ]
+        // Either the parenthesized option list or PostgreSQL's pre-9.0 list
+        // of option words, read into the same options. A word that is no
+        // option of either (`GZIP`, `FORMAT csv` unparenthesized, `OIDS`)
+        // is left for the end of the statement to refuse where it stands.
+        if self.consume_token(&BorrowedToken::LParen) {
+            options.extend(self.parse_comma_separated(Parser::parse_copy_option)?);
+            self.expect_token(&BorrowedToken::RParen)?;
+        } else {
+            while let Some(option) = self.parse_copy_legacy_item()? {
+                options.push(option);
+            }
         }
         let selection = if self.parse_keyword(Keyword::WHERE) {
             if to {
@@ -20712,10 +20763,78 @@ impl<'a> Parser<'a> {
             to,
             target,
             options,
-            legacy_options,
             selection,
             values,
         })
+    }
+
+    /// One item of PostgreSQL's pre-9.0 `COPY` option list, read into the
+    /// option it spells (`CSV` is `FORMAT csv`, `FORCE NOT NULL a, b` is
+    /// `FORCE_NOT_NULL (a, b)`); `None`, consuming nothing, when the next
+    /// word is no such item.
+    ///
+    /// <https://www.postgresql.org/docs/current/sql-copy.html#id-1.9.3.55.11>
+    fn parse_copy_legacy_item(&self) -> Result<Option<CopyOption>, ParserError> {
+        let Some(keyword) = self.parse_one_of_keywords(&[
+            Keyword::BINARY,
+            Keyword::CSV,
+            Keyword::DELIMITER,
+            Keyword::ENCODING,
+            Keyword::ESCAPE,
+            Keyword::FORCE,
+            Keyword::FREEZE,
+            Keyword::HEADER,
+            Keyword::NULL,
+            Keyword::QUOTE,
+        ]) else {
+            return Ok(None);
+        };
+        let option = match keyword {
+            Keyword::BINARY => CopyOption::Format(Ident::new("binary")),
+            Keyword::CSV => CopyOption::Format(Ident::new("csv")),
+            Keyword::FREEZE => CopyOption::Freeze(true),
+            Keyword::HEADER => CopyOption::Header(true),
+            Keyword::DELIMITER => {
+                let _ = self.parse_keyword(Keyword::AS);
+                CopyOption::Delimiter(self.parse_literal_char()?)
+            }
+            Keyword::NULL => {
+                let _ = self.parse_keyword(Keyword::AS);
+                CopyOption::Null(self.parse_literal_string()?)
+            }
+            Keyword::QUOTE => {
+                let _ = self.parse_keyword(Keyword::AS);
+                CopyOption::Quote(self.parse_literal_char()?)
+            }
+            Keyword::ESCAPE => {
+                let _ = self.parse_keyword(Keyword::AS);
+                CopyOption::Escape(self.parse_literal_char()?)
+            }
+            Keyword::ENCODING => CopyOption::Encoding(self.parse_literal_string()?),
+            // FORCE, the one keyword left.
+            _ => {
+                if self.parse_keyword(Keyword::QUOTE) {
+                    CopyOption::ForceQuote(self.parse_copy_legacy_force_columns()?)
+                } else if self.parse_keywords(&[Keyword::NOT, Keyword::NULL]) {
+                    CopyOption::ForceNotNull(self.parse_copy_legacy_force_columns()?)
+                } else {
+                    self.expect_keyword_is(Keyword::NULL)?;
+                    CopyOption::ForceNull(self.parse_copy_legacy_force_columns()?)
+                }
+            }
+        };
+        Ok(Some(option))
+    }
+
+    /// The columns of a pre-9.0 `FORCE` item: `*` or an unparenthesized
+    /// list (`FORCE QUOTE (a)` is a syntax error at the parenthesis).
+    fn parse_copy_legacy_force_columns(&self) -> Result<CopyForceColumns, ParserError> {
+        if self.consume_token(&BorrowedToken::Mul) {
+            return Ok(CopyForceColumns::All);
+        }
+        Ok(CopyForceColumns::Columns(
+            self.parse_comma_separated(|parser| parser.parse_identifier())?,
+        ))
     }
 
     /// Parse [Statement::Open]
@@ -20850,15 +20969,11 @@ impl<'a> Parser<'a> {
             }
             Some(Keyword::QUOTE) => CopyOption::Quote(self.parse_literal_char()?),
             Some(Keyword::ESCAPE) => CopyOption::Escape(self.parse_literal_char()?),
-            Some(Keyword::FORCE_QUOTE) => {
-                CopyOption::ForceQuote(self.parse_parenthesized_column_list(Mandatory, false)?)
-            }
+            Some(Keyword::FORCE_QUOTE) => CopyOption::ForceQuote(self.parse_copy_force_columns()?),
             Some(Keyword::FORCE_NOT_NULL) => {
-                CopyOption::ForceNotNull(self.parse_parenthesized_column_list(Mandatory, false)?)
+                CopyOption::ForceNotNull(self.parse_copy_force_columns()?)
             }
-            Some(Keyword::FORCE_NULL) => {
-                CopyOption::ForceNull(self.parse_parenthesized_column_list(Mandatory, false)?)
-            }
+            Some(Keyword::FORCE_NULL) => CopyOption::ForceNull(self.parse_copy_force_columns()?),
             Some(Keyword::ENCODING) => CopyOption::Encoding(self.parse_literal_string()?),
             Some(Keyword::ON_ERROR) => CopyOption::OnError(self.parse_identifier()?),
             Some(Keyword::REJECT_LIMIT) => CopyOption::RejectLimit(self.parse_literal_uint()?),
@@ -20868,6 +20983,17 @@ impl<'a> Parser<'a> {
             _ => self.expected("option", self.peek_token())?,
         };
         Ok(ret)
+    }
+
+    /// The columns of a parenthesized `FORCE_QUOTE`, `FORCE_NOT_NULL` or
+    /// `FORCE_NULL` option: `*` or a parenthesized list.
+    fn parse_copy_force_columns(&self) -> Result<CopyForceColumns, ParserError> {
+        if self.consume_token(&BorrowedToken::Mul) {
+            return Ok(CopyForceColumns::All);
+        }
+        Ok(CopyForceColumns::Columns(
+            self.parse_parenthesized_column_list(Mandatory, false)?,
+        ))
     }
 
     /// Parse PostgreSQL's canonical boolean option spellings without
@@ -27055,7 +27181,7 @@ impl<'a> Parser<'a> {
 
         let measures = if self.parse_keyword(Keyword::MEASURES) {
             self.parse_comma_separated(|p| {
-                let expr = p.parse_expr()?;
+                let expr = p.with_state(ParserState::RowPattern, |p| p.parse_expr())?;
                 let _ = p.parse_keyword(Keyword::AS);
                 let alias = p.parse_identifier()?;
                 Ok(Measure { expr, alias })
@@ -27106,6 +27232,8 @@ impl<'a> Parser<'a> {
                     Some(AfterMatchSkip::ToFirst(self.parse_identifier()?))
                 } else if self.parse_keywords(&[Keyword::TO, Keyword::LAST]) {
                     Some(AfterMatchSkip::ToLast(self.parse_identifier()?))
+                } else if self.parse_keyword(Keyword::TO) {
+                    Some(AfterMatchSkip::To(self.parse_identifier()?))
                 } else {
                     let found = self.next_token();
                     return self.expected("after match skip option", found);
@@ -27134,7 +27262,7 @@ impl<'a> Parser<'a> {
         let symbols = self.parse_comma_separated(|p| {
             let symbol = p.parse_identifier()?;
             p.expect_keyword_is(Keyword::AS)?;
-            let definition = p.parse_expr()?;
+            let definition = p.with_state(ParserState::RowPattern, |p| p.parse_expr())?;
             Ok(SymbolDefinition { symbol, definition })
         })?;
 
@@ -27156,27 +27284,57 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// A pattern variable of a row pattern: Oracle refuses anything else as
+    /// ORA-00931 at the token found (`A+*`, `A+??`, `{- -}`).
+    fn parse_pattern_variable(&self) -> Result<Ident, ParserError> {
+        if self.dialect.is::<OracleDialect>()
+            && !matches!(self.peek_token_ref().token, BorrowedToken::Word(_))
+        {
+            return Err(oracle_rejection(
+                OracleErrorCode::Ora(931),
+                "missing identifier",
+                self.peek_token_ref().span.start,
+            ));
+        }
+        self.parse_identifier()
+    }
+
     fn parse_base_pattern(&self) -> Result<MatchRecognizePattern, ParserError> {
         match self.next_token().token {
             BorrowedToken::Caret => Ok(MatchRecognizePattern::Symbol(MatchRecognizeSymbol::Start)),
             BorrowedToken::Placeholder(s) if s == "$" => {
                 Ok(MatchRecognizePattern::Symbol(MatchRecognizeSymbol::End))
             }
+            // `{- pattern -}`: the rows the pattern maps take part in the
+            // match but are left out of ALL ROWS PER MATCH output. A `{`
+            // where a pattern begins can only open one: `A{2}{3}` is
+            // ORA-02000 at the `3`.
             BorrowedToken::LBrace => {
+                if self.dialect.is::<OracleDialect>()
+                    && self.peek_token_ref().token != BorrowedToken::Minus
+                {
+                    return Err(oracle_rejection(
+                        OracleErrorCode::Ora(2000),
+                        "missing - keyword",
+                        self.peek_token_ref().span.start,
+                    ));
+                }
                 self.expect_token(&BorrowedToken::Minus)?;
-                let symbol = self.parse_identifier().map(MatchRecognizeSymbol::Named)?;
+                let pattern = self.parse_pattern()?;
                 self.expect_token(&BorrowedToken::Minus)?;
                 self.expect_token(&BorrowedToken::RBrace)?;
-                Ok(MatchRecognizePattern::Exclude(symbol))
+                Ok(MatchRecognizePattern::Exclude(Box::new(pattern)))
             }
             BorrowedToken::Word(Word {
                 value,
                 quote_style: None,
                 ..
-            }) if value == "PERMUTE" => {
+            }) if value.eq_ignore_ascii_case("PERMUTE")
+                && self.peek_token_ref().token == BorrowedToken::LParen =>
+            {
                 self.expect_token(&BorrowedToken::LParen)?;
                 let symbols = self.parse_comma_separated(|p| {
-                    p.parse_identifier().map(MatchRecognizeSymbol::Named)
+                    p.parse_pattern_variable().map(MatchRecognizeSymbol::Named)
                 })?;
                 self.expect_token(&BorrowedToken::RParen)?;
                 Ok(MatchRecognizePattern::Permute(symbols))
@@ -27188,75 +27346,89 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 self.prev_token();
-                self.parse_identifier()
+                self.parse_pattern_variable()
                     .map(MatchRecognizeSymbol::Named)
                     .map(MatchRecognizePattern::Symbol)
             }
         }
     }
 
+    /// A primary pattern and the one quantifier that may follow it, with
+    /// its reluctance mark: `A`, `A*`, `A{2,3}?`. A second quantifier is no
+    /// quantifier of the first (`A+*` reads `*` where a variable belongs).
     fn parse_repetition_pattern(&self) -> Result<MatchRecognizePattern, ParserError> {
-        let mut pattern = self.parse_base_pattern()?;
-        loop {
-            let token = self.next_token();
-            let quantifier = match token.token {
-                BorrowedToken::Mul => RepetitionQuantifier::ZeroOrMore,
-                BorrowedToken::Plus => RepetitionQuantifier::OneOrMore,
-                BorrowedToken::Placeholder(s) if s == "?" => RepetitionQuantifier::AtMostOne,
-                BorrowedToken::LBrace => {
-                    // quantifier is a range like {n} or {n,} or {,m} or {n,m}
-                    let token = self.next_token();
-                    match token.token {
-                        BorrowedToken::Comma => {
-                            let next_token = self.next_token();
-                            let BorrowedToken::Number(n, _) = next_token.token else {
-                                return self.expected("literal number", next_token);
-                            };
-                            self.expect_token(&BorrowedToken::RBrace)?;
-                            RepetitionQuantifier::AtMost(Self::parse(n, token.span.start)?)
-                        }
-                        BorrowedToken::Number(n, _)
-                            if self.consume_token(&BorrowedToken::Comma) =>
-                        {
-                            let next_token = self.next_token();
-                            match next_token.token {
-                                BorrowedToken::Number(m, _) => {
-                                    self.expect_token(&BorrowedToken::RBrace)?;
-                                    RepetitionQuantifier::Range(
-                                        Self::parse(n, token.span.start)?,
-                                        Self::parse(m, token.span.start)?,
-                                    )
-                                }
-                                BorrowedToken::RBrace => {
-                                    RepetitionQuantifier::AtLeast(Self::parse(n, token.span.start)?)
-                                }
-                                _ => {
-                                    return self.expected("} or upper bound", next_token);
-                                }
+        let pattern = self.parse_base_pattern()?;
+        let token = self.next_token();
+        let quantifier = match token.token {
+            BorrowedToken::Mul => RepetitionQuantifier::ZeroOrMore,
+            BorrowedToken::Plus => RepetitionQuantifier::OneOrMore,
+            BorrowedToken::Placeholder(s) if s == "?" => RepetitionQuantifier::AtMostOne,
+            BorrowedToken::LBrace if self.peek_token_ref().token != BorrowedToken::Minus => {
+                // quantifier is a range like {n} or {n,} or {,m} or {n,m}
+                let token = self.next_token();
+                match token.token {
+                    BorrowedToken::Comma => {
+                        let next_token = self.next_token();
+                        let BorrowedToken::Number(n, _) = next_token.token else {
+                            return self.expected("literal number", next_token);
+                        };
+                        self.expect_token(&BorrowedToken::RBrace)?;
+                        RepetitionQuantifier::AtMost(Self::parse(n, token.span.start)?)
+                    }
+                    BorrowedToken::Number(n, _)
+                        if self.consume_token(&BorrowedToken::Comma) =>
+                    {
+                        let next_token = self.next_token();
+                        match next_token.token {
+                            BorrowedToken::Number(m, _) => {
+                                self.expect_token(&BorrowedToken::RBrace)?;
+                                RepetitionQuantifier::Range(
+                                    Self::parse(n, token.span.start)?,
+                                    Self::parse(m, token.span.start)?,
+                                )
+                            }
+                            BorrowedToken::RBrace => {
+                                RepetitionQuantifier::AtLeast(Self::parse(n, token.span.start)?)
+                            }
+                            _ => {
+                                return self.expected("} or upper bound", next_token);
                             }
                         }
-                        BorrowedToken::Number(n, _) => {
-                            self.expect_token(&BorrowedToken::RBrace)?;
-                            RepetitionQuantifier::Exactly(Self::parse(n, token.span.start)?)
-                        }
-                        _ => return self.expected("quantifier range", token),
                     }
+                    BorrowedToken::Number(n, _) => {
+                        self.expect_token(&BorrowedToken::RBrace)?;
+                        RepetitionQuantifier::Exactly(Self::parse(n, token.span.start)?)
+                    }
+                    _ => return self.expected("quantifier range", token),
                 }
-                _ => {
-                    self.prev_token();
-                    break;
-                }
-            };
-            pattern = MatchRecognizePattern::Repetition(Box::new(pattern), quantifier);
+            }
+            _ => {
+                self.prev_token();
+                return Ok(pattern);
+            }
+        };
+        // A `?` right after a quantifier makes it reluctant (`A*?`,
+        // `A{2,3}?`, `A??`); Oracle admits blanks between them.
+        let reluctant = matches!(
+            &self.peek_token_ref().token,
+            BorrowedToken::Placeholder(s) if s == "?"
+        );
+        if reluctant {
+            self.advance_token();
         }
-        Ok(pattern)
+        Ok(MatchRecognizePattern::Repetition {
+            pattern: Box::new(pattern),
+            quantifier,
+            reluctant,
+        })
     }
 
     fn parse_concat_pattern(&self) -> Result<MatchRecognizePattern, ParserError> {
         let mut patterns = vec![self.parse_repetition_pattern()?];
+        // `-` closes the exclusion `{- pattern -}` the pattern is part of.
         while !matches!(
             self.peek_token().token,
-            BorrowedToken::RParen | BorrowedToken::Pipe
+            BorrowedToken::RParen | BorrowedToken::Pipe | BorrowedToken::Minus
         ) {
             patterns.push(self.parse_repetition_pattern()?);
         }

@@ -1923,12 +1923,14 @@ fn test_copy_from() {
                 filename: "data.csv".to_string(),
             },
             options: vec![],
-            legacy_options: vec![],
             values: vec![],
         }
     );
 
-    let stmt = pg().verified_stmt("COPY users FROM 'data.csv' DELIMITER ','");
+    let stmt = pg().one_statement_parses_to(
+        "COPY users FROM 'data.csv' DELIMITER ','",
+        "COPY users FROM 'data.csv' (DELIMITER ',')",
+    );
     assert_eq!(
         stmt,
         Statement::Copy {
@@ -1941,13 +1943,15 @@ fn test_copy_from() {
             target: CopyTarget::File {
                 filename: "data.csv".to_string(),
             },
-            options: vec![],
-            legacy_options: vec![CopyLegacyOption::Delimiter(',')],
+            options: vec![CopyOption::Delimiter(',')],
             values: vec![],
         }
     );
 
-    let stmt = pg().verified_stmt("COPY users FROM 'data.csv' DELIMITER ',' CSV HEADER");
+    let stmt = pg().one_statement_parses_to(
+        "COPY users FROM 'data.csv' DELIMITER ',' CSV HEADER",
+        "COPY users FROM 'data.csv' (DELIMITER ',', FORMAT csv, HEADER)",
+    );
     assert_eq!(
         stmt,
         Statement::Copy {
@@ -1960,10 +1964,10 @@ fn test_copy_from() {
             target: CopyTarget::File {
                 filename: "data.csv".to_string(),
             },
-            options: vec![],
-            legacy_options: vec![
-                CopyLegacyOption::Delimiter(','),
-                CopyLegacyOption::Csv(vec![CopyLegacyCsvOption::Header,])
+            options: vec![
+                CopyOption::Delimiter(','),
+                CopyOption::Format("csv".into()),
+                CopyOption::Header(true),
             ],
             values: vec![],
         }
@@ -2008,12 +2012,14 @@ fn test_copy_to() {
                 filename: "data.csv".to_string(),
             },
             options: vec![],
-            legacy_options: vec![],
             values: vec![],
         }
     );
 
-    let stmt = pg().verified_stmt("COPY users TO 'data.csv' DELIMITER ','");
+    let stmt = pg().one_statement_parses_to(
+        "COPY users TO 'data.csv' DELIMITER ','",
+        "COPY users TO 'data.csv' (DELIMITER ',')",
+    );
     assert_eq!(
         stmt,
         Statement::Copy {
@@ -2026,13 +2032,15 @@ fn test_copy_to() {
             target: CopyTarget::File {
                 filename: "data.csv".to_string(),
             },
-            options: vec![],
-            legacy_options: vec![CopyLegacyOption::Delimiter(',')],
+            options: vec![CopyOption::Delimiter(',')],
             values: vec![],
         }
     );
 
-    let stmt = pg().verified_stmt("COPY users TO 'data.csv' DELIMITER ',' CSV HEADER");
+    let stmt = pg().one_statement_parses_to(
+        "COPY users TO 'data.csv' DELIMITER ',' CSV HEADER",
+        "COPY users TO 'data.csv' (DELIMITER ',', FORMAT csv, HEADER)",
+    );
     assert_eq!(
         stmt,
         Statement::Copy {
@@ -2045,10 +2053,10 @@ fn test_copy_to() {
             target: CopyTarget::File {
                 filename: "data.csv".to_string(),
             },
-            options: vec![],
-            legacy_options: vec![
-                CopyLegacyOption::Delimiter(','),
-                CopyLegacyOption::Csv(vec![CopyLegacyCsvOption::Header,])
+            options: vec![
+                CopyOption::Delimiter(','),
+                CopyOption::Format("csv".into()),
+                CopyOption::Header(true),
             ],
             values: vec![],
         }
@@ -2115,12 +2123,11 @@ fn parse_copy_from() {
                 CopyOption::Header(false),
                 CopyOption::Quote('"'),
                 CopyOption::Escape('\\'),
-                CopyOption::ForceQuote(vec!["a".into(), "b".into()]),
-                CopyOption::ForceNotNull(vec!["a".into()]),
-                CopyOption::ForceNull(vec!["b".into()]),
+                CopyOption::ForceQuote(CopyForceColumns::Columns(vec!["a".into(), "b".into()])),
+                CopyOption::ForceNotNull(CopyForceColumns::Columns(vec!["a".into()])),
+                CopyOption::ForceNull(CopyForceColumns::Columns(vec!["b".into()])),
                 CopyOption::Encoding("utf8".into()),
             ],
-            legacy_options: vec![],
             values: vec![],
         }
     );
@@ -2151,7 +2158,6 @@ fn parse_copy_to() {
                 filename: "data.csv".to_string(),
             },
             options: vec![],
-            legacy_options: vec![],
             values: vec![],
         }
     );
@@ -2168,7 +2174,6 @@ fn parse_copy_to() {
             to: true,
             target: CopyTarget::Stdout,
             options: vec![CopyOption::Delimiter('|')],
-            legacy_options: vec![],
             values: vec![],
         }
     );
@@ -2188,7 +2193,6 @@ fn parse_copy_to() {
                 command: "gzip > /usr1/proj/bray/sql/country_data.gz".into(),
             },
             options: vec![],
-            legacy_options: vec![],
             values: vec![],
         }
     );
@@ -2247,101 +2251,181 @@ fn parse_copy_to() {
                 filename: "query.csv".into(),
             },
             options: vec![],
-            legacy_options: vec![],
             values: vec![],
         }
     )
 }
 
-#[test]
-fn parse_copy_from_before_v9_0() {
-    let stmt = pg().verified_stmt("COPY users FROM 'data.csv' BINARY DELIMITER ',' NULL 'null' CSV HEADER QUOTE '\"' ESCAPE '\\' FORCE NOT NULL column");
-    assert_eq!(
-        stmt,
-        Statement::Copy {
-            selection: None,
-            source: CopySource::Table {
-                table_name: ObjectName::from(vec!["users".into()]),
-                columns: vec![],
-            },
-            to: false,
-            target: CopyTarget::File {
-                filename: "data.csv".to_string(),
-            },
-            options: vec![],
-            legacy_options: vec![
-                CopyLegacyOption::Binary,
-                CopyLegacyOption::Delimiter(','),
-                CopyLegacyOption::Null("null".into()),
-                CopyLegacyOption::Csv(vec![
-                    CopyLegacyCsvOption::Header,
-                    CopyLegacyCsvOption::Quote('\"'),
-                    CopyLegacyCsvOption::Escape('\\'),
-                    CopyLegacyCsvOption::ForceNotNull(vec!["column".into()]),
-                ]),
-            ],
-            values: vec![],
-        }
-    );
+/// The options of the only COPY statement `sql` holds, checked to print in
+/// the parenthesized spelling as `canonical`.
+fn copy_options(sql: &str, canonical: &str) -> Vec<CopyOption> {
+    match pg().one_statement_parses_to(sql, canonical) {
+        Statement::Copy { options, .. } => options,
+        other => panic!("{sql}: expected COPY, got {other:?}"),
+    }
+}
 
-    // test 'AS' keyword
-    let sql = "COPY users FROM 'data.csv' DELIMITER AS ',' NULL AS 'null' CSV QUOTE AS '\"' ESCAPE AS '\\'";
+/// PostgreSQL's pre-9.0 option words read into the options their modern
+/// spelling names, in the order written (PostgreSQL 18 accepts each of
+/// these: astrm/ora/LANE_S/s4_copy_legacy_pg).
+#[test]
+fn parse_copy_before_v9_0() {
+    let columns =
+        |names: &[&str]| CopyForceColumns::Columns(names.iter().map(|name| (*name).into()).collect());
     assert_eq!(
-        pg_and_generic().one_statement_parses_to(sql, ""),
-        Statement::Copy {
-            selection: None,
-            source: CopySource::Table {
-                table_name: ObjectName::from(vec!["users".into()]),
-                columns: vec![],
-            },
-            to: false,
-            target: CopyTarget::File {
-                filename: "data.csv".to_string(),
-            },
-            options: vec![],
-            legacy_options: vec![
-                CopyLegacyOption::Delimiter(','),
-                CopyLegacyOption::Null("null".into()),
-                CopyLegacyOption::Csv(vec![
-                    CopyLegacyCsvOption::Quote('\"'),
-                    CopyLegacyCsvOption::Escape('\\'),
-                ]),
-            ],
-            values: vec![],
-        }
+        copy_options(
+            "COPY users FROM 'data.csv' BINARY DELIMITER ',' NULL 'null' CSV HEADER QUOTE '\"' \
+             ESCAPE '\\' FORCE NOT NULL a, b",
+            "COPY users FROM 'data.csv' (FORMAT binary, DELIMITER ',', NULL 'null', FORMAT csv, \
+             HEADER, QUOTE '\"', ESCAPE '\\', FORCE_NOT_NULL (a, b))",
+        ),
+        vec![
+            CopyOption::Format("binary".into()),
+            CopyOption::Delimiter(','),
+            CopyOption::Null("null".into()),
+            CopyOption::Format("csv".into()),
+            CopyOption::Header(true),
+            CopyOption::Quote('"'),
+            CopyOption::Escape('\\'),
+            CopyOption::ForceNotNull(columns(&["a", "b"])),
+        ]
+    );
+    assert_eq!(
+        copy_options(
+            "COPY users FROM 'data.csv' WITH DELIMITER AS ',' NULL AS 'null' CSV QUOTE AS '''' \
+             ESCAPE AS '!' FORCE NULL * ENCODING 'UTF8' FREEZE",
+            "COPY users FROM 'data.csv' (DELIMITER ',', NULL 'null', FORMAT csv, QUOTE '''', \
+             ESCAPE '!', FORCE_NULL *, ENCODING 'UTF8', FREEZE)",
+        ),
+        vec![
+            CopyOption::Delimiter(','),
+            CopyOption::Null("null".into()),
+            CopyOption::Format("csv".into()),
+            CopyOption::Quote('\''),
+            CopyOption::Escape('!'),
+            CopyOption::ForceNull(CopyForceColumns::All),
+            CopyOption::Encoding("UTF8".into()),
+            CopyOption::Freeze(true),
+        ]
+    );
+    assert_eq!(
+        copy_options(
+            "COPY users (a, b) TO STDOUT CSV FORCE QUOTE * HEADER",
+            "COPY users (a, b) TO STDOUT (FORMAT csv, FORCE_QUOTE *, HEADER)",
+        ),
+        vec![
+            CopyOption::Format("csv".into()),
+            CopyOption::ForceQuote(CopyForceColumns::All),
+            CopyOption::Header(true),
+        ]
+    );
+    assert_eq!(
+        copy_options(
+            "COPY users TO STDOUT CSV FORCE QUOTE a, b",
+            "COPY users TO STDOUT (FORMAT csv, FORCE_QUOTE (a, b))",
+        ),
+        vec![
+            CopyOption::Format("csv".into()),
+            CopyOption::ForceQuote(columns(&["a", "b"])),
+        ]
+    );
+    assert_eq!(
+        copy_options(
+            "COPY BINARY users TO STDOUT",
+            "COPY users TO STDOUT (FORMAT binary)"
+        ),
+        vec![CopyOption::Format("binary".into())]
+    );
+    assert_eq!(
+        copy_options(
+            "COPY users TO STDOUT USING DELIMITERS '|' WITH NULL 'N'",
+            "COPY users TO STDOUT (DELIMITER '|', NULL 'N')",
+        ),
+        vec![CopyOption::Delimiter('|'), CopyOption::Null("N".into())]
+    );
+    assert_eq!(
+        copy_options(
+            "COPY users TO STDOUT DELIMITERS '|' CSV",
+            "COPY users TO STDOUT (DELIMITER '|', FORMAT csv)",
+        ),
+        vec![CopyOption::Delimiter('|'), CopyOption::Format("csv".into())]
+    );
+    assert_eq!(
+        copy_options(
+            "COPY (SELECT 1) TO STDOUT CSV HEADER",
+            "COPY (SELECT 1) TO STDOUT (FORMAT csv, HEADER)",
+        ),
+        vec![CopyOption::Format("csv".into()), CopyOption::Header(true)]
+    );
+    assert_eq!(
+        copy_options(
+            "COPY users FROM STDIN CSV WHERE a = 7",
+            "COPY users FROM STDIN (FORMAT csv) WHERE a = 7",
+        ),
+        vec![CopyOption::Format("csv".into())]
+    );
+    // The parenthesized spelling takes `*` too.
+    assert_eq!(
+        copy_options(
+            "COPY users FROM STDIN (FORMAT csv, FORCE_NOT_NULL *, FORCE_NULL (a))",
+            "COPY users FROM STDIN (FORMAT csv, FORCE_NOT_NULL *, FORCE_NULL (a))",
+        ),
+        vec![
+            CopyOption::Format("csv".into()),
+            CopyOption::ForceNotNull(CopyForceColumns::All),
+            CopyOption::ForceNull(columns(&["a"])),
+        ]
     );
 }
 
+/// What PostgreSQL 18 refuses as a syntax error, at the word it reports
+/// (astrm/ora/LANE_S/s4_copy_legacy_pg): the Redshift options, the modern
+/// option names written unparenthesized, option values the old spelling
+/// does not take, OIDS, and the old spelling after the parenthesized one.
 #[test]
-fn parse_copy_to_before_v9_0() {
-    let stmt = pg().verified_stmt("COPY users TO 'data.csv' BINARY DELIMITER ',' NULL 'null' CSV HEADER QUOTE '\"' ESCAPE '\\' FORCE QUOTE column");
-    assert_eq!(
-        stmt,
-        Statement::Copy {
-            selection: None,
-            source: CopySource::Table {
-                table_name: ObjectName::from(vec!["users".into()]),
-                columns: vec![],
-            },
-            to: true,
-            target: CopyTarget::File {
-                filename: "data.csv".to_string(),
-            },
-            options: vec![],
-            legacy_options: vec![
-                CopyLegacyOption::Binary,
-                CopyLegacyOption::Delimiter(','),
-                CopyLegacyOption::Null("null".into()),
-                CopyLegacyOption::Csv(vec![
-                    CopyLegacyCsvOption::Header,
-                    CopyLegacyCsvOption::Quote('\"'),
-                    CopyLegacyCsvOption::Escape('\\'),
-                    CopyLegacyCsvOption::ForceQuote(vec!["column".into()]),
-                ]),
-            ],
-            values: vec![],
-        }
-    )
+fn parse_copy_refuses_what_postgres_refuses() {
+    for (sql, at) in [
+        ("COPY s4c TO STDOUT GZIP", "GZIP"),
+        ("COPY s4c TO STDOUT JSON", "JSON"),
+        ("COPY s4c TO STDOUT IGNOREHEADER 1", "IGNOREHEADER"),
+        ("COPY s4c TO STDOUT CSV IGNOREHEADER 1", "IGNOREHEADER"),
+        ("COPY s4c TO STDOUT IAM_ROLE DEFAULT", "IAM_ROLE"),
+        ("COPY s4c TO STDOUT FORMAT CSV", "FORMAT"),
+        ("COPY s4c TO STDOUT FORMAT AS CSV", "FORMAT"),
+        ("COPY s4c TO STDOUT EMPTYASNULL", "EMPTYASNULL"),
+        ("COPY s4c TO STDOUT HEADER MATCH", "MATCH"),
+        ("COPY s4c TO STDOUT CSV HEADER TRUE", "TRUE"),
+        ("COPY s4c TO STDOUT FORCE_QUOTE a", "FORCE_QUOTE"),
+        ("COPY s4c TO STDOUT CSV FORCE QUOTE (a)", "("),
+        ("COPY s4c TO STDOUT ENCODING AS 'UTF8'", "AS"),
+        ("COPY s4c TO STDOUT FREEZE TRUE", "TRUE"),
+        ("COPY s4c TO STDOUT CSV, HEADER", ","),
+        ("COPY s4c TO STDOUT DEFAULT 'x'", "DEFAULT"),
+        ("COPY s4c TO STDOUT ON_ERROR ignore", "ON_ERROR"),
+        ("COPY s4c TO STDOUT OIDS", "OIDS"),
+        ("COPY s4c TO STDOUT WITH OIDS", "OIDS"),
+        ("COPY s4c TO STDOUT WITH (FORMAT csv) CSV", "CSV"),
+        ("COPY s4c TO STDOUT CSV USING DELIMITERS '|'", "USING"),
+        ("COPY s4c TO STDOUT USING DELIMITER '|'", "DELIMITER"),
+        ("COPY s4c TO STDOUT DELIMITER 5", "5"),
+    ] {
+        let error = pg().parse_sql_statements(sql).expect_err(sql);
+        let column = sql.find(at).map(|offset| offset as u64 + 1);
+        assert_eq!(
+            error.location().map(|location| location.column),
+            column,
+            "{sql}: {error}"
+        );
+    }
+    for sql in [
+        "COPY s4c TO STDOUT CSV FORCE QUOTE",
+        "COPY s4c TO STDOUT DELIMITER",
+        "COPY s4c TO STDOUT NULL",
+        "COPY s4c TO STDOUT ENCODING",
+        "COPY s4c TO STDOUT USING DELIMITERS",
+    ] {
+        assert!(pg().parse_sql_statements(sql).is_err(), "{sql}");
+    }
 }
 
 #[test]

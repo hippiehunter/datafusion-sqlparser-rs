@@ -21,10 +21,12 @@
 
 use crate::postgres_compat::common::*;
 use sqlparser::ast::{
-    AstBox as Box, BinaryOperator, CastKind, DataType, Expr, Ident, ObjectName, UnaryOperator,
+    AstBox as Box, AttachedToken, BinaryOperator, CastKind, DataType, Expr, Ident, ObjectName,
+    SelectItem, SetExpr, Statement, UnaryOperator, Value,
 };
 use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::Location;
 
 #[test]
 fn test_double_colon_cast() {
@@ -204,7 +206,125 @@ fn pg_expr(sql: &str) -> Expr {
 fn collate(expr: Expr) -> Expr {
     Expr::Collate {
         expr: Box::new(expr),
+        collate_token: AttachedToken::empty(),
         collation: ObjectName::from(vec![Ident::with_quote('"', "C")]),
+    }
+}
+
+/// The only select-list expression of `sql`.
+fn pg_projection(sql: &str) -> Expr {
+    let statement = Parser::new(&PostgreSqlDialect {})
+        .try_with_sql(sql)
+        .and_then(|parser| parser.parse_statement())
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let Statement::Query(query) = statement else {
+        panic!("{sql}: expected a query");
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        panic!("{sql}: expected a SELECT");
+    };
+    match select.projection.as_slice() {
+        [SelectItem::UnnamedExpr(expr)] => expr.clone(),
+        other => panic!("{sql}: expected one unnamed expression, got {other:?}"),
+    }
+}
+
+/// The 1-based column of the COLLATE keyword of the first COLLATE clause in
+/// `expr`, searched through its left operands.
+fn collate_keyword_column(expr: &Expr) -> u64 {
+    match expr {
+        Expr::Collate { collate_token, .. } => {
+            assert_eq!(collate_token.0.start.line, 1);
+            collate_token.0.start.column
+        }
+        Expr::BinaryOp { left, .. } => collate_keyword_column(left),
+        Expr::Nested(inner) => collate_keyword_column(inner),
+        other => panic!("expected a COLLATE clause, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_collate_records_its_keyword() {
+    // PostgreSQL locates a refusal of the clause (42804 for an operand type
+    // without collations, 42704 for an unknown name) at the keyword; the
+    // positions are the ones PostgreSQL 18 reports for these statements
+    // (python_tests/test_ast_removal_lane_b_collation.py).
+    for (sql, column) in [
+        ("SELECT 1 COLLATE \"C\"", 10),
+        ("SELECT true COLLATE \"C\"", 13),
+        ("SELECT 'sad'::mood COLLATE \"C\"", 20),
+        ("SELECT length(c) COLLATE \"C\"", 18),
+        ("SELECT 'x' COLLATE nosuchschema.rev", 12),
+        ("SELECT (t.c COLLATE \"C\") || 'a'", 13),
+    ] {
+        assert_eq!(collate_keyword_column(&pg_projection(sql)), column, "{sql}");
+    }
+
+    // The span of the clause covers the keyword, from its operand on.
+    let expr = pg_projection("SELECT a COLLATE \"C\"");
+    let Expr::Collate { collate_token, .. } = &expr else {
+        panic!("expected COLLATE, got {expr:?}");
+    };
+    assert_eq!(collate_token.0.start, Location::new(1, 10));
+    assert_eq!(collate_token.0.end, Location::new(1, 17));
+    assert_eq!(sqlparser::ast::Spanned::span(&expr).start, Location::new(1, 8));
+
+    // Outside PostgreSQL, COLLATE binds to its prefix operand and records
+    // its keyword the same way.
+    let expr = Parser::new(&MySqlDialect {})
+        .try_with_sql("t.c COLLATE utf8mb4_bin")
+        .and_then(|parser| parser.parse_expr())
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(collate_keyword_column(&expr), 5);
+}
+
+/// PostgreSQL's grammar folds a unary minus into the numeric constant it
+/// negates (`doNegate`), so `-2147483648` is an integer constant. The parser
+/// keeps the minus and the constant as written; the planner applies the
+/// fold. Measured on PostgreSQL 18 (astrm/ora/LANE_S/s4_grammar_batch_pg):
+/// `pg_typeof(-2147483648)`, `- 2147483648`, `-(2147483648)`, `(-2)` and
+/// `- -2` are `integer`; `-(-2147483648)` and `-2147483649` are `bigint`;
+/// `-2147483648::int4` is 22003 (the cast binds first).
+#[cfg(not(feature = "bigdecimal"))]
+#[test]
+fn test_unary_minus_over_numeric_constants_is_kept_as_written() {
+    let number = |text: &str| Expr::Value(Value::Number(text.to_string(), false).into());
+    let minus = |expr: Expr| Expr::UnaryOp {
+        op: UnaryOperator::Minus,
+        expr: Box::new(expr),
+        op_token: AttachedToken::empty(),
+    };
+    assert_eq!(pg_expr("-2147483648"), minus(number("2147483648")));
+    assert_eq!(pg_expr("- 2147483648"), minus(number("2147483648")));
+    assert_eq!(
+        pg_expr("-(2147483648)"),
+        minus(Expr::Nested(Box::new(number("2147483648"))))
+    );
+    assert_eq!(pg_expr("(-2)"), Expr::Nested(Box::new(minus(number("2")))));
+    assert_eq!(pg_expr("- -2"), minus(minus(number("2"))));
+    assert_eq!(
+        pg_expr("-(-2147483648)"),
+        minus(Expr::Nested(Box::new(minus(number("2147483648")))))
+    );
+    match pg_expr("-2147483648::int4") {
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+            ..
+        } => assert!(matches!(
+            *expr,
+            Expr::Cast {
+                kind: CastKind::DoubleColon,
+                ..
+            }
+        )),
+        other => panic!("expected -(2147483648::int4), got {other:?}"),
+    }
+    match pg_expr("(-2147483648)::int4") {
+        Expr::Cast { expr, .. } => {
+            assert_eq!(*expr, Expr::Nested(Box::new(minus(number("2147483648")))))
+        }
+        other => panic!("expected (-2147483648)::int4, got {other:?}"),
     }
 }
 

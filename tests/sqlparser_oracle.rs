@@ -28,9 +28,12 @@ use sqlparser::ast::{
     SelectItem, SetExpr, SqlPsmDataType, Statement, Value, VectorFormat,
     OracleAlterOperation, OracleAlterPlSqlUnitAction, OracleCommand, OracleIsPredicate,
     OracleObjectTypeMethodModifier, OracleSystemPrivilege, AssignmentTarget, PlStatementInto,
+    AfterMatchSkip, AstBox, MatchRecognizePattern, MatchRecognizeSymbol, Measure,
+    RepetitionQuantifier, RowPatternSemantics, SymbolDefinition, UnaryOperator,
 };
 use sqlparser::dialect::{OracleDialect, PostgreSqlDialect};
 use sqlparser::parser::{OracleErrorCode, Parser, ParserError};
+use sqlparser::tokenizer::Location;
 #[cfg(feature = "visitor")]
 use core::ops::ControlFlow;
 #[cfg(feature = "visitor")]
@@ -7412,5 +7415,313 @@ fn check_conditions_and_defaults_record_where_their_text_is() {
             })
             .collect::<Vec<_>>();
         assert_eq!(defaults, ["1 + 2 /* d */", "(r)"], "{sql}");
+    }
+}
+
+/// The MATCH_RECOGNIZE clause of the only FROM item of `sql`, after checking
+/// that the statement prints as text that reads back to it.
+fn match_recognize_clause(
+    sql: &str,
+) -> (
+    Vec<Measure>,
+    Option<AfterMatchSkip>,
+    MatchRecognizePattern,
+    Vec<SymbolDefinition>,
+) {
+    let statement = parse_one(sql);
+    assert_eq!(parse_one(&statement.to_string()), statement, "{sql}");
+    let sqlparser::ast::TableFactor::MatchRecognize {
+        measures,
+        after_match_skip,
+        pattern,
+        symbols,
+        ..
+    } = oracle_first_relation(&statement)
+    else {
+        panic!("{sql}: expected MATCH_RECOGNIZE");
+    };
+    (
+        measures.clone(),
+        after_match_skip.clone(),
+        pattern.clone(),
+        symbols.clone(),
+    )
+}
+
+/// The semantics prefix of `expr` and the name of the call it qualifies.
+fn row_pattern_semantics(expr: &Expr) -> (RowPatternSemantics, String) {
+    match expr {
+        Expr::RowPatternSemantics {
+            semantics, expr, ..
+        } => match expr.as_ref() {
+            Expr::Function(function) => (*semantics, function.name.to_string()),
+            other => panic!("expected a call under {semantics}, got {other:?}"),
+        },
+        other => panic!("expected RUNNING or FINAL, got {other:?}"),
+    }
+}
+
+/// RUNNING and FINAL qualify the call after them in MEASURES and DEFINE, at
+/// any nesting, binding like unary minus; before anything else they are
+/// names, as Oracle reads them (astrm/ora/LANE_S/s4_match_recognize_grammar
+/// G8, G12; FACTS_BATCH2 F-26 fact 110).
+#[test]
+fn oracle_match_recognize_running_and_final_qualify_calls() {
+    let (measures, _, _, symbols) = match_recognize_clause(
+        "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY pos MEASURES RUNNING LAST(v) AS r, \
+         FINAL COUNT(*) AS f, FINAL LAST(v) * 2 AS d, PREV(FINAL LAST(v), 1) AS p, \
+         running + final AS s, running AS x, - RUNNING FIRST(v) AS n ONE ROW PER MATCH \
+         PATTERN (A B+) DEFINE B AS v > RUNNING LAST(v, 1) AND running > 0)",
+    );
+    let running = |name: &str| (RowPatternSemantics::Running, name.to_string());
+    let final_ = |name: &str| (RowPatternSemantics::Final, name.to_string());
+    assert_eq!(row_pattern_semantics(&measures[0].expr), running("LAST"));
+    assert_eq!(row_pattern_semantics(&measures[1].expr), final_("COUNT"));
+    match &measures[2].expr {
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Multiply,
+            ..
+        } => assert_eq!(row_pattern_semantics(left), final_("LAST")),
+        other => panic!("expected (FINAL LAST(v)) * 2, got {other:?}"),
+    }
+    match &measures[3].expr {
+        Expr::Function(prev) => {
+            let FunctionArguments::List(list) = &prev.args else {
+                panic!("expected PREV's arguments");
+            };
+            let FunctionArg::Unnamed(Arg::Expr(target)) = &list.args[0] else {
+                panic!("expected PREV's target");
+            };
+            assert_eq!(row_pattern_semantics(target), final_("LAST"));
+        }
+        other => panic!("expected PREV(FINAL LAST(v), 1), got {other:?}"),
+    }
+    assert!(matches!(
+        &measures[4].expr,
+        Expr::BinaryOp { left, op: BinaryOperator::Plus, right }
+            if matches!(left.as_ref(), Expr::Identifier(_))
+                && matches!(right.as_ref(), Expr::Identifier(_))
+    ));
+    assert!(matches!(&measures[5].expr, Expr::Identifier(name) if name.value == "running"));
+    match &measures[6].expr {
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+            ..
+        } => assert_eq!(row_pattern_semantics(expr), running("FIRST")),
+        other => panic!("expected -(RUNNING FIRST(v)), got {other:?}"),
+    }
+    match &symbols[0].definition {
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => {
+            let Expr::BinaryOp { right: bound, .. } = left.as_ref() else {
+                panic!("expected v > RUNNING LAST(v, 1)");
+            };
+            assert_eq!(row_pattern_semantics(bound), running("LAST"));
+            assert!(matches!(right.as_ref(), Expr::BinaryOp { left, .. }
+                if matches!(left.as_ref(), Expr::Identifier(_))));
+        }
+        other => panic!("expected a conjunction, got {other:?}"),
+    }
+
+    // Outside MATCH_RECOGNIZE the words are names only.
+    parse_one("SELECT running, final FROM t");
+    assert!(Parser::parse_sql(&OracleDialect {}, "SELECT RUNNING MAX(v) FROM t").is_err());
+}
+
+/// The pattern grammar: one quantifier per primary pattern with its own
+/// reluctance mark, the exclusion of any pattern, and `SKIP TO v` recorded
+/// as written (astrm/ora/LANE_S/s4_match_recognize_grammar G2-G7, G18, G19;
+/// FACTS_BATCH2 F-26 facts 103, 107, 111).
+#[test]
+fn oracle_match_recognize_pattern_grammar() {
+    let (_, skip, pattern, _) = match_recognize_clause(
+        "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY pos MEASURES MATCH_NUMBER() AS m \
+         ALL ROWS PER MATCH AFTER MATCH SKIP TO B PATTERN (A+? B*? C?? D{2,3}? E{2} F ? \
+         (G H)?? {- A* -} {- A B | C -}+ {- A {- B -} -} {- PERMUTE(A, B) -} (A+)?) \
+         DEFINE A AS v > 0)",
+    );
+    assert_eq!(skip, Some(AfterMatchSkip::To(Ident::new("B"))));
+    let symbol = |name: &str| {
+        MatchRecognizePattern::Symbol(MatchRecognizeSymbol::Named(Ident::new(name)))
+    };
+    let repeat = |pattern, quantifier, reluctant| MatchRecognizePattern::Repetition {
+        pattern: AstBox::new(pattern),
+        quantifier,
+        reluctant,
+    };
+    let exclude = |pattern| MatchRecognizePattern::Exclude(AstBox::new(pattern));
+    let group = |pattern| MatchRecognizePattern::Group(AstBox::new(pattern));
+    let concat = MatchRecognizePattern::Concat;
+    assert_eq!(
+        pattern,
+        concat(vec![
+            repeat(symbol("A"), RepetitionQuantifier::OneOrMore, true),
+            repeat(symbol("B"), RepetitionQuantifier::ZeroOrMore, true),
+            repeat(symbol("C"), RepetitionQuantifier::AtMostOne, true),
+            repeat(symbol("D"), RepetitionQuantifier::Range(2, 3), true),
+            repeat(symbol("E"), RepetitionQuantifier::Exactly(2), false),
+            repeat(symbol("F"), RepetitionQuantifier::AtMostOne, false),
+            repeat(
+                group(concat(vec![symbol("G"), symbol("H")])),
+                RepetitionQuantifier::AtMostOne,
+                true
+            ),
+            exclude(repeat(symbol("A"), RepetitionQuantifier::ZeroOrMore, false)),
+            repeat(
+                exclude(MatchRecognizePattern::Alternation(vec![
+                    concat(vec![symbol("A"), symbol("B")]),
+                    symbol("C"),
+                ])),
+                RepetitionQuantifier::OneOrMore,
+                false
+            ),
+            exclude(concat(vec![symbol("A"), exclude(symbol("B"))])),
+            exclude(MatchRecognizePattern::Permute(vec![
+                MatchRecognizeSymbol::Named(Ident::new("A")),
+                MatchRecognizeSymbol::Named(Ident::new("B")),
+            ])),
+            repeat(
+                group(repeat(symbol("A"), RepetitionQuantifier::OneOrMore, false)),
+                RepetitionQuantifier::AtMostOne,
+                false
+            ),
+        ])
+    );
+    assert_eq!(
+        pattern.to_string(),
+        "A+? B*? C?? D{2,3}? E{2} F? (G H)?? {- A* -} {- A B | C -}+ {- A {- B -} -} \
+         {- PERMUTE(A, B) -} (A+)?"
+    );
+    let (_, skip, _, _) = match_recognize_clause(
+        "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY pos MEASURES MATCH_NUMBER() AS m \
+         AFTER MATCH SKIP TO FIRST B PATTERN (A B) DEFINE A AS v > 0)",
+    );
+    assert_eq!(skip, Some(AfterMatchSkip::ToFirst(Ident::new("B"))));
+}
+
+/// Where Oracle refuses a MATCH_RECOGNIZE clause, at the token it reports
+/// (astrm/ora/LANE_S/s4_match_recognize_grammar G1, G3, G9, G10, G13, G14,
+/// G17, G20; astrm/ora/LANE_R/F26/01_unknowns E7).
+#[test]
+fn oracle_match_recognize_refusals_are_located() {
+    let clause = |measures: &str, pattern: &str| {
+        format!(
+            "SELECT * FROM s4mr MATCH_RECOGNIZE (ORDER BY pos MEASURES {measures} \
+             ONE ROW PER MATCH PATTERN ({pattern}) DEFINE A AS v > 0)"
+        )
+    };
+    for (sql, code, column) in [
+        (
+            clause("MATCH_NUMBER() AS mno", "A+*"),
+            OracleErrorCode::Ora(931),
+            110,
+        ),
+        (
+            clause("MATCH_NUMBER() AS mno", "A+??"),
+            OracleErrorCode::Ora(931),
+            111,
+        ),
+        (
+            "SELECT pos, cls FROM s4mr MATCH_RECOGNIZE (ORDER BY pos MEASURES CLASSIFIER() AS cls \
+             ALL ROWS PER MATCH PATTERN (C {- -} D) DEFINE C AS v = 1, D AS v = 2) ORDER BY pos"
+                .to_string(),
+            OracleErrorCode::Ora(931),
+            119,
+        ),
+        (
+            "SELECT * FROM rf26_mr MATCH_RECOGNIZE (ORDER BY pos MEASURES MATCH_NUMBER() AS mno \
+             ONE ROW PER MATCH PATTERN (A{2}{3}) DEFINE A AS v > 0)"
+                .to_string(),
+            OracleErrorCode::Ora(2000),
+            116,
+        ),
+    ] {
+        match Parser::parse_sql(&OracleDialect {}, &sql) {
+            Err(ParserError::GrammarRejection(rejection)) => {
+                assert_eq!(rejection.oracle_code, Some(code), "{sql}");
+                assert_eq!(rejection.location, Location::new(1, column), "{sql}");
+            }
+            other => panic!("{sql}: expected an Oracle-coded refusal, got {other:?}"),
+        }
+    }
+    for (sql, column) in [
+        (clause("RUNNING v AS r", "A+"), 69),
+        (clause("FINAL A.v AS r", "A+"), 66),
+        (clause("RUNNING RUNNING LAST(v) AS r", "A+"), 75),
+        (clause("\"RUNNING\" LAST(v) AS r", "A+"), 73),
+        (
+            "SELECT * FROM s4mr MATCH_RECOGNIZE (ORDER BY pos MEASURES MATCH_NUMBER() AS mno \
+             ONE ROW PER MATCH AFTER MATCH SKIP TO PATTERN (A B+) DEFINE B AS v > PREV(v))"
+                .to_string(),
+            127,
+        ),
+    ] {
+        let error = Parser::parse_sql(&OracleDialect {}, &sql).expect_err(&sql);
+        assert_eq!(error.location(), Some(Location::new(1, column)), "{sql}: {error}");
+    }
+}
+
+/// A PL/SQL INTO stores in variables, fields, collection elements and
+/// fields of elements (astrm/ora/LANE_P1/f42_into O13, O14), read as the
+/// targets of an assignment are.
+#[test]
+fn oracle_into_targets_are_assignable_expressions() {
+    let statement = parse_one(
+        "BEGIN \
+         SELECT v INTO c(5) FROM t; \
+         SELECT v, s INTO r.v, r.s FROM t; \
+         SELECT v INTO c(i).f FROM t; \
+         SELECT v INTO r.c(i) FROM t; \
+         UPDATE t SET v = v + 1 WHERE id = 3 RETURNING v INTO c(4); \
+         END;",
+    );
+    assert_eq!(parse_one(&statement.to_string()), statement);
+    let Statement::PlSqlBlock(block) = &statement else {
+        panic!("expected PL/SQL block");
+    };
+    let targets = |index: usize| {
+        let Statement::PlStatementInto(PlStatementInto { into, .. }) = &block.statements[index]
+        else {
+            panic!("expected a statement with INTO at {index}");
+        };
+        into.targets.clone()
+    };
+    let element = |target: &Expr, collection: &str| {
+        matches!(target, Expr::Function(function)
+            if function.name.to_string() == collection
+                && matches!(&function.args, FunctionArguments::List(list) if list.args.len() == 1))
+    };
+    assert!(element(&targets(0)[0], "c"));
+    assert_eq!(
+        targets(1),
+        [
+            Expr::CompoundIdentifier(vec![Ident::new("r"), Ident::new("v")]),
+            Expr::CompoundIdentifier(vec![Ident::new("r"), Ident::new("s")]),
+        ]
+    );
+    match &targets(2)[0] {
+        Expr::CompoundFieldAccess { root, access_chain } => {
+            assert!(element(root.as_ref(), "c"));
+            assert!(matches!(
+                access_chain.as_slice(),
+                [sqlparser::ast::AccessExpr::Dot(Expr::Identifier(field))] if field.value == "f"
+            ));
+        }
+        other => panic!("expected c(i).f, got {other:?}"),
+    }
+    assert!(element(&targets(3)[0], "r.c"));
+    assert!(element(&targets(4)[0], "c"));
+
+    for sql in [
+        "BEGIN SELECT v INTO 5 FROM t; END;",
+        "BEGIN SELECT v INTO c(1) + 1 FROM t; END;",
+        "BEGIN SELECT v INTO (c) FROM t; END;",
+    ] {
+        assert!(Parser::parse_sql(&OracleDialect {}, sql).is_err(), "{sql}");
     }
 }

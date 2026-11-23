@@ -899,6 +899,7 @@ fn test_functional_key_part() {
         ),
         Expr::Nested(Box::new(Expr::Collate {
             expr: Box::new(Expr::Identifier("col".into())),
+            collate_token: sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
             collation: ObjectName(vec![sqlparser::ast::ObjectNamePart::Identifier(
                 Ident::new("utf8mb4_bin")
             )]),
