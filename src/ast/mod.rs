@@ -8994,6 +8994,10 @@ pub enum Statement {
         /// The `CREATE` token
         create_token: AttachedToken,
         temporary: bool,
+        /// PostgreSQL's `GLOBAL` in `CREATE GLOBAL TEMPORARY SEQUENCE`: a
+        /// deprecated noise word, kept as the keyword's token so a host can
+        /// report the deprecation where it was written.
+        noise_global: Option<AttachedToken>,
         /// PostgreSQL `CREATE UNLOGGED SEQUENCE`.
         unlogged: bool,
         if_not_exists: bool,
@@ -13478,6 +13482,7 @@ impl fmt::Display for Statement {
             Statement::CreateSequence {
                 create_token: _,
                 temporary,
+                noise_global,
                 unlogged,
                 if_not_exists,
                 name,
@@ -13494,7 +13499,8 @@ impl fmt::Display for Statement {
                 };
                 write!(
                     f,
-                    "CREATE {temporary}{unlogged}SEQUENCE {if_not_exists}{name}{as_type}",
+                    "CREATE {global}{temporary}{unlogged}SEQUENCE {if_not_exists}{name}{as_type}",
+                    global = if noise_global.is_some() { "GLOBAL " } else { "" },
                     if_not_exists = if *if_not_exists { "IF NOT EXISTS " } else { "" },
                     temporary = if *temporary { "TEMPORARY " } else { "" },
                     unlogged = if *unlogged { "UNLOGGED " } else { "" },
@@ -15941,14 +15947,7 @@ impl fmt::Display for SqlOption {
                     display_comma_separated(for_values)
                 )
             }
-            SqlOption::TableSpace(tablespace_option) => {
-                write!(f, "TABLESPACE {}", tablespace_option.name)?;
-                match tablespace_option.storage {
-                    Some(StorageType::Disk) => write!(f, " STORAGE DISK"),
-                    Some(StorageType::Memory) => write!(f, " STORAGE MEMORY"),
-                    None => Ok(()),
-                }
-            }
+            SqlOption::TableSpace(tablespace_option) => write!(f, "{tablespace_option}"),
             SqlOption::Comment(comment) => match comment {
                 CommentDef::WithEq(comment) => {
                     write!(f, "COMMENT = '{comment}'")
@@ -15987,6 +15986,17 @@ pub enum StorageType {
 pub struct TablespaceOption {
     pub name: String,
     pub storage: Option<StorageType>,
+}
+
+impl fmt::Display for TablespaceOption {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "TABLESPACE {}", self.name)?;
+        match self.storage {
+            Some(StorageType::Disk) => write!(f, " STORAGE DISK"),
+            Some(StorageType::Memory) => write!(f, " STORAGE MEMORY"),
+            None => Ok(()),
+        }
+    }
 }
 
 /// A `CREATE SERVER` statement.
@@ -19977,6 +19987,20 @@ impl From<Update> for Statement {
 impl From<CreateView> for Statement {
     fn from(cv: CreateView) -> Self {
         Self::CreateView(cv)
+    }
+}
+
+impl Statement {
+    /// The statement with PostgreSQL's noise `GLOBAL` before `TEMPORARY`
+    /// recorded on the table, view or sequence it creates.
+    pub(crate) fn with_noise_global(mut self, token: Option<AttachedToken>) -> Self {
+        match &mut self {
+            Statement::CreateTable(create) => create.noise_global = token,
+            Statement::CreateView(create) => create.noise_global = token,
+            Statement::CreateSequence { noise_global, .. } => *noise_global = token,
+            _ => {}
+        }
+        self
     }
 }
 

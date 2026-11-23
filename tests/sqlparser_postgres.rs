@@ -7055,6 +7055,111 @@ fn parse_create_table_accepts_each_placement_option_by_itself() {
     pg().verified_stmt("CREATE TABLE by_tablespace (c INT) TABLESPACE fast");
 }
 
+/// PostgreSQL's `TABLESPACE` is a clause of its own, written after the
+/// storage parameters and `ON COMMIT`: it combines with either and prints
+/// where PostgreSQL writes it.
+#[test]
+fn parse_create_table_tablespace_beside_storage_parameters() {
+    for (sql, canonical) in [
+        (
+            "CREATE TABLE t (c INT) WITH (fillfactor = 70) TABLESPACE fast",
+            "CREATE TABLE t (c INT) WITH (fillfactor = 70) TABLESPACE fast",
+        ),
+        (
+            "CREATE TABLE t (c INT) TABLESPACE fast WITH (fillfactor = 70)",
+            "CREATE TABLE t (c INT) WITH (fillfactor = 70) TABLESPACE fast",
+        ),
+        (
+            "CREATE TEMPORARY TABLE t (c INT) WITH (fillfactor = 70) ON COMMIT DROP TABLESPACE fast",
+            "CREATE TEMPORARY TABLE t (c INT) WITH (fillfactor = 70) ON COMMIT DROP TABLESPACE fast",
+        ),
+        (
+            "CREATE TABLE t (c INT) TABLESPACE fast AS SELECT 1",
+            "CREATE TABLE t (c INT) TABLESPACE fast AS SELECT 1",
+        ),
+    ] {
+        let statement = pg().one_statement_parses_to(sql, canonical);
+        let Statement::CreateTable(create) = &statement else {
+            panic!("{sql} is not a CREATE TABLE");
+        };
+        assert_eq!(
+            create.tablespace.as_ref().map(|tablespace| tablespace.name.as_str()),
+            Some("fast"),
+            "{sql}"
+        );
+        assert!(
+            !matches!(&create.table_options, CreateTableOptions::Plain(_)),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "CREATE TABLE t (c INT) TABLESPACE fast TABLESPACE slow",
+        "CREATE TEMPORARY TABLE t (c INT) TABLESPACE fast ON COMMIT DROP TABLESPACE slow",
+    ] {
+        assert!(pg().parse_sql_statements(sql).is_err(), "{sql}");
+    }
+}
+
+/// PostgreSQL accepts `GLOBAL` before `TEMPORARY` as noise: the object is the
+/// session's, the keyword's position is kept, and it prints back. `GLOBAL` and
+/// `LOCAL` without `TEMPORARY` are syntax errors.
+#[test]
+fn parse_postgres_global_temporary_is_noise() {
+    let table = pg().verified_stmt("CREATE GLOBAL TEMPORARY TABLE g1 (a INT)");
+    let Statement::CreateTable(create) = &table else {
+        panic!("not a CREATE TABLE");
+    };
+    assert!(create.temporary);
+    assert_eq!(create.global, None);
+    assert_eq!(
+        create.noise_global.as_ref().map(|token| token.0.start),
+        Some(Location::new(1, 8))
+    );
+    let table = pg().one_statement_parses_to(
+        "CREATE GLOBAL TEMP TABLE g2 (a INT) ON COMMIT DELETE ROWS",
+        "CREATE GLOBAL TEMPORARY TABLE g2 (a INT) ON COMMIT DELETE ROWS",
+    );
+    assert!(matches!(
+        table,
+        Statement::CreateTable(CreateTable { global: None, noise_global: Some(_), .. })
+    ));
+    let local = pg().verified_stmt("CREATE LOCAL TEMPORARY TABLE l1 (a INT)");
+    assert!(matches!(
+        local,
+        Statement::CreateTable(CreateTable { global: Some(false), noise_global: None, .. })
+    ));
+    let view = pg().verified_stmt("CREATE GLOBAL TEMPORARY VIEW v AS SELECT 1");
+    assert!(matches!(
+        view,
+        Statement::CreateView(CreateView { temporary: true, noise_global: Some(_), .. })
+    ));
+    let sequence = pg().one_statement_parses_to(
+        "CREATE GLOBAL TEMP SEQUENCE s",
+        "CREATE GLOBAL TEMPORARY SEQUENCE s",
+    );
+    assert!(matches!(
+        sequence,
+        Statement::CreateSequence { temporary: true, noise_global: Some(_), .. }
+    ));
+    for sql in [
+        "CREATE TEMPORARY TABLE t (a INT)",
+        "CREATE TABLE t (a INT)",
+        "CREATE TEMPORARY VIEW v AS SELECT 1",
+    ] {
+        assert!(
+            !pg().verified_stmt(sql).to_string().contains("GLOBAL"),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "CREATE GLOBAL TABLE t (a INT)",
+        "CREATE GLOBAL UNLOGGED TABLE t (a INT)",
+        "CREATE LOCAL TABLE t (a INT)",
+    ] {
+        assert!(pg().parse_sql_statements(sql).is_err(), "{sql}");
+    }
+}
+
 #[test]
 fn test_table_function_with_ordinality() {
     let from = pg_and_generic()

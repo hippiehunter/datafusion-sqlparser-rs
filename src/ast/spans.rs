@@ -701,11 +701,13 @@ impl Spanned for CreateTable {
             temporary: _,     // bool
             external: _,      // bool
             global: _,        // bool
+            noise_global: _,  // keyword token
             dynamic: _,       // bool
             if_not_exists: _, // bool
             volatile: _,      // bool
             name,
             columns,
+            tablespace: _, // no span
             constraints,
             location: _, // string, no span
             query,

@@ -11339,26 +11339,38 @@ impl<'a> Parser<'a> {
         }
         let local = self.parse_one_of_keywords(&[Keyword::LOCAL]).is_some();
         let global = self.parse_one_of_keywords(&[Keyword::GLOBAL]).is_some();
-        let global: Option<bool> = if global {
+        let global_token = global.then(|| self.attached_token_from_current());
+        let temporary = self
+            .parse_one_of_keywords(&[Keyword::TEMP, Keyword::TEMPORARY])
+            .is_some();
+        // PostgreSQL accepts `GLOBAL` and `LOCAL` only before `TEMPORARY`, as
+        // noise; its `GLOBAL` is recorded for the deprecation it reports.
+        let postgres_scope = dialect_of!(self is PostgreSqlDialect);
+        if postgres_scope && (global || local) && !temporary {
+            return self.expected("TEMPORARY or TEMP", self.peek_token());
+        }
+        let noise_global = if postgres_scope { global_token } else { None };
+        let global: Option<bool> = if global && !postgres_scope {
             Some(true)
         } else if local {
             Some(false)
         } else {
             None
         };
-        let temporary = self
-            .parse_one_of_keywords(&[Keyword::TEMP, Keyword::TEMPORARY])
-            .is_some();
         let unlogged = self.parse_keyword(Keyword::UNLOGGED);
         let create_view_params = self.parse_create_view_params()?;
         if unlogged && self.parse_keyword(Keyword::SEQUENCE) {
-            return self.parse_create_sequence(create_token, temporary, unlogged);
+            return self
+                .parse_create_sequence(create_token, temporary, unlogged)
+                .map(|statement| statement.with_noise_global(noise_global));
         }
         if self.parse_keyword(Keyword::TABLE) {
             self.parse_create_table(or_replace, temporary, global, unlogged)
+                .map(|statement| statement.with_noise_global(noise_global))
         } else if self.parse_keywords(&[Keyword::RECURSIVE, Keyword::VIEW]) {
             self.prev_token();
             self.parse_create_recursive_view(or_alter, or_replace, temporary, create_view_params)
+                .map(|statement| statement.with_noise_global(noise_global))
         } else if self.peek_keyword(Keyword::MATERIALIZED)
             || self.peek_keyword(Keyword::VIEW)
             || (self.dialect.is::<OracleDialect>()
@@ -11370,6 +11382,7 @@ impl<'a> Parser<'a> {
                     || self.peek_keyword(Keyword::NONEDITIONABLE)))
         {
             self.parse_create_view(or_alter, or_replace, temporary, create_view_params)
+                .map(|statement| statement.with_noise_global(noise_global))
         } else if self.parse_keyword(Keyword::POLICY) {
             self.parse_create_policy()
         } else if self.parse_keyword(Keyword::EXTERNAL) {
@@ -11430,6 +11443,7 @@ impl<'a> Parser<'a> {
             self.parse_create_role(CreateRoleKind::Role)
         } else if self.parse_keyword(Keyword::SEQUENCE) {
             self.parse_create_sequence(create_token, temporary, unlogged)
+                .map(|statement| statement.with_noise_global(noise_global))
         } else if self.parse_keyword(Keyword::TYPE) {
             self.parse_create_type(create_token)
         } else if self.parse_keyword(Keyword::OPERATOR) {
@@ -14390,17 +14404,23 @@ impl<'a> Parser<'a> {
         let restriction_first = AttachedToken::from(self.peek_token_ref());
         let mut restriction_constraint = AttachedToken::empty();
         if self.dialect.is::<OracleDialect>() && !materialized {
+            let mut constraint_name = || -> Result<Option<Ident>, ParserError> {
+                if self.parse_keyword(Keyword::CONSTRAINT) {
+                    restriction_constraint = self.attached_token_from_current();
+                    Ok(Some(self.parse_identifier()?))
+                } else {
+                    Ok(None)
+                }
+            };
             let constraint = if self.parse_keywords(&[Keyword::WITH, Keyword::READ, Keyword::ONLY])
             {
-                Some(OracleViewConstraint::ReadOnly)
+                Some(OracleViewConstraint::ReadOnly {
+                    constraint: constraint_name()?,
+                })
             } else if self.parse_keywords(&[Keyword::WITH, Keyword::CHECK, Keyword::OPTION]) {
-                let constraint = if self.parse_keyword(Keyword::CONSTRAINT) {
-                    restriction_constraint = self.attached_token_from_current();
-                    Some(self.parse_identifier()?)
-                } else {
-                    None
-                };
-                Some(OracleViewConstraint::CheckOption { constraint })
+                Some(OracleViewConstraint::CheckOption {
+                    constraint: constraint_name()?,
+                })
             } else {
                 None
             };
@@ -14429,6 +14449,7 @@ impl<'a> Parser<'a> {
 
         Ok(CreateView {
             temporary,
+            noise_global: None,
             check_option,
             or_alter,
             name,
@@ -17452,6 +17473,24 @@ impl<'a> Parser<'a> {
             None
         };
 
+        // PostgreSQL writes `TABLESPACE` after `ON COMMIT`, and Oracle a
+        // temporary table's physical properties after it.
+        let mut tablespace = create_table_config.tablespace;
+        if on_commit.is_some()
+            && dialect_of!(self is PostgreSqlDialect | OracleDialect)
+            && self.peek_keyword(Keyword::TABLESPACE)
+        {
+            if tablespace.is_some() {
+                return Err(self.error_at_next(
+                    "TABLESPACE is specified more than once".to_string(),
+                ));
+            }
+            match self.parse_plain_option()? {
+                Some(SqlOption::TableSpace(option)) => tablespace = Some(option),
+                _ => return self.expected("tablespace name", self.peek_token()),
+            }
+        }
+
         // Parse optional `AS ( query )` or `AS EXECUTE <prepared statement>`
         let mut execute = None;
         let query = if self.parse_keyword(Keyword::AS) {
@@ -17496,6 +17535,7 @@ impl<'a> Parser<'a> {
             .on_commit(on_commit)
             .inherits(inherits)
             .table_options(create_table_config.table_options)
+            .tablespace(tablespace)
             .without_oids(create_table_config.without_oids)
             .system_versioning(system_versioning)
             .partition_by(partition_by)
@@ -17667,6 +17707,26 @@ impl<'a> Parser<'a> {
             ));
         }
 
+        // PostgreSQL's and Oracle's `TABLESPACE name` is a clause of its own,
+        // written beside the `WITH (...)` storage parameters, not one form of
+        // the option list.
+        let mut tablespace = None;
+        if dialect_of!(self is PostgreSqlDialect | OracleDialect) {
+            let mut other_options = Vec::with_capacity(plain_options.len());
+            for option in plain_options {
+                match option {
+                    SqlOption::TableSpace(_) if tablespace.is_some() => {
+                        return Err(self.error_at_next(
+                            "TABLESPACE is specified more than once".to_string(),
+                        ));
+                    }
+                    SqlOption::TableSpace(option) => tablespace = Some(option),
+                    other => other_options.push(other),
+                }
+            }
+            plain_options = other_options;
+        }
+
         let option_clause_count = usize::from(!with_options.is_empty())
             + usize::from(!table_properties.is_empty())
             + usize::from(!plain_options.is_empty());
@@ -17688,6 +17748,7 @@ impl<'a> Parser<'a> {
 
         Ok(CreateTableConfiguration {
             table_options,
+            tablespace,
             without_oids,
         })
     }
@@ -31740,6 +31801,7 @@ impl<'a> Parser<'a> {
         Ok(Statement::CreateSequence {
             create_token,
             temporary,
+            noise_global: None,
             unlogged,
             if_not_exists,
             name,

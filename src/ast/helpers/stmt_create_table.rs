@@ -31,9 +31,9 @@ use crate::ast::table_ddl::{
     CreateTableAsExecute, CreateTableWithData, TableLikeElement, TypedTableColumn,
 };
 use crate::ast::{
-    ColumnDef, CommentDef, CreateTable, CreateTableLikeKind, CreateTableOptions,
+    AttachedToken, ColumnDef, CommentDef, CreateTable, CreateTableLikeKind, CreateTableOptions,
     CreateTableSystemVersioning, Ident, ObjectName, OnCommit, OrderByExpr, PartitionBoundSpec,
-    Query, Statement, TableConstraint, TableDistribution, TableVersion,
+    Query, Statement, TableConstraint, TableDistribution, TableVersion, TablespaceOption,
 };
 
 use crate::parser::ParserError;
@@ -73,12 +73,14 @@ pub struct CreateTableBuilder {
     pub temporary: bool,
     pub external: bool,
     pub global: Option<bool>,
+    pub noise_global: Option<AttachedToken>,
     pub if_not_exists: bool,
     pub volatile: bool,
     pub dynamic: bool,
     pub name: ObjectName,
     pub columns: Vec<ColumnDef>,
     pub constraints: Vec<TableConstraint>,
+    pub tablespace: Option<TablespaceOption>,
     pub location: Option<String>,
     pub query: Option<Box<Query>>,
     pub without_rowid: bool,
@@ -112,12 +114,14 @@ impl CreateTableBuilder {
             temporary: false,
             external: false,
             global: None,
+            noise_global: None,
             if_not_exists: false,
             volatile: false,
             dynamic: false,
             name,
             columns: vec![],
             constraints: vec![],
+            tablespace: None,
             location: None,
             query: None,
             without_rowid: false,
@@ -161,6 +165,16 @@ impl CreateTableBuilder {
 
     pub fn global(mut self, global: Option<bool>) -> Self {
         self.global = global;
+        self
+    }
+
+    pub fn noise_global(mut self, noise_global: Option<AttachedToken>) -> Self {
+        self.noise_global = noise_global;
+        self
+    }
+
+    pub fn tablespace(mut self, tablespace: Option<TablespaceOption>) -> Self {
+        self.tablespace = tablespace;
         self
     }
 
@@ -318,12 +332,14 @@ impl CreateTableBuilder {
             temporary: self.temporary,
             external: self.external,
             global: self.global,
+            noise_global: self.noise_global,
             if_not_exists: self.if_not_exists,
             volatile: self.volatile,
             dynamic: self.dynamic,
             name: self.name,
             columns: self.columns,
             constraints: self.constraints,
+            tablespace: self.tablespace,
             location: self.location,
             query: self.query,
             without_rowid: self.without_rowid,
@@ -365,12 +381,14 @@ impl TryFrom<Statement> for CreateTableBuilder {
                 temporary,
                 external,
                 global,
+                noise_global,
                 if_not_exists,
                 volatile,
                 dynamic,
                 name,
                 columns,
                 constraints,
+                tablespace,
                 location,
                 query,
                 without_rowid,
@@ -400,6 +418,8 @@ impl TryFrom<Statement> for CreateTableBuilder {
                 temporary,
                 external,
                 global,
+                noise_global,
+                tablespace,
                 if_not_exists,
                 dynamic,
                 name,
@@ -442,6 +462,7 @@ impl TryFrom<Statement> for CreateTableBuilder {
 #[derive(Default)]
 pub(crate) struct CreateTableConfiguration {
     pub table_options: CreateTableOptions,
+    pub tablespace: Option<TablespaceOption>,
     pub without_oids: bool,
 }
 

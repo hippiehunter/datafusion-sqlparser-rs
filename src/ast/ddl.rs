@@ -52,7 +52,8 @@ use crate::ast::{
     FunctionDeterminismSpecifier, FunctionParallel, Ident, MaterializedViewRefreshSchedule,
     MySQLColumnPosition, ObjectName, OnCommit, OperateFunctionArg, OrderByExpr, PartitionBoundSpec,
     ProcedureSecurity, ProcedureSetConfig, Query, RoutineAttribute, SequenceOptions, Spanned,
-    SqlDataAccess, SqlMedOptionAction, SqlOption, TableVersion, TriggerEvent, TriggerExecBody,
+    SqlDataAccess, SqlMedOptionAction, SqlOption, TableVersion, TablespaceOption, TriggerEvent,
+    TriggerExecBody,
     TriggerObject, TriggerPeriod, TriggerReferencing, ValueWithSpan,
 };
 use crate::display_utils::{DisplayCommaSeparated, Indent, NewLine, SpaceOrNewline};
@@ -2932,7 +2933,14 @@ pub struct CreateTable {
     pub temporary: bool,
     pub external: bool,
     pub dynamic: bool,
+    /// `GLOBAL` (`Some(true)`) or `LOCAL` (`Some(false)`) before `TEMPORARY`,
+    /// where the dialect gives it a meaning. PostgreSQL's `GLOBAL` is noise
+    /// and is recorded in [`Self::noise_global`] instead.
     pub global: Option<bool>,
+    /// PostgreSQL's `GLOBAL` in `CREATE GLOBAL TEMPORARY TABLE`: a deprecated
+    /// noise word, kept as the keyword's token so a host can report the
+    /// deprecation where it was written.
+    pub noise_global: Option<AttachedToken>,
     pub if_not_exists: bool,
     pub volatile: bool,
     /// Table name
@@ -2942,6 +2950,10 @@ pub struct CreateTable {
     pub columns: Vec<ColumnDef>,
     pub constraints: Vec<TableConstraint>,
     pub table_options: CreateTableOptions,
+    /// PostgreSQL's and Oracle's `TABLESPACE name` clause. PostgreSQL writes
+    /// it after the `WITH (...)` storage parameters and `ON COMMIT`, so it is
+    /// not one of the [`Self::table_options`].
+    pub tablespace: Option<TablespaceOption>,
     pub location: Option<String>,
     pub query: Option<Box<Query>>,
     pub without_rowid: bool,
@@ -3025,15 +3037,11 @@ impl fmt::Display for CreateTable {
             or_replace = if self.or_replace { "OR REPLACE " } else { "" },
             unlogged = if self.unlogged { "UNLOGGED " } else { "" },
             external = if self.external { "EXTERNAL " } else { "" },
-            global = self.global
-                .map(|global| {
-                    if global {
-                        "GLOBAL "
-                    } else {
-                        "LOCAL "
-                    }
-                })
-                .unwrap_or(""),
+            global = match (self.global, &self.noise_global) {
+                (Some(true), _) | (None, Some(_)) => "GLOBAL ",
+                (Some(false), _) => "LOCAL ",
+                (None, None) => "",
+            },
             if_not_exists = if self.if_not_exists { "IF NOT EXISTS " } else { "" },
             temporary = if self.temporary { "TEMPORARY " } else { "" },
             volatile = if self.volatile { "VOLATILE " } else { "" },
@@ -3183,6 +3191,9 @@ impl fmt::Display for CreateTable {
                 None => "",
             };
             write!(f, " {on_commit}")?;
+        }
+        if let Some(tablespace) = &self.tablespace {
+            write!(f, " {tablespace}")?;
         }
         if let Some(system_versioning) = &self.system_versioning {
             write!(f, "{}", system_versioning)?;
@@ -4013,6 +4024,10 @@ pub struct CreateView {
     pub oracle: Option<OracleCreateViewOptions>,
     /// `CREATE TEMPORARY VIEW`
     pub temporary: bool,
+    /// PostgreSQL's `GLOBAL` in `CREATE GLOBAL TEMPORARY VIEW`: a deprecated
+    /// noise word, kept as the keyword's token so a host can report the
+    /// deprecation where it was written.
+    pub noise_global: Option<AttachedToken>,
     /// `WITH [ CASCADED | LOCAL ] CHECK OPTION` after the defining query.
     pub check_option: Option<ViewCheckOption>,
     /// The defining query's first token, the one after `AS`, as the parser
@@ -4033,7 +4048,8 @@ pub struct CreateView {
     /// constraint's name. Empty for a view that declares none.
     pub restriction_end: AttachedToken,
     /// The `CONSTRAINT` keyword of Oracle's `WITH CHECK OPTION CONSTRAINT
-    /// name`. Empty for a restriction clause that names no constraint.
+    /// name` or `WITH READ ONLY CONSTRAINT name`. Empty for a restriction
+    /// clause that names no constraint.
     pub restriction_constraint: AttachedToken,
 }
 
@@ -4063,7 +4079,7 @@ impl CreateView {
     }
 
     /// The source span of the `CONSTRAINT name` that ends Oracle's `WITH
-    /// CHECK OPTION CONSTRAINT name`: from the `CONSTRAINT` keyword through
+    /// CHECK OPTION` or `WITH READ ONLY`: from the `CONSTRAINT` keyword through
     /// the name. Empty for a restriction clause that names no constraint.
     pub fn restriction_constraint_span(&self) -> Span {
         if self.restriction_constraint.0 == Span::empty() || self.restriction_end.0 == Span::empty()
@@ -4148,7 +4164,9 @@ pub struct OracleObjectView {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub enum OracleViewConstraint {
-    ReadOnly,
+    /// `WITH READ ONLY [ CONSTRAINT name ]`
+    ReadOnly { constraint: Option<Ident> },
+    /// `WITH CHECK OPTION [ CONSTRAINT name ]`
     CheckOption { constraint: Option<Ident> },
 }
 
@@ -4182,7 +4200,8 @@ impl fmt::Display for CreateView {
         }
         write!(
             f,
-            "{temporary}{materialized}VIEW {if_not_exists}{name}",
+            "{global}{temporary}{materialized}VIEW {if_not_exists}{name}",
+            global = if self.noise_global.is_some() { "GLOBAL " } else { "" },
             temporary = if self.temporary { "TEMPORARY " } else { "" },
             materialized = if self.materialized {
                 "MATERIALIZED "
@@ -4284,14 +4303,18 @@ impl fmt::Display for CreateView {
             .as_ref()
             .and_then(|oracle| oracle.constraint.as_ref())
         {
-            match constraint {
-                OracleViewConstraint::ReadOnly => f.write_str(" WITH READ ONLY")?,
+            let name = match constraint {
+                OracleViewConstraint::ReadOnly { constraint } => {
+                    f.write_str(" WITH READ ONLY")?;
+                    constraint
+                }
                 OracleViewConstraint::CheckOption { constraint } => {
                     f.write_str(" WITH CHECK OPTION")?;
-                    if let Some(name) = constraint {
-                        write!(f, " CONSTRAINT {name}")?;
-                    }
+                    constraint
                 }
+            };
+            if let Some(name) = name {
+                write!(f, " CONSTRAINT {name}")?;
             }
         }
         Ok(())

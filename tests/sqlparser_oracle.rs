@@ -2794,7 +2794,9 @@ fn oracle_relational_and_object_views_are_typed() {
             oracle: Some(sqlparser::ast::OracleCreateViewOptions {
                 force: Some(true),
                 editioning: Some(true),
-                constraint: Some(sqlparser::ast::OracleViewConstraint::ReadOnly),
+                constraint: Some(sqlparser::ast::OracleViewConstraint::ReadOnly {
+                    constraint: None
+                }),
                 ..
             }),
             columns,
@@ -2823,6 +2825,88 @@ fn oracle_relational_and_object_views_are_typed() {
 
     for statement in [relational, object] {
         assert_eq!(parse_one(&statement.to_string()), statement);
+    }
+}
+
+/// A view's restriction clause may name its constraint, `WITH READ ONLY` as
+/// `WITH CHECK OPTION` does; the name belongs to the clause, whose span ends
+/// with it, and the statement prints back to itself.
+#[test]
+fn oracle_view_restrictions_name_their_constraint() {
+    for (sql, read_only, name) in [
+        ("CREATE VIEW v AS SELECT id FROM t WITH READ ONLY", true, None),
+        (
+            "CREATE VIEW v AS SELECT id FROM t WITH READ ONLY CONSTRAINT v_ro",
+            true,
+            Some("v_ro"),
+        ),
+        (
+            "CREATE VIEW v AS SELECT id FROM t with read only /* c */ constraint V_RO2",
+            true,
+            Some("V_RO2"),
+        ),
+        (
+            "CREATE VIEW v AS SELECT id FROM t WITH CHECK OPTION CONSTRAINT \"v_Ck\"",
+            false,
+            Some("v_Ck"),
+        ),
+        ("CREATE VIEW v AS SELECT id FROM t WITH CHECK OPTION", false, None),
+    ] {
+        let statement = parse_one(sql);
+        let Statement::CreateView(create) = &statement else {
+            panic!("{sql} is not a CREATE VIEW");
+        };
+        let (written_read_only, written_name) = match create
+            .oracle
+            .as_ref()
+            .and_then(|oracle| oracle.constraint.as_ref())
+        {
+            Some(sqlparser::ast::OracleViewConstraint::ReadOnly { constraint }) => {
+                (true, constraint.as_ref())
+            }
+            Some(sqlparser::ast::OracleViewConstraint::CheckOption { constraint }) => {
+                (false, constraint.as_ref())
+            }
+            None => panic!("{sql} declares no restriction"),
+        };
+        assert_eq!(written_read_only, read_only, "{sql}");
+        assert_eq!(
+            written_name.map(|name| name.value.to_uppercase()),
+            name.map(str::to_uppercase),
+            "{sql}"
+        );
+        assert_eq!(
+            create.restriction_constraint_span() == sqlparser::tokenizer::Span::empty(),
+            name.is_none(),
+            "{sql}"
+        );
+        assert_eq!(parse_one(&statement.to_string()), statement, "{sql}");
+    }
+    for sql in [
+        "CREATE VIEW v AS SELECT id FROM t WITH READ ONLY WITH CHECK OPTION",
+        "CREATE VIEW v AS SELECT id FROM t WITH READ ONLY CONSTRAINT",
+    ] {
+        assert!(Parser::parse_sql(&OracleDialect {}, sql).is_err(), "{sql}");
+    }
+}
+
+/// Oracle's `GLOBAL TEMPORARY` declares a global temporary table, and its
+/// `TABLESPACE` is the table's own clause beside `DEFAULT COLLATION`.
+#[test]
+fn oracle_global_temporary_table_and_tablespace_are_typed() {
+    for sql in [
+        "CREATE GLOBAL TEMPORARY TABLE t (a NUMBER) ON COMMIT PRESERVE ROWS TABLESPACE temp",
+        "CREATE TABLE t (a NUMBER) TABLESPACE users DEFAULT COLLATION BINARY_CI",
+        "CREATE TABLE t (a NUMBER) DEFAULT COLLATION BINARY_CI TABLESPACE users",
+    ] {
+        let statement = parse_one(sql);
+        let Statement::CreateTable(create) = &statement else {
+            panic!("{sql} is not a CREATE TABLE");
+        };
+        assert!(create.noise_global.is_none(), "{sql}");
+        assert_eq!(create.global == Some(true), create.temporary, "{sql}");
+        assert!(create.tablespace.is_some(), "{sql}");
+        assert_eq!(parse_one(&statement.to_string()), statement, "{sql}");
     }
 }
 
