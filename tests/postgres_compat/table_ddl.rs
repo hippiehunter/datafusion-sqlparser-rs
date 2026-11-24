@@ -1026,6 +1026,32 @@ fn create_table_index_constraint_validity_and_inheritance() {
     }
 }
 
+/// A partition key element that calls a function, by a qualified name or
+/// not, is an expression; it renders parenthesized, which reads back as the
+/// same key.
+#[test]
+fn partition_keys_call_functions_by_qualified_names() {
+    for (sql, canonical) in [
+        (
+            "CREATE TABLE t (a INT) PARTITION BY RANGE (f(a))",
+            "CREATE TABLE t (a INT) PARTITION BY RANGE ((f(a)))",
+        ),
+        (
+            "CREATE TABLE t (a INT) PARTITION BY RANGE (s.f(a))",
+            "CREATE TABLE t (a INT) PARTITION BY RANGE ((s.f(a)))",
+        ),
+        (
+            "CREATE TABLE t (a INT, b TEXT) PARTITION BY LIST (s.f(a), b)",
+            "CREATE TABLE t (a INT, b TEXT) PARTITION BY LIST ((s.f(a)), b)",
+        ),
+    ] {
+        let parsed = try_parse_pg(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(parsed.len(), 1, "{sql}");
+        assert_eq!(parsed[0].to_string(), canonical, "{sql}");
+        assert_eq!(verified(canonical), parsed[0], "{sql}");
+    }
+}
+
 #[test]
 fn create_table_inherits_precedes_partitioning_and_storage() {
     verified("CREATE TABLE c (a INT) INHERITS (p) PARTITION BY RANGE (a)");

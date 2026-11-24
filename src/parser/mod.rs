@@ -32961,9 +32961,23 @@ impl<'a> Parser<'a> {
                 p.expect_token(&BorrowedToken::RParen)?;
                 PartitionKeyExpr::Expr(expr)
             } else {
-                // Check if this is a function call (word followed by '(')
-                let is_func = matches!(p.peek_token().token, BorrowedToken::Word(_))
-                    && p.peek_nth_token(1).token == Token::LParen;
+                // A function call: a name, qualified or not, followed by '('.
+                let is_func = {
+                    let mut at = 0;
+                    loop {
+                        if !matches!(p.peek_nth_token(at).token, BorrowedToken::Word(_)) {
+                            break false;
+                        }
+                        let next = p.peek_nth_token(at + 1).token;
+                        if next == Token::LParen {
+                            break true;
+                        }
+                        if next != Token::Period {
+                            break false;
+                        }
+                        at += 2;
+                    }
+                };
                 if is_func {
                     let expr = p.parse_expr()?;
                     PartitionKeyExpr::Expr(expr)
