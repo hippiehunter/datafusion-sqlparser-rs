@@ -851,6 +851,26 @@ fn oracle_bare_begin_is_a_transaction_but_begin_end_is_plsql() {
 }
 
 #[test]
+fn oracle_begin_inside_a_plsql_body_always_opens_a_block() {
+    // `BEGIN work;` would start a transaction at the top level; inside a
+    // PL/SQL body it opens a block that calls the procedure WORK.
+    let statement = parse_one(
+        "DECLARE PROCEDURE work IS BEGIN NULL; END; \
+         BEGIN BEGIN work; EXCEPTION WHEN OTHERS THEN NULL; END; END;",
+    );
+    let Statement::PlSqlBlock(block) = &statement else {
+        panic!("expected PL/SQL block");
+    };
+    let [Statement::PlSqlBlock(nested)] = block.statements.as_slice() else {
+        panic!("expected one nested block, got {:?}", block.statements);
+    };
+    assert!(matches!(
+        nested.statements.as_slice(),
+        [Statement::PlSqlProcedureCall(function)] if function.name.to_string() == "WORK"
+    ));
+}
+
+#[test]
 fn oracle_plsql_block_declarations_are_typed() {
     let statement = parse_one(
         "DECLARE \

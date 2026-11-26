@@ -1938,8 +1938,12 @@ impl<'a> Parser<'a> {
                     Keyword::REVOKE => self.parse_revoke(),
                     Keyword::REASSIGN => self.parse_reassign_owned(),
                     Keyword::START => self.parse_start_transaction(),
+                    // Inside a PL/SQL body BEGIN always opens a nested block,
+                    // whatever follows it: `BEGIN work; ... END;` calls the
+                    // procedure WORK, which no transaction statement is.
                     Keyword::BEGIN
                         if self.dialect.is::<OracleDialect>()
+                            && !self.in_procedural_body()
                             && self.begin_starts_transaction() =>
                     {
                         self.parse_begin()
