@@ -167,6 +167,13 @@ impl Dialect for OracleDialect {
             {
                 Some(Ok(self.prec_value(Precedence::Like)))
             }
+            // Oracle has no `%` operator: before a name it is the attribute
+            // indicator (`SQL%ROWCOUNT`, `c%ROWCOUNT`,
+            // `SQL%BULK_EXCEPTIONS(j).ERROR_INDEX`), which binds tighter than
+            // `||` and `*` (`'x' || SQL%ROWCOUNT`).
+            (BorrowedToken::Mod, BorrowedToken::Word(_)) => {
+                Some(Ok(self.prec_value(Precedence::DoubleColon)))
+            }
             _ => None,
         }
     }

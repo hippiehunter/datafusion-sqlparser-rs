@@ -10846,6 +10846,22 @@ fn parse_xmltable_passing_namespaces_and_column_options() {
         pg().one_statement_parses_to(sql, canonical);
     }
 
+    // A PATH or DEFAULT value is read as a column definition's DEFAULT is: a
+    // `NOT NULL` after it is the column's nullability, not `IS NOT NULL`.
+    for sql in [
+        "SELECT * FROM XMLTABLE('/r' PASSING doc COLUMNS x TEXT PATH 'n' DEFAULT 'x' NOT NULL)",
+        "SELECT * FROM XMLTABLE('/r' PASSING doc COLUMNS x TEXT PATH 'n' NOT NULL)",
+    ] {
+        let (_, _, columns) = xml_table(sql);
+        let XmlTableColumnOption::NamedInfo { path, default, nullable, .. } = &columns[0].option
+        else {
+            panic!("{sql}: expected a typed column, got {columns:?}");
+        };
+        assert!(matches!(path, Some(Expr::Value(_))), "{sql}: {path:?}");
+        assert!(matches!(default, None | Some(Expr::Value(_))), "{sql}: {default:?}");
+        assert!(!nullable, "{sql}");
+    }
+
     let column = "SELECT * FROM XMLTABLE('/r' PASSING doc COLUMNS a TEXT ";
     for (options, message, column_number) in [
         ("PATH 'x' PATH 'y'", "only one PATH value per column is allowed", 65),

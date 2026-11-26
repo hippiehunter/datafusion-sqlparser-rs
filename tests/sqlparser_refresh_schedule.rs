@@ -97,6 +97,26 @@ fn layout_does_not_change_the_schedule() {
     assert_eq!(one_line, spread);
 }
 
+/// `REFRESH SCHEDULE` after the query's last table or select item opens the
+/// schedule clause; the `REFRESH` is not that item's alias.
+#[test]
+fn refresh_after_a_table_or_select_item_opens_the_schedule() {
+    for query in ["SELECT a FROM t", "SELECT 1 AS a, 2"] {
+        let sql =
+            format!("CREATE MATERIALIZED VIEW mv AS {query} REFRESH SCHEDULE EVERY '5 minutes'");
+        let statement = parse(&sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(parse(&statement.to_string()).unwrap(), statement, "{sql}");
+        let Statement::CreateView(create) = statement else {
+            panic!("expected CREATE MATERIALIZED VIEW");
+        };
+        assert_eq!(
+            create.refresh_schedule.map(|schedule| schedule.every.micros),
+            Some(5 * MINUTE),
+            "{sql}"
+        );
+    }
+}
+
 #[test]
 fn alter_schedule_and_none() {
     for (sql, expected) in [

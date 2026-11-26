@@ -18,7 +18,7 @@ use sqlparser::ast::{
     HierarchicalPseudoColumn, ListQuantifier, OracleVectorKeyword, VectorDistanceMetric,
     VectorDistanceOperator, VectorElementFormat, VectorUnconstrainedPosition, FunctionArg,
     FunctionArgExpr as Arg,
-    ConnectBy, Query, SetOperator, SetQuantifier,
+    ConnectBy, GroupByExpr, Query, SetOperator, SetQuantifier,
     Action, AlterColumnOperation, BinaryOperator, AlterTableOperation, AlternativeQuotedString, DataType, Expr,
     FunctionArgumentClause, FunctionArguments, GeneratedAs, GrantObjects, GraphPropertiesClause,
     Ident, IdentityColumnOption, IntervalFields, JsonOnBehavior, JsonPredicateMode,
@@ -2655,6 +2655,33 @@ fn oracle_fetch_percent_is_oracle_only() {
     assert!(Parser::parse_sql(&PostgreSqlDialect {}, sql).is_err());
 }
 
+/// Oracle's row-limiting count is any expression; PostgreSQL's is a constant
+/// or a `c_expr`, so an operator after its first operand ends the clause.
+#[test]
+fn oracle_fetch_count_is_an_expression() {
+    let sql = "SELECT foo FROM bar ORDER BY foo FETCH FIRST :n + 1 ROWS ONLY";
+    let statement = parse_one(sql);
+    let Statement::Query(query) = &statement else {
+        panic!("expected query");
+    };
+    assert!(
+        matches!(
+            query.fetch.as_deref(),
+            Some(sqlparser::ast::Fetch {
+                quantity: Some(Expr::BinaryOp { op: BinaryOperator::Plus, .. }),
+                ..
+            })
+        ),
+        "{statement:?}"
+    );
+    assert_eq!(parse_one(&statement.to_string()), statement);
+    assert!(Parser::parse_sql(
+        &PostgreSqlDialect {},
+        "SELECT foo FROM bar ORDER BY foo FETCH FIRST 2 + 1 ROWS ONLY"
+    )
+    .is_err());
+}
+
 #[test]
 fn oracle_group_by_vector_is_typed() {
     let statement = parse_one(
@@ -5225,6 +5252,53 @@ fn oracle_hierarchical_clauses_round_trip() {
     assert!(matches!(&relationships[0], Expr::BinaryOp { left, .. } if matches!(left.as_ref(), Expr::Prior(..))));
 }
 
+/// Oracle writes the hierarchical clause after WHERE and before GROUP BY, and
+/// the printer writes it there.
+#[test]
+fn oracle_hierarchical_clause_precedes_group_by() {
+    let sql = "SELECT grp, COUNT(*) n FROM s1_h WHERE seq > 0 START WITH seq = 1 \
+               CONNECT BY PRIOR id = pid GROUP BY grp HAVING COUNT(*) > 1";
+    let statement = assert_oracle_round_trip(sql);
+    let Statement::Query(query) = &statement else {
+        panic!("expected query");
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        panic!("expected select");
+    };
+    assert!(select.connect_by.is_some(), "{sql}");
+    assert!(select.having.is_some(), "{sql}");
+    assert!(
+        matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if exprs.len() == 1),
+        "{sql}"
+    );
+    let printed = statement.to_string();
+    let connect_by = printed.find("CONNECT BY").expect("CONNECT BY printed");
+    let group_by = printed.find("GROUP BY").expect("GROUP BY printed");
+    assert!(connect_by < group_by, "{printed}");
+}
+
+/// Oracle has no `%` operator: before a name it is the attribute indicator,
+/// which binds tighter than `||` and `*`.
+#[test]
+fn oracle_attribute_indicator_binds_tighter_than_concatenation() {
+    for (sql, outer) in [
+        ("SELECT 'x' || c%ROWCOUNT FROM dual", BinaryOperator::StringConcat),
+        ("SELECT 2 * SQL%ROWCOUNT FROM dual", BinaryOperator::Multiply),
+        (
+            "SELECT 'x' || SQL%BULK_EXCEPTIONS(j).ERROR_INDEX FROM dual",
+            BinaryOperator::StringConcat,
+        ),
+    ] {
+        let (expr, _) = first_select_item(sql);
+        assert!(
+            matches!(&expr, Expr::BinaryOp { op, right, .. }
+                if *op == outer
+                    && matches!(right.as_ref(), Expr::BinaryOp { op: BinaryOperator::Modulo, .. })),
+            "{sql}: {expr:?}"
+        );
+    }
+}
+
 /// Oracle's vector distance operators are typed by their metric
 /// and bind looser than `+`, `*` and `||` and tighter than the comparisons;
 /// a chain associates to the left.
@@ -7675,6 +7749,26 @@ fn oracle_match_recognize_pattern_grammar() {
          AFTER MATCH SKIP TO FIRST B PATTERN (A B) DEFINE A AS v > 0)",
     );
     assert_eq!(skip, Some(AfterMatchSkip::ToFirst(Ident::new("B"))));
+}
+
+/// A derived table is a row pattern's input as a named table is.
+#[test]
+fn oracle_match_recognize_reads_a_derived_table() {
+    let sql = "SELECT * FROM (SELECT pos, v FROM t WHERE v > 0) MATCH_RECOGNIZE (ORDER BY pos \
+               MEASURES MATCH_NUMBER() AS m ONE ROW PER MATCH PATTERN (A B+) \
+               DEFINE B AS v > PREV(v))";
+    let (measures, _, _, symbols) = match_recognize_clause(sql);
+    assert_eq!((measures.len(), symbols.len()), (1, 1), "{sql}");
+    let statement = parse_one(sql);
+    let sqlparser::ast::TableFactor::MatchRecognize { table, .. } =
+        oracle_first_relation(&statement)
+    else {
+        panic!("{sql}: expected MATCH_RECOGNIZE");
+    };
+    assert!(
+        matches!(table.as_ref(), sqlparser::ast::TableFactor::Derived { .. }),
+        "{table:?}"
+    );
 }
 
 /// Where Oracle refuses a MATCH_RECOGNIZE clause, at the token it reports.

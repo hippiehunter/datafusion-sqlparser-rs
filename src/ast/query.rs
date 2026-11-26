@@ -897,6 +897,12 @@ impl Select {
             SpaceOrNewline.fmt(f)?;
             Indent(selection).fmt(f)?;
         }
+        // The hierarchical clause is written where Oracle writes it: after
+        // WHERE and before GROUP BY.
+        if let Some(ref connect_by) = self.connect_by {
+            SpaceOrNewline.fmt(f)?;
+            connect_by.fmt(f)?;
+        }
         match &self.group_by {
             GroupByExpr::All(_) => {
                 SpaceOrNewline.fmt(f)?;
@@ -930,10 +936,6 @@ impl Select {
             f.write_str("WINDOW")?;
             SpaceOrNewline.fmt(f)?;
             display_comma_separated(&self.named_window).fmt(f)?;
-        }
-        if let Some(ref connect_by) = self.connect_by {
-            SpaceOrNewline.fmt(f)?;
-            connect_by.fmt(f)?;
         }
         Ok(())
     }

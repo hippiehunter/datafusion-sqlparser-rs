@@ -23160,6 +23160,16 @@ impl<'a> Parser<'a> {
 
         let next_token = self.next_token();
         match next_token.token {
+            // `REFRESH SCHEDULE` opens a materialized view's schedule clause after
+            // its query, so the `REFRESH` is not an alias of the item before it.
+            BorrowedToken::Word(w)
+                if !after_as
+                    && w.keyword == Keyword::REFRESH
+                    && self.peek_keyword(Keyword::SCHEDULE) =>
+            {
+                self.prev_token();
+                Ok(None)
+            }
             // With a list of reserved keywords, a word after the `AS` keyword is an
             // alias, and so is any word the list does not hold.
             BorrowedToken::Word(w)
@@ -25364,6 +25374,9 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        // Oracle writes the hierarchical clause after WHERE and before GROUP BY;
+        // when it is not there it is read after the WINDOW clause below.
+        let connect_by = self.parse_optional_connect_by()?;
         self.parse_plpgsql_select_into(&mut into, &mut pl_into)?;
 
         let group_by = self
@@ -25391,15 +25404,9 @@ impl<'a> Parser<'a> {
             vec![]
         };
 
-        let connect_by = if self.features.supports_connect_by
-            && self
-                .parse_one_of_keywords(&[Keyword::START, Keyword::CONNECT])
-                .is_some()
-        {
-            self.prev_token();
-            Some(Box::new(self.parse_connect_by()?))
-        } else {
-            None
+        let connect_by = match connect_by {
+            Some(connect_by) => Some(connect_by),
+            None => self.parse_optional_connect_by()?,
         };
 
         self.parse_plpgsql_select_into(&mut into, &mut pl_into)?;
@@ -25444,6 +25451,21 @@ impl<'a> Parser<'a> {
         let res = f(self);
         self.state.set(current_state);
         res
+    }
+
+    /// The hierarchical query clause (`START WITH` and `CONNECT BY`, in either
+    /// order) when the dialect has one and the next keyword opens it.
+    fn parse_optional_connect_by(&self) -> Result<Option<Box<ConnectBy>>, ParserError> {
+        if self.features.supports_connect_by
+            && self
+                .parse_one_of_keywords(&[Keyword::START, Keyword::CONNECT])
+                .is_some()
+        {
+            self.prev_token();
+            Ok(Some(Box::new(self.parse_connect_by()?)))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn parse_connect_by(&self) -> Result<ConnectBy, ParserError> {
@@ -26520,6 +26542,12 @@ impl<'a> Parser<'a> {
                         _ => unreachable!(),
                     }
                 }
+                // A derived table is a row pattern's input as a named table is.
+                if self.features.supports_match_recognize
+                    && self.parse_keyword(Keyword::MATCH_RECOGNIZE)
+                {
+                    table = self.parse_match_recognize(table)?;
+                }
                 return Ok(table);
             }
 
@@ -27073,6 +27101,9 @@ impl<'a> Parser<'a> {
                 )
             };
 
+            // PATH and DEFAULT values are read as a column definition's
+            // DEFAULT is, so a `NOT NULL` after one is the column's
+            // nullability (`DEFAULT 'x' NOT NULL`), not `IS NOT NULL`.
             loop {
                 let start = self.peek_token_ref().span.start;
                 if self.parse_keyword(Keyword::PATH) {
@@ -27082,9 +27113,12 @@ impl<'a> Parser<'a> {
                             start,
                         ));
                     }
-                    path = Some(self.parse_expr()?);
+                    path = Some(
+                        self.with_state(ColumnDefinition, |p| p.parse_column_option_expr())?,
+                    );
                 } else if self.parse_keyword(Keyword::DEFAULT) {
-                    let value = self.parse_expr()?;
+                    let value =
+                        self.with_state(ColumnDefinition, |p| p.parse_column_option_expr())?;
                     let slot_taken = if self.parse_keywords(&[Keyword::ON, Keyword::EMPTY]) {
                         default_on_empty.replace(value).is_some()
                     } else if self.parse_keywords(&[Keyword::ON, Keyword::ERROR]) {
@@ -31079,13 +31113,19 @@ impl<'a> Parser<'a> {
         {
             (None, false)
         } else {
-            // PostgreSQL's `select_fetch_first_value`: a signed numeric
-            // constant, or a `c_expr` (a literal, parameter, column reference,
-            // function call or parenthesized expression), which is the form
-            // `FETCH FIRST (n) ROWS WITH TIES` that pg_get_viewdef prints.
-            let quantity = match self.peek_token_ref().token {
-                BorrowedToken::Plus | BorrowedToken::Minus => self.parse_number()?,
-                _ => self.parse_prefix()?,
+            // Oracle's row-limiting count is any expression (`FETCH FIRST
+            // :n + 1 ROWS ONLY`). PostgreSQL's `select_fetch_first_value`: a
+            // signed numeric constant, or a `c_expr` (a literal, parameter,
+            // column reference, function call or parenthesized expression),
+            // which is the form `FETCH FIRST (n) ROWS WITH TIES` that
+            // pg_get_viewdef prints.
+            let quantity = if self.dialect.is::<OracleDialect>() {
+                self.parse_expr()?
+            } else {
+                match self.peek_token_ref().token {
+                    BorrowedToken::Plus | BorrowedToken::Minus => self.parse_number()?,
+                    _ => self.parse_prefix()?,
+                }
             };
             // `PERCENT` is Oracle's row-limiting clause, and the xfODBC
             // client grammar's (`TOP n PERCENT`); PostgreSQL has none, so
