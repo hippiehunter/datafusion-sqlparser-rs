@@ -29734,10 +29734,15 @@ impl<'a> Parser<'a> {
         self.expect_keyword(Keyword::INTO)?;
         let table = self.parse_object_name(false)?;
         let columns = self.parse_parenthesized_column_list(Optional, false)?;
-        self.expect_keyword(Keyword::VALUES)?;
-        self.expect_token(&BorrowedToken::LParen)?;
-        let values = self.parse_comma_separated(Parser::parse_expr)?;
-        self.expect_token(&BorrowedToken::RParen)?;
+        // Without VALUES the target takes the subquery's select list.
+        let values = if self.parse_keyword(Keyword::VALUES) {
+            self.expect_token(&BorrowedToken::LParen)?;
+            let values = self.parse_comma_separated(Parser::parse_expr)?;
+            self.expect_token(&BorrowedToken::RParen)?;
+            values
+        } else {
+            Vec::new()
+        };
         Ok(OracleMultiTableInsertTarget {
             table,
             columns,

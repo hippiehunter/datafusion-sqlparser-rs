@@ -540,6 +540,8 @@ pub struct OracleMultiTableInsertBranch {
 pub struct OracleMultiTableInsertTarget {
     pub table: ObjectName,
     pub columns: Vec<Ident>,
+    /// The `VALUES (...)` clause; empty when the clause is omitted, and the
+    /// target takes the subquery's select list.
     pub values: Vec<Expr>,
 }
 
@@ -549,7 +551,10 @@ impl Display for OracleMultiTableInsertTarget {
         if !self.columns.is_empty() {
             write!(f, " ({})", display_comma_separated(&self.columns))?;
         }
-        write!(f, " VALUES ({})", display_comma_separated(&self.values))
+        if !self.values.is_empty() {
+            write!(f, " VALUES ({})", display_comma_separated(&self.values))?;
+        }
+        Ok(())
     }
 }
 
