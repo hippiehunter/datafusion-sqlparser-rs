@@ -1252,6 +1252,34 @@ mod document {
             );
         }
 
+        /// A PREPARE records the first token of the statement it prepares, so
+        /// the statement's text starts there even where no AST node owns that
+        /// token, as for a VALUES statement's keyword and its row's `(`.
+        #[test]
+        fn prepare_records_where_its_statement_starts() {
+            for (sql, expected) in [
+                ("PREPARE pv AS VALUES (1, 'v')", "VALUES (1, 'v')"),
+                (
+                    "PREPARE pq (INT) AS\n  (SELECT $1) ORDER BY 1",
+                    "(SELECT $1) ORDER BY 1",
+                ),
+            ] {
+                let document = ParsedSql::parse(&PostgreSqlDialect {}, sql).unwrap();
+                let Statement::Prepare {
+                    statement_token, ..
+                } = &document.statements()[0]
+                else {
+                    panic!("expected PREPARE")
+                };
+                let end = document.statement_span(0).unwrap().end;
+                assert_eq!(
+                    document.source_for_span(Span::new(statement_token.0.start, end)),
+                    Some(expected),
+                    "{sql}"
+                );
+            }
+        }
+
         #[cfg(feature = "std")]
         #[test]
         fn deeply_nested_document_drops_without_stack_overflow() {

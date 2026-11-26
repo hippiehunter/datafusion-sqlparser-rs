@@ -937,6 +937,10 @@ enum ParserState {
 pub struct Parser<'a> {
     /// The tokens
     tokens: Vec<TokenWithSpan<'a>>,
+    /// The text [`Parser::try_with_sql`] tokenized, `None` for a parser
+    /// handed its tokens. Its tokens leave out comments, so the text is what
+    /// places the end of the input past a comment after the last token.
+    source: Option<&'a str>,
     /// Whether the token stream contains whitespace/comment trivia.
     tokens_include_whitespace: bool,
     /// The index of the first unprocessed token in [`Parser::tokens`].
@@ -998,6 +1002,7 @@ impl<'a> Parser<'a> {
         let features = dialect.features();
         Self {
             tokens: vec![],
+            source: None,
             tokens_include_whitespace: false,
             index: Cell::new(0),
             state: Cell::new(ParserState::Normal),
@@ -1510,16 +1515,18 @@ impl<'a> Parser<'a> {
         let tokens_include_whitespace = tokens
             .iter()
             .any(|token| matches!(token.token, BorrowedToken::Whitespace(_)));
-        self.with_tokens_with_locations_and_whitespace(tokens, tokens_include_whitespace)
+        self.with_tokens_with_locations_and_whitespace(tokens, tokens_include_whitespace, None)
     }
 
     fn with_tokens_with_locations_and_whitespace(
         mut self,
         tokens: Vec<TokenWithSpan<'a>>,
         tokens_include_whitespace: bool,
+        source: Option<&'a str>,
     ) -> Self {
         self.tokens_include_whitespace = tokens_include_whitespace;
         self.tokens = tokens;
+        self.source = source;
         self.index = Cell::new(0);
         self.error_tracker.reset();
         self.abandoned_rejection = RefCell::new(None);
@@ -1551,7 +1558,11 @@ impl<'a> Parser<'a> {
             .with_unescape(self.options.unescape)
             .with_bracket_quoted_identifiers(self.options.bracket_quoted_identifiers)
             .tokenize_for_parser()?;
-        Ok(self.with_tokens_with_locations_and_whitespace(tokens, tokens_include_whitespace))
+        Ok(self.with_tokens_with_locations_and_whitespace(
+            tokens,
+            tokens_include_whitespace,
+            Some(sql),
+        ))
     }
 
     /// Parse potentially multiple statements
@@ -10919,16 +10930,21 @@ impl<'a> Parser<'a> {
     /// The token that ends the clause the parser just read: the next token
     /// it has not consumed, whose start is where the clause's text ends, its
     /// trailing comments included. At the end of the input, an empty token
-    /// where the input ends.
+    /// where the input ends: the end of the text the parser tokenized, past
+    /// any comment after the last token, or, for a parser handed its tokens,
+    /// the end of the last of them.
     fn attached_boundary_token(&self) -> AttachedToken {
         let next = self.peek_token_ref();
         if next.token != BorrowedToken::EOF {
             return AttachedToken::from(next);
         }
-        let end = self
-            .tokens
-            .last()
-            .map_or(next.span.start, |token| token.span.end);
+        let end = match self.source {
+            Some(source) => end_of_text(source),
+            None => self
+                .tokens
+                .last()
+                .map_or(next.span.start, |token| token.span.end),
+        };
         AttachedToken(Span::new(end, end), None)
     }
 
@@ -18709,23 +18725,31 @@ impl<'a> Parser<'a> {
             && self.parse_keywords(&[Keyword::DEFAULT, Keyword::ON, Keyword::NULL])
         {
             // Oracle `DEFAULT ON NULL [FOR INSERT ONLY | FOR INSERT AND
-            // UPDATE] <expr>`: the default also replaces an explicit NULL.
-            // It is kept as its words, the expression rendered as one of them.
-            let mut words = vec!["DEFAULT", "ON", "NULL"];
-            if self.parse_keywords(&[Keyword::FOR, Keyword::INSERT, Keyword::ONLY]) {
-                words.extend(["FOR", "INSERT", "ONLY"]);
+            // UPDATE] <expr>`: the default also replaces a NULL the write
+            // stores. Its expression's tokens are kept as `DEFAULT`'s are.
+            let scope = if self.parse_keywords(&[Keyword::FOR, Keyword::INSERT, Keyword::ONLY])
+            {
+                Some(DefaultOnNullScope::InsertOnly)
             } else if self.parse_keywords(&[
                 Keyword::FOR,
                 Keyword::INSERT,
                 Keyword::AND,
                 Keyword::UPDATE,
             ]) {
-                words.extend(["FOR", "INSERT", "AND", "UPDATE"]);
-            }
-            let default = self.parse_column_option_expr()?;
-            let mut tokens: Vec<_> = words.into_iter().map(BorrowedToken::make_keyword).collect();
-            tokens.push(BorrowedToken::make_word(&default.to_string(), None));
-            Ok(Some(ColumnOption::DialectSpecific(tokens)))
+                Some(DefaultOnNullScope::InsertAndUpdate)
+            } else {
+                None
+            };
+            let first = AttachedToken::from(self.peek_token_ref());
+            let expr = self.parse_column_option_expr()?;
+            Ok(Some(ColumnOption::DefaultOnNull(DefaultOnNull {
+                expr,
+                scope,
+                tokens: ClauseTokens {
+                    first,
+                    after: self.attached_boundary_token(),
+                },
+            })))
         } else if self.parse_keyword(Keyword::DEFAULT) {
             let first = AttachedToken::from(self.peek_token_ref());
             let expr = self.parse_column_option_expr()?;
@@ -32115,12 +32139,14 @@ impl<'a> Parser<'a> {
         }
 
         self.expect_keyword_is(Keyword::AS)?;
+        let statement_token = AttachedToken::from(self.peek_token_ref());
         let statement = Box::new(self.parse_statement()?);
         Ok(Statement::Prepare {
             prepare_token,
             name,
             data_types,
             statement,
+            statement_token,
         })
     }
 
@@ -34780,6 +34806,14 @@ fn push_source_gap(text: &mut String, previous_end: Location, next: Location) {
             text.push(' ');
         }
     }
+}
+
+/// Where `text` ends, as the tokenizer counts locations: a line per `\n`
+/// and a column per character after the last one.
+fn end_of_text(text: &str) -> Location {
+    let line = 1 + text.bytes().filter(|&byte| byte == b'\n').count() as u64;
+    let last_line = text.rsplit('\n').next().unwrap_or(text);
+    Location::new(line, 1 + last_line.chars().count() as u64)
 }
 
 fn maybe_prefixed_expr(expr: Expr, prefix: Option<Ident>) -> Expr {

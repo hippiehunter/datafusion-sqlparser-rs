@@ -75,7 +75,8 @@ pub use self::ddl::{
     CreateDomain, CreateExtension, CreateFunction, CreateIndex, CreateOperator,
     CreateOperatorClass, CreateOperatorFamily, CreatePropertyGraph, CreateStatistics, CreateTable,
     CreateTableSystemVersioning, CreateTrigger, CreateTypedTable, CreateView, Deduplicate,
-    DeferrableInitial, DropBehavior, DropExtension, DropFunction, DropPropertyGraph, DropTrigger,
+    DefaultOnNull, DefaultOnNullScope, DeferrableInitial, DropBehavior, DropExtension,
+    DropFunction, DropPropertyGraph, DropTrigger,
     GeneratedAs, GeneratedExpressionMode, GraphEdgeEndpoint, GraphEdgeTableDefinition,
     GraphKeyClause, GraphPropertiesClause, GraphPropertyDefinition, GraphVertexTableDefinition,
     IdentityParameters, IdentityProperty, IdentityPropertyFormatKind, IdentityPropertyKind,
@@ -9119,6 +9120,10 @@ pub enum Statement {
         name: Ident,
         data_types: Vec<DataType>,
         statement: Box<Statement>,
+        /// The first token of `statement`, the one after `AS`: where the
+        /// prepared statement's text starts, which its AST span can miss (a
+        /// `VALUES` keyword or an opening parenthesis no node owns).
+        statement_token: AttachedToken,
     },
     /// ```sql
     /// KILL [CONNECTION | QUERY | MUTATION]
@@ -13645,6 +13650,7 @@ impl fmt::Display for Statement {
                 name,
                 data_types,
                 statement,
+                statement_token: _,
             } => {
                 write!(f, "PREPARE {name} ")?;
                 if !data_types.is_empty() {

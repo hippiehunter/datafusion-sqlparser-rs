@@ -20,6 +20,7 @@ use sqlparser::ast::{
     FunctionArgExpr as Arg,
     ConnectBy, GroupByExpr, Query, SetOperator, SetQuantifier,
     Action, AlterColumnOperation, BinaryOperator, AlterTableOperation, AlternativeQuotedString, DataType, Expr,
+    ColumnOption, DefaultOnNullScope,
     FunctionArgumentClause, FunctionArguments, GeneratedAs, GrantObjects, GraphPropertiesClause,
     Ident, IdentityColumnOption, IntervalFields, JsonOnBehavior, JsonPredicateMode,
     JsonScalarNullPolicy, JsonScalarPolicy,
@@ -275,25 +276,46 @@ fn oracle_conversion_transform_and_xml_query_calls_parse_as_their_functions() {
     );
 }
 
+/// Oracle `DEFAULT ON NULL` is a column default that also replaces a NULL
+/// the write stores. Its `FOR` clause, kept as written, says whether an
+/// UPDATE's NULL is replaced too; its expression's source is recorded as a
+/// plain `DEFAULT`'s is, and the column definition prints as written.
 #[test]
-fn oracle_default_on_null_column_default_parses_as_its_words() {
-    let Statement::CreateTable(create) =
-        parse_one("CREATE TABLE t (id NUMBER, v NUMBER DEFAULT ON NULL 7)")
-    else {
-        panic!("expected CREATE TABLE");
-    };
-    let option = &create.columns[1].options[0].option;
-    assert!(matches!(option, sqlparser::ast::ColumnOption::DialectSpecific(_)));
-    assert_eq!(option.to_string(), "DEFAULT ON NULL 7");
-    let Statement::CreateTable(create) =
-        parse_one("CREATE TABLE t (v NUMBER DEFAULT ON NULL FOR INSERT ONLY 7)")
-    else {
-        panic!("expected CREATE TABLE");
-    };
-    assert_eq!(
-        create.columns[0].options[0].option.to_string(),
-        "DEFAULT ON NULL FOR INSERT ONLY 7"
-    );
+fn oracle_default_on_null_column_default_is_a_typed_option() {
+    for (sql, scope, on_update) in [
+        (
+            "CREATE TABLE t (id NUMBER, v NUMBER DEFAULT ON NULL 7 + 1 NOT NULL)",
+            None,
+            false,
+        ),
+        (
+            "CREATE TABLE t (id NUMBER, v NUMBER DEFAULT ON NULL FOR INSERT ONLY 7 + 1 NOT NULL)",
+            Some(DefaultOnNullScope::InsertOnly),
+            false,
+        ),
+        (
+            "CREATE TABLE t (id NUMBER, v NUMBER DEFAULT ON NULL FOR INSERT AND UPDATE 7 + 1 \
+             NOT NULL)",
+            Some(DefaultOnNullScope::InsertAndUpdate),
+            true,
+        ),
+    ] {
+        assert_eq!(parse_one(sql).to_string(), sql);
+        let document = sqlparser::ParsedSql::parse(&OracleDialect {}, sql).expect(sql);
+        let Some(Statement::CreateTable(create)) = document.statements().first() else {
+            panic!("expected CREATE TABLE: {sql}");
+        };
+        let option = &create.columns[1].options[0].option;
+        let ColumnOption::DefaultOnNull(on_null) = option else {
+            panic!("expected DEFAULT ON NULL: {sql}");
+        };
+        assert_eq!(on_null.scope, scope, "{sql}");
+        assert_eq!(on_null.applies_to_update(), on_update, "{sql}");
+        let (default, tokens) = option.default_value().expect(sql);
+        assert_eq!(default.to_string(), "7 + 1", "{sql}");
+        assert_eq!(document.source_for_span(tokens.span()), Some("7 + 1"), "{sql}");
+        assert_eq!(create.columns[1].options[1].option, ColumnOption::NotNull, "{sql}");
+    }
 }
 
 /// A collection's `EXISTS` method is a qualified call in PL/SQL. SQL reserves
@@ -7421,6 +7443,42 @@ fn a_view_records_where_its_defining_query_is_in_the_source() {
     ];
     for (sql, expected) in postgres {
         assert_eq!(defining_query(&PostgreSqlDialect {}, sql), expected, "{sql}");
+    }
+}
+
+/// A view whose defining query ends the input keeps the comments written
+/// after the query's last token: the query's text runs to the end of the
+/// input, as it runs to the `;` of a view that has one.
+#[test]
+fn a_view_query_that_ends_the_input_keeps_its_trailing_comments() {
+    for (sql, expected) in [
+        (
+            "create view v as select /* c */ * from wa -- tail\n",
+            "select /* c */ * from wa -- tail",
+        ),
+        (
+            "create view v as select a from t /* tail */",
+            "select a from t /* tail */",
+        ),
+        (
+            "create view v as\n  select a\n  from t -- one\n  /* two */\n",
+            "select a\n  from t -- one\n  /* two */",
+        ),
+    ] {
+        for dialect in [
+            &OracleDialect {} as &dyn sqlparser::dialect::Dialect,
+            &PostgreSqlDialect {},
+        ] {
+            let document = sqlparser::ParsedSql::parse(dialect, sql).expect(sql);
+            let Some(Statement::CreateView(create)) = document.statements().first() else {
+                panic!("{sql}: not a CREATE VIEW");
+            };
+            assert_eq!(
+                document.source_for_span(create.defining_query_span()),
+                Some(expected),
+                "{sql}"
+            );
+        }
     }
 }
 

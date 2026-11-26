@@ -554,8 +554,13 @@ impl Spanned for Statement {
                 prepare_token,
                 name,
                 statement,
+                statement_token,
                 ..
-            } => prepare_token.0.union(&name.span).union(&statement.span()),
+            } => prepare_token
+                .0
+                .union(&name.span)
+                .union(&statement_token.0)
+                .union(&statement.span()),
             Statement::Kill { kill_token, .. } => kill_token.0,
             Statement::ExplainTable { explain_token, .. } => explain_token.0,
             Statement::CreateMaterializedViewLog { .. }
@@ -1051,6 +1056,7 @@ impl Spanned for ColumnOption {
             ColumnOption::Null => Span::empty(),
             ColumnOption::NotNull => Span::empty(),
             ColumnOption::Default(expr, _) => expr.span(),
+            ColumnOption::DefaultOnNull(on_null) => on_null.expr.span(),
             ColumnOption::PrimaryKey(constraint) => constraint.span(),
             ColumnOption::Unique(constraint) => constraint.span(),
             ColumnOption::Check(constraint) => constraint.span(),

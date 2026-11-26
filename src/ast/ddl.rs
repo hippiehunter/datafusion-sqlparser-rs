@@ -2039,6 +2039,60 @@ impl ClauseTokens {
     }
 }
 
+/// Oracle `DEFAULT ON NULL [FOR INSERT ONLY | FOR INSERT AND UPDATE] <expr>`:
+/// a column default that also takes the place of a NULL the statement writes.
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub struct DefaultOnNull {
+    /// The default value.
+    pub expr: Expr,
+    /// The writes whose NULL the default replaces, as written; `None` when no
+    /// `FOR` clause was written, which is the same as `FOR INSERT ONLY`.
+    pub scope: Option<DefaultOnNullScope>,
+    /// Where the default's expression is: its first token and the token after it.
+    pub tokens: ClauseTokens,
+}
+
+impl DefaultOnNull {
+    /// Whether an UPDATE that sets the column to NULL stores the default too,
+    /// as `FOR INSERT AND UPDATE` declares. Otherwise only an INSERT does.
+    pub fn applies_to_update(&self) -> bool {
+        self.scope == Some(DefaultOnNullScope::InsertAndUpdate)
+    }
+}
+
+impl fmt::Display for DefaultOnNull {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "DEFAULT ON NULL")?;
+        if let Some(scope) = &self.scope {
+            write!(f, " {scope}")?;
+        }
+        write!(f, " {}", self.expr)
+    }
+}
+
+/// The `FOR` clause of an Oracle `DEFAULT ON NULL` column default.
+#[derive(Debug, Copy, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum DefaultOnNullScope {
+    /// `FOR INSERT ONLY`: an INSERT that writes NULL stores the default.
+    InsertOnly,
+    /// `FOR INSERT AND UPDATE`: an INSERT or UPDATE that writes NULL stores
+    /// the default.
+    InsertAndUpdate,
+}
+
+impl fmt::Display for DefaultOnNullScope {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            DefaultOnNullScope::InsertOnly => write!(f, "FOR INSERT ONLY"),
+            DefaultOnNullScope::InsertAndUpdate => write!(f, "FOR INSERT AND UPDATE"),
+        }
+    }
+}
+
 /// `ColumnOption`s are modifiers that follow a column definition in a `CREATE
 /// TABLE` statement.
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
@@ -2052,6 +2106,8 @@ pub enum ColumnOption {
     /// `DEFAULT <restricted-expr>`, with where the expression's clause is:
     /// its first token after `DEFAULT` and the token after it.
     Default(Expr, ClauseTokens),
+    /// Oracle `DEFAULT ON NULL [FOR INSERT ONLY | FOR INSERT AND UPDATE] <expr>`.
+    DefaultOnNull(DefaultOnNull),
 
     /// `PRIMARY KEY [<constraint_characteristics>]`
     PrimaryKey(PrimaryKeyConstraint),
@@ -2130,6 +2186,18 @@ pub enum ColumnOption {
     GenericOptions(Vec<SqlMedOptionAction>),
 }
 
+impl ColumnOption {
+    /// The column default this option declares, `DEFAULT <expr>` or Oracle
+    /// `DEFAULT ON NULL <expr>`, with where its expression is in the source.
+    pub fn default_value(&self) -> Option<(&Expr, &ClauseTokens)> {
+        match self {
+            ColumnOption::Default(expr, tokens) => Some((expr, tokens)),
+            ColumnOption::DefaultOnNull(on_null) => Some((&on_null.expr, &on_null.tokens)),
+            _ => None,
+        }
+    }
+}
+
 impl From<UniqueConstraint> for ColumnOption {
     fn from(c: UniqueConstraint) -> Self {
         ColumnOption::Unique(c)
@@ -2160,6 +2228,7 @@ impl fmt::Display for ColumnOption {
             Null => write!(f, "NULL"),
             NotNull => write!(f, "NOT NULL"),
             Default(expr, _) => write!(f, "DEFAULT {expr}"),
+            ColumnOption::DefaultOnNull(on_null) => write!(f, "{on_null}"),
             PrimaryKey(constraint) => {
                 write!(f, "PRIMARY KEY")?;
                 if let Some(characteristics) = &constraint.characteristics {
@@ -4266,7 +4335,7 @@ pub struct CreateView {
     /// token of a clause that follows the query (`WITH [ CASCADED | LOCAL ]
     /// CHECK OPTION`, Oracle's `WITH READ ONLY` and `WITH CHECK OPTION`, a
     /// materialized view's `WITH [NO] DATA`), the statement's `;`, or an
-    /// empty token where the input ends.
+    /// empty token where the input ends, past a comment after the query.
     pub query_end: AttachedToken,
     /// The first token of the restriction clause after the defining query
     /// (`WITH` of `WITH [ CASCADED | LOCAL ] CHECK OPTION`, or of Oracle's
