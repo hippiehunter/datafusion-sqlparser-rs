@@ -287,6 +287,24 @@ pub(crate) fn is_oracle_reserved_qualifier(value: &str, quote_style: Option<char
             .any(|word| word.eq_ignore_ascii_case(value))
 }
 
+/// Whether a part after the first of a qualified reference, spelled `value`
+/// and quoted with `quote_style`, is one Oracle's SQL refuses (ORA-03050):
+/// an unquoted reserved word other than ROWID, which reads the pseudocolumn.
+/// A part that `qualifies_another_part` may be a schema this dialect admits
+/// ([`is_oracle_reserved_qualifier`]).
+pub fn is_oracle_reserved_reference_part(
+    value: &str,
+    quote_style: Option<char>,
+    qualifies_another_part: bool,
+) -> bool {
+    !value.eq_ignore_ascii_case("ROWID")
+        && if qualifies_another_part {
+            is_oracle_reserved_qualifier(value, quote_style)
+        } else {
+            is_oracle_reserved_word(value, quote_style)
+        }
+}
+
 /// A reserved word written where Oracle reads a column, attribute or member
 /// name: ORA-03050, naming the word as Oracle folds it.
 pub(crate) fn oracle_reserved_identifier_error(value: &str, location: Location) -> ParserError {

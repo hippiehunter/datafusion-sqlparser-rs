@@ -29,7 +29,7 @@ use log::debug;
 
 pub use self::mssql::MsSqlDialect;
 pub use self::mysql::MySqlDialect;
-pub use self::oracle::OracleDialect;
+pub use self::oracle::{is_oracle_reserved_reference_part, OracleDialect};
 pub(crate) use self::oracle::{
     is_oracle_reserved_qualifier, is_oracle_reserved_word, is_plsql_reserved_name,
     oracle_reserved_column_specification_error,

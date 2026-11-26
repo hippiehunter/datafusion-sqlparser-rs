@@ -7233,13 +7233,12 @@ impl<'a> Parser<'a> {
                     // part another part follows may be a schema this dialect
                     // admits (`x.public.t`, `is_oracle_reserved_qualifier`).
                     BorrowedToken::Word(word)
-                        if word.keyword != Keyword::ROWID
-                            && self.reads_oracle_sql_references()
-                            && (if self.peek_nth_token_ref(1).token == BorrowedToken::Period {
-                                is_oracle_reserved_qualifier(&word.value, word.quote_style)
-                            } else {
-                                is_oracle_reserved_word(&word.value, word.quote_style)
-                            }) =>
+                        if self.reads_oracle_sql_references()
+                            && is_oracle_reserved_reference_part(
+                                &word.value,
+                                word.quote_style,
+                                self.peek_nth_token_ref(1).token == BorrowedToken::Period,
+                            ) =>
                     {
                         let location = next_token.span.start;
                         return Err(

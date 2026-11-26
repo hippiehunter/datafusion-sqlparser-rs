@@ -32,7 +32,7 @@ use sqlparser::ast::{
     AfterMatchSkip, AstBox, MatchRecognizePattern, MatchRecognizeSymbol, Measure,
     RepetitionQuantifier, RowPatternSemantics, SymbolDefinition, UnaryOperator,
 };
-use sqlparser::dialect::{OracleDialect, PostgreSqlDialect};
+use sqlparser::dialect::{is_oracle_reserved_reference_part, OracleDialect, PostgreSqlDialect};
 use sqlparser::parser::{OracleErrorCode, Parser, ParserError};
 use sqlparser::tokenizer::Location;
 #[cfg(feature = "visitor")]
@@ -8487,4 +8487,16 @@ fn oracle_xmltable_returning_sequence_and_optional_columns() {
             other => panic!("expected XMLTABLE: {sql}, got {other:?}"),
         }
     }
+}
+
+/// A part after the first of a qualified reference is refused when it is an
+/// unquoted reserved word, ROWID excepted; a qualifier of a further part may
+/// be a schema the dialect admits, and a quoted part is never refused.
+#[test]
+fn oracle_reserved_reference_parts() {
+    assert!(is_oracle_reserved_reference_part("sysdate", None, false));
+    assert!(is_oracle_reserved_reference_part("LEVEL", None, true));
+    assert!(!is_oracle_reserved_reference_part("rowid", None, false));
+    assert!(!is_oracle_reserved_reference_part("SYSDATE", Some('"'), false));
+    assert!(!is_oracle_reserved_reference_part("total", None, false));
 }
