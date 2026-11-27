@@ -4663,6 +4663,33 @@ fn oracle_range_list_and_hash_partition_definitions_are_typed() {
     }
 }
 
+/// Oracle's `{ ENABLE | DISABLE } ROW MOVEMENT` is a typed option of CREATE
+/// TABLE, written after its partitioning, and an ALTER TABLE operation; each
+/// prints as written.
+#[test]
+fn oracle_row_movement_is_typed() {
+    let created = "CREATE TABLE t (id NUMBER) PARTITION BY RANGE (id) \
+                   (PARTITION p1 VALUES LESS THAN (6)) ENABLE ROW MOVEMENT";
+    let statement = parse_one(created);
+    assert_eq!(statement.to_string(), created);
+    assert!(matches!(
+        &statement,
+        Statement::CreateTable(sqlparser::ast::CreateTable { row_movement: Some(true), .. })
+    ));
+    for (sql, enable) in [
+        ("ALTER TABLE t DISABLE ROW MOVEMENT", false),
+        ("ALTER TABLE t ENABLE ROW MOVEMENT", true),
+    ] {
+        let statement = parse_one(sql);
+        assert_eq!(statement.to_string(), sql);
+        assert!(matches!(
+            &statement,
+            Statement::AlterTable(alter)
+                if alter.operations == [sqlparser::ast::AlterTableOperation::RowMovement(enable)]
+        ));
+    }
+}
+
 /// Gantry administers a named database from an Oracle-bound session with the
 /// PostgreSQL forms, as `CREATE DATABASE name` is; Oracle's own DROP DATABASE
 /// names no database and its ALTER DATABASE clauses keep the Oracle grammar.

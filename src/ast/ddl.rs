@@ -227,6 +227,9 @@ pub enum AlterTableOperation {
     ///
     /// Note: this is a PostgreSQL-specific operation.
     EnableTrigger { name: Ident },
+    /// Oracle's `{ ENABLE | DISABLE } ROW MOVEMENT`: whether an UPDATE may
+    /// move a row to another partition (`true` for `ENABLE`).
+    RowMovement(bool),
     /// `RENAME TO PARTITION (partition=val)`
     RenamePartitions {
         old_partitions: Vec<Expr>,
@@ -753,6 +756,9 @@ impl fmt::Display for AlterTableOperation {
             }
             AlterTableOperation::EnableTrigger { name } => {
                 write!(f, "ENABLE TRIGGER {name}")
+            }
+            AlterTableOperation::RowMovement(enable) => {
+                write!(f, "{} ROW MOVEMENT", if *enable { "ENABLE" } else { "DISABLE" })
             }
             AlterTableOperation::RenamePartitions {
                 old_partitions,
@@ -3272,6 +3278,10 @@ pub struct CreateTable {
     pub system_versioning: Option<CreateTableSystemVersioning>,
     /// PostgreSQL `PARTITION BY { RANGE | LIST | HASH } ( ... )`
     pub partition_by: Option<PartitionByClause>,
+    /// Oracle's `ENABLE ROW MOVEMENT` (`Some(true)`) or `DISABLE ROW
+    /// MOVEMENT` (`Some(false)`): whether an UPDATE may move a row to another
+    /// partition.
+    pub row_movement: Option<bool>,
     /// PostgreSQL `USING method`: the table access method.
     pub access_method: Option<Ident>,
     /// PostgreSQL `PARTITION OF parent_table`
@@ -3450,6 +3460,10 @@ impl fmt::Display for CreateTable {
         // PARTITION BY clause
         if let Some(partition_by) = &self.partition_by {
             write!(f, " {partition_by}")?;
+        }
+
+        if let Some(enable) = self.row_movement {
+            write!(f, " {} ROW MOVEMENT", if enable { "ENABLE" } else { "DISABLE" })?;
         }
 
         if let Some(access_method) = &self.access_method {

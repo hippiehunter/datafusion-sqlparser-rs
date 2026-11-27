@@ -1585,9 +1585,11 @@ impl<'a> Parser<'a> {
             .map(|(statements, _)| statements)
     }
 
-    /// Parse potentially multiple statements and return the exact source span
-    /// consumed for each top-level statement. Delimiters and surrounding
-    /// trivia are not part of a statement span.
+    /// Parse potentially multiple statements and return the source span of
+    /// each top-level statement: from its first token to the token after it
+    /// (its delimiter, the next statement, or the end of the input), so the
+    /// comments after its last token are part of it. The delimiter and the
+    /// trivia before the statement are not.
     pub fn parse_statements_with_spans(&self) -> Result<(Vec<Statement>, Vec<Span>), ParserError> {
         let start_index = self.index.get();
         let start_state = self.state.get();
@@ -1661,7 +1663,9 @@ impl<'a> Parser<'a> {
                 Ok(stmt) => stmt,
                 Err(e) => return self.build_best_error(self.settle_error(e)),
             };
-            let end = self.get_current_token().span.end;
+            // The statement's text keeps its trailing comments: it ends where
+            // the token after it starts.
+            let end = self.attached_boundary_token().0.start;
             stmts.push(statement);
             spans.push(Span::new(start, end));
             expecting_statement_delimiter = true;
@@ -17932,6 +17936,12 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        // Oracle writes the row movement clause after the partitioning.
+        let row_movement = if self.dialect.is::<OracleDialect>() {
+            self.parse_row_movement()
+        } else {
+            None
+        };
 
         // PostgreSQL `USING method`, the table access method.
         let access_method =
@@ -18052,6 +18062,7 @@ impl<'a> Parser<'a> {
             .without_oids(create_table_config.without_oids)
             .system_versioning(system_versioning)
             .partition_by(partition_by)
+            .row_movement(row_movement)
             .access_method(access_method)
             .partition_of(partition_of)
             .partition_columns(partition_columns)
@@ -18059,6 +18070,19 @@ impl<'a> Parser<'a> {
             .clustering_by(clustering_by)
             .distribution(distribution)
             .build())
+    }
+
+    /// Oracle's `{ ENABLE | DISABLE } ROW MOVEMENT`: `Some(true)` for
+    /// `ENABLE`, `Some(false)` for `DISABLE`, `None` when the parser is at
+    /// neither.
+    fn parse_row_movement(&self) -> Option<bool> {
+        if self.parse_keywords(&[Keyword::ENABLE, Keyword::ROW, Keyword::MOVEMENT]) {
+            Some(true)
+        } else if self.parse_keywords(&[Keyword::DISABLE, Keyword::ROW, Keyword::MOVEMENT]) {
+            Some(false)
+        } else {
+            None
+        }
     }
 
     fn parse_oracle_external_table_definition(
@@ -20116,7 +20140,11 @@ impl<'a> Parser<'a> {
                 }
             }
         } else if self.parse_keyword(Keyword::DISABLE) {
-            if self.parse_keywords(&[Keyword::ROW, Keyword::LEVEL, Keyword::SECURITY]) {
+            if self.dialect.is::<OracleDialect>()
+                && self.parse_keywords(&[Keyword::ROW, Keyword::MOVEMENT])
+            {
+                AlterTableOperation::RowMovement(false)
+            } else if self.parse_keywords(&[Keyword::ROW, Keyword::LEVEL, Keyword::SECURITY]) {
                 AlterTableOperation::DisableRowLevelSecurity {}
             } else if self.parse_keyword(Keyword::RULE) {
                 let name = self.parse_identifier()?;
@@ -20130,12 +20158,16 @@ impl<'a> Parser<'a> {
                 }
             } else {
                 return self.expected(
-                    "ROW LEVEL SECURITY, RULE, or TRIGGER after DISABLE",
+                    "ROW MOVEMENT, ROW LEVEL SECURITY, RULE, or TRIGGER after DISABLE",
                     self.peek_token(),
                 );
             }
         } else if self.parse_keyword(Keyword::ENABLE) {
-            if self.parse_keywords(&[Keyword::ALWAYS, Keyword::RULE]) {
+            if self.dialect.is::<OracleDialect>()
+                && self.parse_keywords(&[Keyword::ROW, Keyword::MOVEMENT])
+            {
+                AlterTableOperation::RowMovement(true)
+            } else if self.parse_keywords(&[Keyword::ALWAYS, Keyword::RULE]) {
                 let name = self.parse_identifier()?;
                 AlterTableOperation::EnableAlwaysRule { name }
             } else if self.parse_keywords(&[Keyword::ALWAYS, Keyword::TRIGGER]) {
@@ -20163,7 +20195,8 @@ impl<'a> Parser<'a> {
                 AlterTableOperation::EnableDegradedReads
             } else {
                 return self.expected(
-                    "ALWAYS, REPLICA, ROW LEVEL SECURITY, RULE, TRIGGER, or DEGRADED READS after ENABLE",
+                    "ALWAYS, REPLICA, ROW MOVEMENT, ROW LEVEL SECURITY, RULE, TRIGGER, \
+                     or DEGRADED READS after ENABLE",
                     self.peek_token(),
                 );
             }

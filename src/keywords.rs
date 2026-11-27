@@ -745,6 +745,7 @@ define_keywords!(
     MONTHS,
     MORE,
     MOVE,
+    MOVEMENT,
     MULTIRANGE_TYPE_NAME,
     MULTISET,
     MUTABLE,

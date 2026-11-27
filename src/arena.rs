@@ -857,8 +857,9 @@ mod document {
             self.statement_spans.get(index).copied()
         }
 
-        /// Original source text consumed for one top-level statement.
-        /// Delimiters and surrounding trivia are excluded.
+        /// Original source text of one top-level statement, the comments
+        /// after its last token included; its delimiter and the trivia before
+        /// it are excluded.
         pub fn statement_source(&self, index: usize) -> Option<&str> {
             let span = self.statement_span(index)?;
             self.source_for_span(span)
@@ -1179,6 +1180,24 @@ mod document {
             assert_eq!(
                 document.statement(1).unwrap().source(),
                 Some("CREATE FUNCTION f() RETURNS INT AS $$BEGIN RETURN 1; END$$ LANGUAGE plpgsql")
+            );
+        }
+
+        /// A statement's text runs to the token after it, its delimiter or the
+        /// end of the input, so the comments after its last token stay with
+        /// it, between two statements and after the last one.
+        #[test]
+        fn statement_source_keeps_its_trailing_comments() {
+            let sql: Arc<str> = Arc::from("SELECT 1 /* first */; SELECT 2 -- last");
+            let document = ParsedSql::parse(&PostgreSqlDialect {}, Arc::clone(&sql)).unwrap();
+            assert_eq!(document.statements().len(), 2);
+            assert_eq!(
+                document.statement(0).unwrap().source(),
+                Some("SELECT 1 /* first */")
+            );
+            assert_eq!(
+                document.statement(1).unwrap().source(),
+                Some("SELECT 2 -- last")
             );
         }
 

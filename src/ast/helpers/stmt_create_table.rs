@@ -93,6 +93,7 @@ pub struct CreateTableBuilder {
     pub table_options: CreateTableOptions,
     pub system_versioning: Option<CreateTableSystemVersioning>,
     pub partition_by: Option<PartitionByClause>,
+    pub row_movement: Option<bool>,
     pub access_method: Option<Ident>,
     pub partition_of: Option<ObjectName>,
     pub partition_columns: Vec<TypedTableColumn>,
@@ -134,6 +135,7 @@ impl CreateTableBuilder {
             table_options: CreateTableOptions::None,
             system_versioning: None,
             partition_by: None,
+            row_movement: None,
             access_method: None,
             partition_of: None,
             partition_columns: vec![],
@@ -266,6 +268,11 @@ impl CreateTableBuilder {
         self
     }
 
+    pub fn row_movement(mut self, row_movement: Option<bool>) -> Self {
+        self.row_movement = row_movement;
+        self
+    }
+
     pub fn access_method(mut self, access_method: Option<Ident>) -> Self {
         self.access_method = access_method;
         self
@@ -352,6 +359,7 @@ impl CreateTableBuilder {
             table_options: self.table_options,
             system_versioning: self.system_versioning,
             partition_by: self.partition_by,
+            row_movement: self.row_movement,
             access_method: self.access_method,
             partition_of: self.partition_of,
             partition_columns: self.partition_columns,
@@ -401,6 +409,7 @@ impl TryFrom<Statement> for CreateTableBuilder {
                 table_options,
                 system_versioning,
                 partition_by,
+                row_movement,
                 access_method,
                 partition_of,
                 partition_columns,
@@ -438,6 +447,7 @@ impl TryFrom<Statement> for CreateTableBuilder {
                 table_options,
                 system_versioning,
                 partition_by,
+                row_movement,
                 access_method,
                 partition_of,
                 partition_columns,

@@ -726,6 +726,7 @@ impl Spanned for CreateTable {
             version: _,
             system_versioning: _,
             partition_by: _,
+            row_movement: _,
             access_method: _,
             partition_of: _,
             partition_columns: _,
@@ -1427,6 +1428,7 @@ impl Spanned for AlterTableOperation {
             AlterTableOperation::NoForceRowLevelSecurity => Span::empty(),
             AlterTableOperation::EnableRule { name } => name.span,
             AlterTableOperation::EnableTrigger { name } => name.span,
+            AlterTableOperation::RowMovement(_) => Span::empty(),
             AlterTableOperation::RenamePartitions {
                 old_partitions,
                 new_partitions,
