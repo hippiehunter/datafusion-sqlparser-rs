@@ -8527,3 +8527,30 @@ fn oracle_reserved_reference_parts() {
     assert!(!is_oracle_reserved_reference_part("SYSDATE", Some('"'), false));
     assert!(!is_oracle_reserved_reference_part("total", None, false));
 }
+
+/// Oracle's `||` binds as binary `+` and `-` do: below `*` and `/`, and left
+/// to right among `+` and `-`.
+#[test]
+fn oracle_concatenation_binds_as_addition() {
+    for (sql, root, child, child_on_right) in [
+        ("SELECT 'v' || 1 / 3", BinaryOperator::StringConcat, BinaryOperator::Divide, true),
+        ("SELECT 'v' || 1 * 3", BinaryOperator::StringConcat, BinaryOperator::Multiply, true),
+        ("SELECT 'v' || 1 + 3", BinaryOperator::Plus, BinaryOperator::StringConcat, false),
+        ("SELECT 1 - 3 || 'v'", BinaryOperator::StringConcat, BinaryOperator::Minus, false),
+    ] {
+        let statement = parse_one(sql);
+        let Statement::Query(query) = &statement else {
+            panic!("a query");
+        };
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            panic!("a select");
+        };
+        let SelectItem::UnnamedExpr(Expr::BinaryOp { op, left, right, .. }) = &select.projection[0]
+        else {
+            panic!("a binary expression");
+        };
+        assert_eq!(op, &root, "{sql}");
+        let nested = if child_on_right { right } else { left };
+        assert!(matches!(nested.as_ref(), Expr::BinaryOp { op, .. } if *op == child), "{sql}");
+    }
+}

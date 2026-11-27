@@ -174,6 +174,9 @@ impl Dialect for OracleDialect {
             (BorrowedToken::Mod, BorrowedToken::Word(_)) => {
                 Some(Ok(self.prec_value(Precedence::DoubleColon)))
             }
+            // Oracle's `||` binds as binary `+` and `-` do, below `*` and `/`:
+            // `'v' || 1/3` concatenates `1/3`.
+            (BorrowedToken::StringConcat, _) => Some(Ok(self.prec_value(Precedence::PlusMinus))),
             _ => None,
         }
     }
