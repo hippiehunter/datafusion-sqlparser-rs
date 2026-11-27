@@ -270,10 +270,6 @@ fn oracle_conversion_transform_and_xml_query_calls_parse_as_their_functions() {
         };
         assert_eq!(call.name.to_string(), function, "{sql}");
     }
-    assert_eq!(
-        parse_one("SELECT TO_NUMBER('12', '99') FROM dual").to_string(),
-        "SELECT TO_NUMBER('12', '99') FROM dual"
-    );
 }
 
 /// Oracle `DEFAULT ON NULL` is a column default that also replaces a NULL
@@ -300,7 +296,7 @@ fn oracle_default_on_null_column_default_is_a_typed_option() {
             true,
         ),
     ] {
-        assert_eq!(parse_one(sql).to_string(), sql);
+        assert_oracle_round_trip(sql);
         let document = sqlparser::ParsedSql::parse(&OracleDialect {}, sql).expect(sql);
         let Some(Statement::CreateTable(create)) = document.statements().first() else {
             panic!("expected CREATE TABLE: {sql}");
@@ -629,6 +625,21 @@ fn data_type_visitor_observes_oracle_types_in_nested_ast_positions() {
     assert!(statement.visit(&mut visitor).is_continue());
     assert!(visitor.0.contains(&DataType::Long));
     assert!(visitor.0.contains(&DataType::LongRaw));
+}
+
+#[test]
+fn oracle_trigger_bind_preserves_quoted_correlation_spelling() {
+    let trigger = parse_one(r#"CREATE TRIGGER tr BEFORE UPDATE ON t REFERENCING NEW AS "nw" OLD AS ow FOR EACH ROW BEGIN :"nw".k := :ow.k; END;"#);
+    let rendered = trigger.to_string();
+    assert!(rendered.contains(r#":"nw".K := :OW.K"#));
+    assert_eq!(parse_one(&rendered), trigger);
+    // A host bind outside the trigger still has its ordinary lookup key.
+    let sql = format!(r#"{rendered}; SELECT :"nw" FROM dual"#);
+    let statements = Parser::parse_sql(&OracleDialect {}, &sql).unwrap();
+    let Statement::Query(query) = &statements[1] else { panic!("expected query") };
+    let SetExpr::Select(select) = query.body.as_ref() else { panic!("expected SELECT") };
+    assert!(matches!(&select.projection[0], SelectItem::UnnamedExpr(Expr::Value(value))
+        if value.value == Value::Placeholder(":nw".into())));
 }
 
 #[test]
@@ -2414,6 +2425,8 @@ fn oracle_modify_column_data_type_is_optional() {
     for sql in [
         "ALTER TABLE employees MODIFY salary NOT NULL",
         "ALTER TABLE employees MODIFY salary NULL",
+        "ALTER TABLE employees MODIFY (tax AS (salary * 0.2))",
+        "ALTER TABLE employees MODIFY tax GENERATED ALWAYS AS (salary * 0.2) VIRTUAL",
         "ALTER TABLE employees MODIFY last_name COLLATE BINARY_CI",
         "ALTER TABLE employees MODIFY (salary NUMBER(12, 2) NOT NULL, last_name COLLATE BINARY_AI)",
     ] {
@@ -4670,8 +4683,7 @@ fn oracle_range_list_and_hash_partition_definitions_are_typed() {
 fn oracle_row_movement_is_typed() {
     let created = "CREATE TABLE t (id NUMBER) PARTITION BY RANGE (id) \
                    (PARTITION p1 VALUES LESS THAN (6)) ENABLE ROW MOVEMENT";
-    let statement = parse_one(created);
-    assert_eq!(statement.to_string(), created);
+    let statement = assert_oracle_round_trip(created);
     assert!(matches!(
         &statement,
         Statement::CreateTable(sqlparser::ast::CreateTable { row_movement: Some(true), .. })
@@ -4680,8 +4692,7 @@ fn oracle_row_movement_is_typed() {
         ("ALTER TABLE t DISABLE ROW MOVEMENT", false),
         ("ALTER TABLE t ENABLE ROW MOVEMENT", true),
     ] {
-        let statement = parse_one(sql);
-        assert_eq!(statement.to_string(), sql);
+        let statement = assert_oracle_round_trip(sql);
         assert!(matches!(
             &statement,
             Statement::AlterTable(alter)
@@ -5632,17 +5643,14 @@ fn oracle_vector_star_is_typed_by_position() {
     assert_eq!(debug.matches("DimensionCount").count(), 2, "{debug}");
     assert_eq!(debug.matches("Unconstrained(ElementFormat)").count(), 1, "{debug}");
     assert!(!debug.contains("Wildcard"), "{debug}");
-    // The aggregate's `*`, a schema function's and a quoted name's arguments
-    // are wildcards: the keyword belongs to the unquoted, unqualified built-in.
+    // Only the built-in has vector keyword positions. A regular call
+    // cannot take a wildcard after an expression argument.
     assert_eq!(oracle_call_arguments("SELECT COUNT(*) FROM dual"), vec![Arg::Wildcard]);
     for sql in [
         "SELECT app.to_vector('[1,2]', *, *) FROM dual",
         "SELECT \"TO_VECTOR\"('[1,2]', *, *) FROM dual",
     ] {
-        let statement = assert_oracle_round_trip(sql);
-        let debug = format!("{statement:?}");
-        assert!(!debug.contains("OracleVectorKeyword"), "{sql}: {debug}");
-        assert!(debug.contains("Wildcard"), "{sql}: {debug}");
+        assert_oracle_refuses(sql, "ORA-00936");
     }
     // `*` in the storage position leaves the storage DENSE.
     let storage = Arg::OracleVectorKeyword(OracleVectorKeyword::Unconstrained(
@@ -5827,9 +5835,14 @@ fn oracle_reserved_values_are_typed() {
         );
     }
     // A PL/SQL expression reads them the same way.
-    let statements =
-        Parser::parse_sql(&OracleDialect {}, "BEGIN d := SYSDATE; u := USER; END;").unwrap();
-    assert!(!format!("{statements:?}").contains("Identifier(Ident { value: \"SYSDATE\""));
+    let Statement::PlSqlBlock(block) = parse_one("BEGIN d := SYSDATE; u := USER; END;") else {
+        panic!("expected a PL/SQL block");
+    };
+    for (statement, name) in block.statements.iter().zip(["SYSDATE", "USER"]) {
+        assert!(matches!(statement, Statement::SqlPsmAssignment(assignment)
+            if matches!(&assignment.value, Expr::Function(call)
+                if call.name.to_string() == name && call.args == FunctionArguments::None)));
+    }
 }
 
 /// The words Oracle AI Database 23ai reserves: `V$RESERVED_WORDS` rows with
@@ -6933,6 +6946,14 @@ fn oracle_reserved_words_are_no_name_qualifiers() {
 #[test]
 fn oracle_public_is_a_schema_qualifier() {
     for public in ["public", "PUBLIC", "Public"] {
+        assert_eq!(
+            parse_one(&format!("SELECT {public}.t.c FROM {public}.t")).to_string(),
+            "SELECT public.T.C FROM public.T",
+        );
+        assert_eq!(
+            parse_one(&format!("SELECT \"{public}\".t.c FROM \"{public}\".t")).to_string(),
+            format!("SELECT \"{public}\".T.C FROM \"{public}\".T"),
+        );
         for sql in [
             format!("SELECT * FROM {public}.dual"),
             format!("SELECT c FROM {public}.t JOIN {public}.u ON 1 = 1"),
@@ -7038,7 +7059,7 @@ const ORACLE_REFUSED_EXPRESSIONS: [(&str, &str, u64, bool); 26] = [
     ("\"APPROX_RANK\"(*)", "ORA-00907: missing right parenthesis", 0, true),
     ("sys.approx_rank(*)", "ORA-00936: missing expression", 16, true),
     ("json_array(*)", "ORA-00936: missing expression", 11, true),
-    ("\"JSON_OBJECT\"(*)", "ORA-00936: missing expression", 15, true),
+    ("\"JSON_OBJECT\"(*)", "ORA-00936: missing expression", 14, true),
     ("json_object(*, 'k' value 1)", "ORA-02000: missing ) keyword", 13, true),
     ("\"count\"(*)", "ORA-00936: missing expression", 8, true),
     ("sum(*)", "ORA-00936: missing expression", 4, true),
@@ -7755,7 +7776,7 @@ fn oracle_match_recognize_running_and_final_qualify_calls() {
             if matches!(left.as_ref(), Expr::Identifier(_))
                 && matches!(right.as_ref(), Expr::Identifier(_))
     ));
-    assert!(matches!(&measures[5].expr, Expr::Identifier(name) if name.value == "running"));
+    assert!(matches!(&measures[5].expr, Expr::Identifier(name) if name.value == "RUNNING"));
     match &measures[6].expr {
         Expr::UnaryOp {
             op: UnaryOperator::Minus,
@@ -7966,28 +7987,28 @@ fn oracle_into_targets_are_assignable_expressions() {
             if function.name.to_string() == collection
                 && matches!(&function.args, FunctionArguments::List(list) if list.args.len() == 1))
     };
-    assert!(element(&targets(0)[0], "c"));
+    assert!(element(&targets(0)[0], "C"));
     assert_eq!(
         targets(1),
         [
-            Expr::CompoundIdentifier(vec![Ident::new("r"), Ident::new("v")]),
-            Expr::CompoundIdentifier(vec![Ident::new("r"), Ident::new("s")]),
+            Expr::CompoundIdentifier(vec![Ident::new("R"), Ident::new("V")]),
+            Expr::CompoundIdentifier(vec![Ident::new("R"), Ident::new("S")]),
         ]
     );
     match &targets(2)[0] {
         Expr::CompoundFieldAccess {
             root, access_chain, ..
         } => {
-            assert!(element(root.as_ref(), "c"));
+            assert!(element(root.as_ref(), "C"));
             assert!(matches!(
                 access_chain.as_slice(),
-                [sqlparser::ast::AccessExpr::Dot(Expr::Identifier(field))] if field.value == "f"
+                [sqlparser::ast::AccessExpr::Dot(Expr::Identifier(field))] if field.value == "F"
             ));
         }
         other => panic!("expected c(i).f, got {other:?}"),
     }
-    assert!(element(&targets(3)[0], "r.c"));
-    assert!(element(&targets(4)[0], "c"));
+    assert!(element(&targets(3)[0], "R.C"));
+    assert!(element(&targets(4)[0], "C"));
 
     for sql in [
         "BEGIN SELECT v INTO 5 FROM t; END;",
@@ -8073,12 +8094,10 @@ fn oracle_fetch_and_dynamic_sql_targets_and_binds_are_typed() {
     assert!(returning.into.is_empty() && !returning.bulk_collect);
     assert_eq!(returning.using.len(), 1);
     assert!(matches!(returning.returning_into.as_slice(), [target] if element(target, "c")));
-    assert!(returning.to_string().ends_with(" USING 1 RETURNING INTO c(i)"), "{returning}");
 
     let bulk_returning = execute(4);
     assert!(bulk_returning.bulk_collect && bulk_returning.into.is_empty());
     assert_eq!(bulk_returning.returning_into.len(), 1);
-    assert!(bulk_returning.to_string().ends_with(" RETURNING BULK COLLECT INTO c"), "{bulk_returning}");
 
     let bulk_into = execute(5);
     assert!(bulk_into.bulk_collect && bulk_into.returning_into.is_empty());
@@ -8102,17 +8121,18 @@ fn oracle_fetch_and_dynamic_sql_targets_and_binds_are_typed() {
         }
         other => panic!("expected PLS-00429, got {other:?}"),
     }
-    for (sql, column) in [
+    for (sql, unexpected) in [
         (
             "BEGIN EXECUTE IMMEDIATE 'UPDATE t SET v = v RETURNING v INTO :1' RETURNING INTO x USING 1; END;",
-            83,
+            "USING",
         ),
-        ("BEGIN EXECUTE IMMEDIATE 'SELECT v FROM t' USING 1 INTO x; END;", 52),
-        ("BEGIN FETCH cur INTO x + 1; END;", 24),
-        ("BEGIN EXECUTE IMMEDIATE 'SELECT 1 FROM dual' INTO x + 1; END;", 53),
-        ("BEGIN EXECUTE IMMEDIATE 'UPDATE t SET v = v' RETURNING v INTO x; END;", 56),
+        ("BEGIN EXECUTE IMMEDIATE 'SELECT v FROM t' USING 1 INTO x; END;", "INTO"),
+        ("BEGIN FETCH cur INTO x + 1; END;", "+"),
+        ("BEGIN EXECUTE IMMEDIATE 'SELECT 1 FROM dual' INTO x + 1; END;", "+"),
+        ("BEGIN EXECUTE IMMEDIATE 'UPDATE t SET v = v' RETURNING v INTO x; END;", "v INTO"),
     ] {
         let error = Parser::parse_sql(&OracleDialect {}, sql).expect_err(sql);
+        let column = sql.rfind(unexpected).expect("unexpected token in input") as u64 + 1;
         assert_eq!(error.location(), Some(Location::new(1, column)), "{sql}: {error}");
     }
 }

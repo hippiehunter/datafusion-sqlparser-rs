@@ -63,7 +63,6 @@ mod sql_json;
 mod table_ddl;
 
 use pg_query::table_function_call;
-use sql_json::is_oracle_vector_function_name;
 
 fn box_into_inner<T>(value: Box<T>) -> T {
     Box::into_inner(value)
@@ -976,6 +975,9 @@ pub struct Parser<'a> {
     /// reference there may name a PL/SQL variable, which PL/SQL resolves
     /// before SQL reads the statement.
     plsql_unit_depth: Cell<usize>,
+    /// Trigger row correlations are SQL identifiers. Retain their delimiters
+    /// when rendering a bind, without changing ordinary host bind keys.
+    oracle_trigger_depth: Cell<usize>,
     /// The furthest [`GrammarRejection`] of an alternative that a speculative
     /// parse abandoned while the current statement was read
     /// ([`Parser::settle_failure`]).
@@ -1016,6 +1018,7 @@ impl<'a> Parser<'a> {
             plpgsql_block_depth: Cell::new(0),
             plsql_expressions: Cell::new(false),
             plsql_unit_depth: Cell::new(0),
+            oracle_trigger_depth: Cell::new(0),
             abandoned_rejection: RefCell::new(None),
         }
     }
@@ -7006,16 +7009,14 @@ impl<'a> Parser<'a> {
                     // No expression prefix associated with this word
                     Ok(None) => Ok(self.parse_expr_prefix_by_unreserved_word(&w, span)?),
 
-                    // If parsing of the word as a special expression failed, we are facing two options:
-                    // 1. The statement is malformed, e.g. `SELECT INTERVAL '1 DAI` (`DAI` instead of `DAY`)
-                    // 2. The word is used as an identifier, e.g. `SELECT MAX(interval) FROM tbl`
-                    // We first try to parse the word as an identifier and if that fails
-                    // we rollback and return the parsing error we got from trying to parse a
-                    // special expression, or the furthest refusal of either reading.
-                    // The identifier reading succeeding is not the end of it: a
-                    // refusal of the special expression stays the statement's
-                    // diagnosis unless the statement gets past it
-                    // ([`Parser::settle_failure`]).
+                    // Once the special form diagnoses its grammar, reading the
+                    // word as an identifier hides that error (SYSTIMESTAMP()
+                    // or an invalid expression nested in CASE).
+                    Err(e @ (ParserError::GrammarRejection(_) | ParserError::RecursionLimitExceeded)) => {
+                        return Err(e);
+                    }
+                    // A generic failure can instead mean the keyword was an
+                    // identifier, as in SELECT MAX(interval) FROM tbl.
                     Err(e) => {
                         if !self.dialect.is_reserved_for_identifier(keyword) {
                             if let Some(expr) = self.maybe_parse(|parser| {
@@ -7253,20 +7254,35 @@ impl<'a> Parser<'a> {
                             },
                         );
                     }
+                    // Decide the argument grammar on the whole function name:
+                    // SYS.COUNT(*) is not the unqualified built-in COUNT(*).
+                    // The same name followed by (+) is a column instead.
+                    BorrowedToken::Word(word)
+                        if self.dialect.is::<OracleDialect>() && Self::is_all_ident(&root, &chain) =>
+                    {
+                        self.advance_token();
+                        let ident = self.word_to_ident(word.clone(), next_token.span);
+                        if self.peek_token_ref().token == BorrowedToken::LParen
+                            && !self.peek_outer_join_operator()
+                        {
+                            let mut parts = Self::exprs_to_idents(root, mem::take(&mut chain))?;
+                            parts.push(ident);
+                            root = self.parse_function(ObjectName::from(parts))?;
+                        } else {
+                            chain.push(AccessExpr::Dot(Expr::Identifier(ident)));
+                        }
+                    }
                     // A qualified name calls these functions plainly: the
                     // special argument syntax of `SUBSTRING (x FROM y)` and
                     // its kin, the subquery operand of `EXISTS (...)`, and the
                     // `INTERVAL(p) 'value'` literal belong to the unqualified
                     // keyword, as in PostgreSQL's grammar
                     // (`pg_catalog.substr('abc', 2)`,
-                    // `pg_catalog.interval('1 second')`) and Oracle's
-                    // collection methods (`keys.EXISTS('k')`, `keys.PRIOR(i)`,
-                    // where PRIOR is no operator), and so do the keyword
-                    // arguments of Oracle's unqualified vector functions.
+                    // `pg_catalog.interval('1 second')`).
                     BorrowedToken::Word(word)
                         if Self::is_all_ident(&root, &chain)
                             && self.peek_nth_token_ref(1).token == BorrowedToken::LParen
-                            && (matches!(
+                            && matches!(
                                 word.keyword,
                                 Keyword::INTERVAL
                                     | Keyword::SUBSTR
@@ -7276,9 +7292,7 @@ impl<'a> Parser<'a> {
                                     | Keyword::OVERLAY
                                     | Keyword::EXISTS
                                     | Keyword::PRIOR
-                            ) || (self.dialect.is::<OracleDialect>()
-                                && word.quote_style.is_none()
-                                && is_oracle_vector_function_name(&word.value))) =>
+                            ) =>
                     {
                         let name =
                             ObjectName::from(vec![self.word_to_ident(word.clone(), next_token.span)]);
@@ -12722,6 +12736,12 @@ impl<'a> Parser<'a> {
             Some(condition)
         } else {
             None
+        };
+        let previous = self.oracle_trigger_depth.get();
+        self.oracle_trigger_depth.set(previous + usize::from(!referencing.is_empty()));
+        let _trigger = ProceduralBodyGuard {
+            depth: &self.oracle_trigger_depth,
+            previous,
         };
         let body = if self.parse_keywords(&[Keyword::COMPOUND, Keyword::TRIGGER]) {
             self.parse_oracle_compound_trigger_body()?
@@ -19830,6 +19850,7 @@ impl<'a> Parser<'a> {
                 Keyword::GENERATED,
             ])
             .is_some()
+            || self.column_type_omitted_for_generation_expression()
         {
             None
         } else {
@@ -22250,7 +22271,14 @@ impl<'a> Parser<'a> {
                         span.start,
                     ));
                 }
-                Ok(Value::Placeholder(tok.to_string() + &ident.value)
+                let name = if self.oracle_trigger_depth.get() != 0
+                    && tok == BorrowedToken::Colon && ident.quote_style.is_some()
+                {
+                    ident.to_string()
+                } else {
+                    ident.value
+                };
+                Ok(Value::Placeholder(tok.to_string() + &name)
                     .with_span(Span::new(span.start, ident.span.end)))
             }
             unexpected => self.expected(
@@ -23631,9 +23659,19 @@ impl<'a> Parser<'a> {
             } else {
                 quote_style
             };
-        let value = self
-            .dialect
-            .canonicalize_identifier(word.value.as_ref(), canonical_quote_style);
+        // PUBLIC is reserved in OraDB except as the qualifier of Gantry's
+        // default schema. Keep the catalog spelling at the same boundary
+        // that folds all other identifiers, including DDL and PL/SQL.
+        let value = if word.keyword == Keyword::PUBLIC
+            && quote_style.is_none()
+            && self.dialect.is::<OracleDialect>()
+            && self.peek_token_ref().token == BorrowedToken::Period
+        {
+            "public".to_string()
+        } else {
+            self.dialect
+                .canonicalize_identifier(word.value.as_ref(), canonical_quote_style)
+        };
         Ident {
             value,
             quote_style,
