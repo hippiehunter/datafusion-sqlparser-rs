@@ -3897,6 +3897,58 @@ fn oracle_projection(sql: &str) -> Expr {
 }
 
 #[test]
+fn oracle_collate_follows_prefix_operators_and_precedes_products() {
+    for operand in [
+        "1", "-1", "-'1'", "+n", "-t.n", "(+n)", "-(n + 1)",
+        "PRIOR n", "CONNECT_BY_ROOT n", "ts AT TIME ZONE 'UTC'",
+    ] {
+        let sql = format!("SELECT {operand} COLLATE BINARY_CI FROM t");
+        let Expr::Collate { expr, collation, .. } = oracle_projection(&sql) else {
+            panic!("{sql}: expected COLLATE at the root");
+        };
+        assert_eq!(collation.to_string(), "BINARY_CI");
+        assert_eq!(expr.as_ref(), &oracle_projection(&format!("SELECT {operand} FROM t")));
+    }
+
+    let Expr::UnaryOp { op: UnaryOperator::Minus, expr, .. } =
+        oracle_projection("SELECT -('1' COLLATE BINARY_CI) FROM t")
+    else {
+        panic!("parentheses must apply COLLATE before the sign");
+    };
+    assert!(matches!(expr.as_ref(), Expr::Nested(inner, _)
+        if matches!(inner.as_ref(), Expr::Collate { .. })));
+
+    for (symbol, expected) in [("*", BinaryOperator::Multiply), ("/", BinaryOperator::Divide)] {
+        let sql = format!("SELECT a {symbol} -t.b COLLATE BINARY_CI FROM t");
+        let Expr::BinaryOp { op, right, .. } = oracle_projection(&sql) else {
+            panic!("{sql}: expected product at the root");
+        };
+        assert_eq!(op, expected);
+        assert!(matches!(right.as_ref(), Expr::Collate { expr, .. }
+            if matches!(expr.as_ref(), Expr::UnaryOp { op: UnaryOperator::Minus, .. })));
+    }
+
+    let Expr::Collate { expr, .. } = oracle_plsql_expr("-2**2 COLLATE BINARY_CI") else {
+        panic!("expected COLLATE over the signed power");
+    };
+    assert_eq!(expr.as_ref(), &oracle_plsql_expr("-2**2"));
+}
+
+#[test]
+fn oracle_collate_after_a_column_default_is_a_column_option() {
+    let Statement::CreateTable(create) =
+        parse_one("CREATE TABLE t (s VARCHAR2(8) DEFAULT 'a' COLLATE BINARY_CI)")
+    else {
+        panic!("expected CREATE TABLE");
+    };
+    let options = &create.columns[0].options;
+    assert_eq!(options.len(), 2);
+    let (default, _) = options[0].option.default_value().unwrap();
+    assert!(matches!(default, Expr::Value(_)));
+    assert!(matches!(&options[1].option, ColumnOption::Collation(name) if name.to_string() == "BINARY_CI"));
+}
+
+#[test]
 fn oracle_chr_national_character_set_clause_is_typed() {
     let Expr::Function(function) = oracle_projection("SELECT CHR(n + 1 USING NCHAR_CS) FROM dual") else {
         panic!("expected CHR function");

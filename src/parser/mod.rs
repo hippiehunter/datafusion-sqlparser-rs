@@ -5986,6 +5986,15 @@ impl<'a> Parser<'a> {
         self.parse_subexpr_after_prefix(prefix, precedence)
     }
 
+    // Oracle and PostgreSQL place COLLATE in their operator precedence tables.
+    // Elsewhere a prefix or compound access takes COLLATE directly, unless
+    // the keyword starts the next column option.
+    fn parse_eager_collate_keyword(&self) -> bool {
+        !self.in_column_definition_state()
+            && !dialect_of!(self is PostgreSqlDialect | OracleDialect)
+            && self.parse_keyword(Keyword::COLLATE)
+    }
+
     /// The rest of an expression whose prefix has been parsed: its compound
     /// access and every infix operator binding tighter than `precedence`.
     fn parse_subexpr_after_prefix(
@@ -5998,15 +6007,8 @@ impl<'a> Parser<'a> {
         // for an unused allocation on every expression.
         let mut expr = self.parse_compound_expr(prefix, Vec::new())?;
 
-        // Outside PostgreSQL, COLLATE binds to the operand it follows, and a
-        // compound access (`t.c COLLATE BINARY_CI`) is part of that operand.
-        // [`Self::parse_prefix`] collates a bare prefix; this collates the
-        // operand once its compound access has been read.
-        if !matches!(expr, Expr::Collate { .. })
-            && !self.in_column_definition_state()
-            && !dialect_of!(self is PostgreSqlDialect)
-            && self.parse_keyword(Keyword::COLLATE)
-        {
+        // Compound access can expose a COLLATE that parse_prefix did not see.
+        if !matches!(expr, Expr::Collate { .. }) && self.parse_eager_collate_keyword() {
             expr = Expr::Collate {
                 expr: Box::new(expr),
                 collate_token: self.attached_token_from_current(),
@@ -7171,13 +7173,7 @@ impl<'a> Parser<'a> {
             _ => self.expected_at("an expression", next_token_index),
         }?;
 
-        // PostgreSQL's COLLATE is an infix operator with its own precedence,
-        // so it applies to whatever the infix loop has built (`t.c0 COLLATE
-        // "C"`, `-x COLLATE "C"`), not to the bare prefix.
-        if !self.in_column_definition_state()
-            && !dialect_of!(self is PostgreSqlDialect)
-            && self.parse_keyword(Keyword::COLLATE)
-        {
+        if self.parse_eager_collate_keyword() {
             Ok(Expr::Collate {
                 expr: Box::new(expr),
                 collate_token: self.attached_token_from_current(),
@@ -10268,8 +10264,6 @@ impl<'a> Parser<'a> {
                         suffix_token,
                     })
                 }
-                // PostgreSQL's COLLATE operator, applied to everything that binds
-                // tighter than it: `t.c0 COLLATE "C"`, `x::text COLLATE "C"`.
                 Keyword::COLLATE => Ok(Expr::Collate {
                     expr: Box::new(expr),
                     collate_token: self.attached_token_from_current(),

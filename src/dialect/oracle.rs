@@ -145,6 +145,13 @@ impl Dialect for OracleDialect {
             &parser.peek_token_ref().token,
             &parser.peek_nth_token_ref(1).token,
         ) {
+            // Postfix COLLATE applies after prefix +, -, PRIOR and CONNECT_BY_ROOT:
+            // a prefix's operand stops at its own binding power.
+            (BorrowedToken::Word(w), _)
+                if w.keyword == Keyword::COLLATE && !parser.in_column_definition_state() =>
+            {
+                Some(Ok(self.prec_value(Precedence::UnaryPlusMinus)))
+            }
             (BorrowedToken::Word(at), BorrowedToken::Word(local))
                 if at.keyword == Keyword::AT && local.keyword == Keyword::LOCAL =>
             {
@@ -173,6 +180,11 @@ impl Dialect for OracleDialect {
             // `||` and `*` (`'x' || SQL%ROWCOUNT`).
             (BorrowedToken::Mod, BorrowedToken::Word(_)) => {
                 Some(Ok(self.prec_value(Precedence::DoubleColon)))
+            }
+            // Split the shared grammar's product and sign tier: in `a * -b
+            // COLLATE c` the right operand is the collated negative value.
+            (BorrowedToken::Mul | BorrowedToken::Div | BorrowedToken::Mod, _) => {
+                Some(Ok(self.prec_value(Precedence::UnaryPlusMinus) - 1))
             }
             // Oracle's `||` binds as binary `+` and `-` do, below `*` and `/`:
             // `'v' || 1/3` concatenates `1/3`.
