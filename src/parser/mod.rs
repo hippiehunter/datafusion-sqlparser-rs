@@ -3943,6 +3943,22 @@ impl<'a> Parser<'a> {
                 self.expect_keyword(Keyword::ON)?;
                 OracleAlterTarget::On(self.parse_object_name(false)?)
             }
+            OracleAlterObjectType::Index => {
+                let name = self.parse_object_name(false)?;
+                if self.parse_keyword(Keyword::RENAME) {
+                    self.expect_keyword(Keyword::TO)?;
+                    return Ok(Statement::AlterIndex {
+                        name,
+                        if_exists: false,
+                        operation: AlterIndexOperation::RenameIndex {
+                            index_name: ObjectName(vec![ObjectNamePart::Identifier(
+                                self.parse_identifier()?,
+                            )]),
+                        },
+                    });
+                }
+                OracleAlterTarget::Name(name)
+            }
             _ => OracleAlterTarget::Name(self.parse_object_name(false)?),
         };
 

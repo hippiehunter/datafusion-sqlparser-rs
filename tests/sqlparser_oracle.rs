@@ -2289,7 +2289,16 @@ fn oracle_index_families_are_typed() {
         })
     ));
 
-    for statement in [standard, domain, vector, altered] {
+    let renamed = parse_one(r#"ALTER INDEX hr.employees_name_ix RENAME TO "New Name""#);
+    assert!(matches!(
+        &renamed,
+        Statement::AlterIndex {
+            operation: sqlparser::ast::AlterIndexOperation::RenameIndex { index_name },
+            ..
+        } if index_name.to_string() == "\"New Name\""
+    ));
+
+    for statement in [standard, domain, vector, altered, renamed] {
         assert_eq!(parse_one(&statement.to_string()), statement);
     }
 }
