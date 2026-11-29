@@ -410,6 +410,7 @@ fn oracle_quantified_comparison_accepts_a_value_list() {
         ("SELECT 1 FROM t WHERE 3 > ALL (f(x))", ListQuantifier::All, BinaryOperator::Gt, 1),
         ("SELECT 1 FROM t WHERE 2 > ALL (1, NULL)", ListQuantifier::All, BinaryOperator::Gt, 2),
         ("SELECT 1 FROM t WHERE 3 = ANY ((SELECT 3 FROM dual), 4)", ListQuantifier::Any, BinaryOperator::Eq, 2),
+        ("SELECT 1 FROM t WHERE 3 = ANY ((SELECT 3 FROM dual) + 1)", ListQuantifier::Any, BinaryOperator::Eq, 1),
         ("SELECT 1 FROM t WHERE (1, 2) = ANY ((1, 2), (3, 4))", ListQuantifier::Any, BinaryOperator::Eq, 2),
         ("SELECT 1 FROM t WHERE 1 = ANY (1 = 1)", ListQuantifier::Any, BinaryOperator::Eq, 1),
     ] {
@@ -435,18 +436,21 @@ fn oracle_quantified_comparison_accepts_a_value_list() {
         assert_eq!(parse_one(&statement.to_string()), statement, "{sql}");
     }
     // A subquery operand is the subquery form, not a list.
-    let Statement::Query(query) =
-        parse_one("SELECT 1 FROM t WHERE v = ANY (SELECT w FROM u)")
-    else {
-        panic!("expected query");
-    };
-    let SetExpr::Select(select) = query.body.as_ref() else {
-        panic!("expected SELECT");
-    };
-    assert!(matches!(
-        select.selection.as_deref(),
-        Some(Expr::AnyOp { right, .. }) if matches!(right.as_ref(), Expr::Subquery(..))
-    ));
+    for sql in [
+        "SELECT 1 FROM t WHERE v = ANY (SELECT w FROM u)",
+        "SELECT 1 FROM t WHERE v = ANY ((SELECT w FROM u) UNION (SELECT x FROM u))",
+    ] {
+        let Statement::Query(query) = parse_one(sql) else {
+            panic!("expected query");
+        };
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            panic!("expected SELECT");
+        };
+        assert!(matches!(
+            select.selection.as_deref(),
+            Some(Expr::AnyOp { right, .. }) if matches!(right.as_ref(), Expr::Subquery(..))
+        ));
+    }
     // An empty list is no list (Oracle: ORA-00936).
     assert!(Parser::parse_sql(&OracleDialect {}, "SELECT 1 FROM t WHERE v = ANY ()").is_err());
 }
@@ -589,6 +593,19 @@ fn oracle_binary_float_suffixes_belong_to_the_literal_not_an_alias() {
         statement.to_string(),
         "SELECT 1.25f, 6.022d, -0.0f FROM DUAL"
     );
+}
+
+#[test]
+fn oracle_array_typed_casts_parse_back_from_their_rendering() {
+    for sql in [
+        "SELECT CAST(ARRAY[1, 2] AS NUMBER[]) FROM DUAL",
+        "SELECT (CAST(ARRAY[ARRAY[1], ARRAY[2]] AS NUMBER[][]))[1][1] FROM DUAL",
+        "SELECT CAST(NULL AS TIMESTAMP(6)[]) FROM DUAL",
+    ] {
+        let rendered = parse_one(sql).to_string();
+        assert_eq!(rendered, sql);
+        assert_eq!(parse_one(&rendered).to_string(), sql);
+    }
 }
 
 #[test]

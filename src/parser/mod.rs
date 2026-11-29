@@ -7685,6 +7685,22 @@ impl<'a> Parser<'a> {
         Ok(Some(self.parse_query()?))
     }
 
+    /// A quantified operand beginning with another `(` is a subquery only
+    /// when the query consumes the entire operand, not just its first term.
+    fn try_parse_parenthesized_quantified_query(
+        &self,
+        open_paren: Span,
+    ) -> Result<Option<Expr>, ParserError> {
+        if self.peek_token_ref().token != BorrowedToken::LParen {
+            return Ok(None);
+        }
+        self.maybe_parse(|p| {
+            let query = p.parse_query()?;
+            p.expect_token(&BorrowedToken::RParen)?;
+            Ok(Expr::Subquery(query, p.extent_from(open_paren)))
+        })
+    }
+
     /// A lambda whose parenthesized parameter list opens with the `(` at
     /// `open_paren`, which has been consumed.
     fn try_parse_lambda(&self, open_paren: Span) -> Result<Option<Expr>, ParserError> {
@@ -9848,12 +9864,14 @@ impl<'a> Parser<'a> {
             if let Some(keyword) =
                 self.parse_one_of_keywords(&[Keyword::ANY, Keyword::ALL, Keyword::SOME])
             {
-                self.expect_token(&BorrowedToken::LParen)?;
+                let open_paren = self.expect_token(&BorrowedToken::LParen)?.span;
                 let operand = if self.peek_sub_query() {
                     // We have a subquery ahead (SELECT\WITH ...) need to rewind and
                     // use the parenthesis for parsing the subquery as an expression.
                     self.prev_token(); // LParen
                     QuantifiedOperand::Expr(self.parse_subexpr(precedence)?)
+                } else if let Some(query) = self.try_parse_parenthesized_quantified_query(open_paren)? {
+                    QuantifiedOperand::Expr(query)
                 } else if self.dialect.supports_quantified_comparison_list() {
                     // Any other parenthesized operand is an expression list,
                     // one element long or more.
