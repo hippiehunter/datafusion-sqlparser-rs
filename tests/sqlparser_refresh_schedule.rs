@@ -118,6 +118,24 @@ fn refresh_after_a_table_or_select_item_opens_the_schedule() {
 }
 
 #[test]
+fn without_schemabinding_terminates_the_query_but_without_alone_is_an_alias() {
+    for (body, suffix, binding) in [
+        ("SELECT a FROM t", " WITHOUT SCHEMABINDING", Some(false)),
+        ("SELECT 1", " WITHOUT SCHEMABINDING", Some(false)),
+        ("SELECT a FROM t WITHOUT", "", None),
+        ("SELECT 1 AS WITHOUT", "", None),
+    ] {
+        let sql = format!("CREATE MATERIALIZED VIEW mv AS {body}{suffix}");
+        let statement = parse(&sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let Statement::CreateView(create) = statement else {
+            panic!("expected CREATE MATERIALIZED VIEW");
+        };
+        assert_eq!(create.schemabinding, binding, "{sql}");
+        assert_eq!(create.query.to_string(), parse(body).unwrap().to_string());
+    }
+}
+
+#[test]
 fn alter_schedule_and_none() {
     for (sql, expected) in [
         (

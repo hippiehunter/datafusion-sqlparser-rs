@@ -391,6 +391,11 @@ pub const RELATIONAL_CASES: &[OracleCase] = &[
         sql: "INSERT ALL INTO employees_history VALUES (employee_id, hire_date) INTO audit_log VALUES (employee_id, 'COPIED') SELECT employee_id, hire_date FROM employees",
     },
     OracleCase {
+        id: "insert.multitable.target_without_values",
+        feature: "INSERT",
+        sql: "INSERT ALL INTO target SELECT id FROM source",
+    },
+    OracleCase {
         id: "insert.multitable_conditional",
         feature: "INSERT",
         sql: "INSERT FIRST WHEN salary > 20000 THEN INTO high_earners VALUES (employee_id, salary) WHEN salary > 10000 THEN INTO mid_earners VALUES (employee_id, salary) ELSE INTO other_earners VALUES (employee_id, salary) SELECT employee_id, salary FROM employees",

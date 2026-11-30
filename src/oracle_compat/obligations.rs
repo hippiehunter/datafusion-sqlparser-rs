@@ -69,8 +69,15 @@ pub const GRAMMAR_OBLIGATIONS: &[GrammarObligation] = &[
         scope: GrammarScope::OracleSpecific {
             isolation_case: "insert.multitable_all",
         },
-        positive_cases: &["insert.multitable_all", "insert.multitable_conditional"],
-        negative_cases: &["dml.insert.multitable.missing_branch"],
+        positive_cases: &[
+            "insert.multitable_all",
+            "insert.multitable_conditional",
+            "insert.multitable.target_without_values",
+        ],
+        negative_cases: &[
+            "dml.insert.multitable.missing_branch",
+            "insert.multitable.empty_values",
+        ],
     },
     GrammarObligation {
         production: "plsql_if_statement",

@@ -366,8 +366,8 @@ pub const NEGATIVE_CASES: &[NegativeCase] = &[
         sql: "INSERT ALL WHEN id > 0 THEN INTO target VALUES (id) ELSE SELECT id FROM source",
     },
     NegativeCase {
-        id: "insert.multitable.target_without_values",
-        sql: "INSERT ALL INTO target SELECT id FROM source",
+        id: "insert.multitable.empty_values",
+        sql: "INSERT ALL INTO target VALUES () SELECT id FROM source",
     },
     NegativeCase {
         id: "query.graph_table.node_missing_label",

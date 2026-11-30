@@ -23276,12 +23276,13 @@ impl<'a> Parser<'a> {
 
         let next_token = self.next_token();
         match next_token.token {
-            // `REFRESH SCHEDULE` opens a materialized view's schedule clause after
-            // its query, so the `REFRESH` is not an alias of the item before it.
+            // These two-word clauses end a materialized view's query;
+            // neither first word is reserved as a table alias on its own.
             BorrowedToken::Word(w)
                 if !after_as
-                    && w.keyword == Keyword::REFRESH
-                    && self.peek_keyword(Keyword::SCHEDULE) =>
+                    && ((w.keyword == Keyword::REFRESH && self.peek_keyword(Keyword::SCHEDULE))
+                        || (w.keyword == Keyword::WITHOUT
+                            && self.peek_keyword(Keyword::SCHEMABINDING))) =>
             {
                 self.prev_token();
                 Ok(None)
