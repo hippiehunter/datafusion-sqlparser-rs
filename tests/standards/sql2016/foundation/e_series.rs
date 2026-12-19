@@ -43,10 +43,10 @@
 
 use crate::standards::common::{one_statement_parses_to_std, verified_standard_stmt};
 use sqlparser::ast::{
-    Action, Assignment, BinaryOperator, CascadeOption, CharacterLength, ColumnOption, CreateTable,
-    DataType, Delete, ExactNumberInfo, Expr, GrantObjects, GroupByExpr, Insert, Privileges,
-    SelectItem, SetExpr, SetOperator, Statement, TableConstraint, TableFactor, TableObject, Update,
-    Value, ValueWithSpan, Values,
+    AccessPrivilege, Action, Assignment, BinaryOperator, CascadeOption, CharacterLength,
+    ColumnOption, CreateTable, DataType, Delete, ExactNumberInfo, Expr, GrantObjects, GroupByExpr,
+    Insert, Privileges, SelectItem, SetExpr, SetOperator, Statement, TableConstraint, TableFactor,
+    TableObject, Update, Value, ValueWithSpan, Values,
 };
 
 // =============================================================================
@@ -1796,7 +1796,7 @@ mod e081_basic_privileges {
                 // Verify SELECT privilege
                 if let Privileges::Actions(actions) = privileges {
                     assert_eq!(actions.len(), 1);
-                    assert!(matches!(actions[0], Action::Select { .. }));
+                    assert!(matches!(actions[0].action, Action::Select));
                 } else {
                     panic!("Expected Actions privileges");
                 }
@@ -1815,7 +1815,7 @@ mod e081_basic_privileges {
             }
         });
         verified_standard_stmt("GRANT SELECT ON customers TO analyst_role");
-        verified_standard_stmt("GRANT SELECT ON employees TO PUBLIC ");
+        verified_standard_stmt("GRANT SELECT ON employees TO PUBLIC");
     }
 
     #[test]
@@ -1825,7 +1825,7 @@ mod e081_basic_privileges {
             if let Statement::Grant { privileges, .. } = stmt {
                 if let Privileges::Actions(actions) = privileges {
                     assert_eq!(actions.len(), 1);
-                    assert!(matches!(actions[0], Action::Delete));
+                    assert!(matches!(actions[0].action, Action::Delete));
                 } else {
                     panic!("Expected Actions privileges");
                 }
@@ -1843,7 +1843,13 @@ mod e081_basic_privileges {
             if let Statement::Grant { privileges, .. } = stmt {
                 if let Privileges::Actions(actions) = privileges {
                     assert_eq!(actions.len(), 1);
-                    assert!(matches!(actions[0], Action::Insert { columns: None }));
+                    assert!(matches!(
+                        actions[0],
+                        AccessPrivilege {
+                            action: Action::Insert,
+                            columns: None
+                        }
+                    ));
                 } else {
                     panic!("Expected Actions privileges");
                 }
@@ -1861,7 +1867,13 @@ mod e081_basic_privileges {
             if let Statement::Grant { privileges, .. } = stmt {
                 if let Privileges::Actions(actions) = privileges {
                     assert_eq!(actions.len(), 1);
-                    assert!(matches!(actions[0], Action::Update { columns: None }));
+                    assert!(matches!(
+                        actions[0],
+                        AccessPrivilege {
+                            action: Action::Update,
+                            columns: None
+                        }
+                    ));
                 } else {
                     panic!("Expected Actions privileges");
                 }
@@ -1886,7 +1898,8 @@ mod e081_basic_privileges {
                 {
                     if let Privileges::Actions(actions) = privileges {
                         assert_eq!(actions.len(), 1);
-                        if let Action::Update {
+                        if let AccessPrivilege {
+                            action: Action::Update,
                             columns: Some(cols),
                         } = &actions[0]
                         {
@@ -1915,7 +1928,8 @@ mod e081_basic_privileges {
                     ..
                 } = stmt
                 {
-                    if let Action::Update {
+                    if let AccessPrivilege {
+                        action: Action::Update,
                         columns: Some(cols),
                     } = &actions[0]
                     {
@@ -1938,7 +1952,13 @@ mod e081_basic_privileges {
             if let Statement::Grant { privileges, .. } = stmt {
                 if let Privileges::Actions(actions) = privileges {
                     assert_eq!(actions.len(), 1);
-                    assert!(matches!(actions[0], Action::References { columns: None }));
+                    assert!(matches!(
+                        actions[0],
+                        AccessPrivilege {
+                            action: Action::References,
+                            columns: None
+                        }
+                    ));
                 } else {
                     panic!("Expected Actions privileges");
                 }
@@ -1958,7 +1978,8 @@ mod e081_basic_privileges {
                 if let Statement::Grant { privileges, .. } = stmt {
                     if let Privileges::Actions(actions) = privileges {
                         assert_eq!(actions.len(), 1);
-                        if let Action::References {
+                        if let AccessPrivilege {
+                            action: Action::References,
                             columns: Some(cols),
                         } = &actions[0]
                         {
@@ -1984,7 +2005,8 @@ mod e081_basic_privileges {
                     ..
                 } = stmt
                 {
-                    if let Action::References {
+                    if let AccessPrivilege {
+                        action: Action::References,
                         columns: Some(cols),
                     } = &actions[0]
                     {
@@ -2027,9 +2049,9 @@ mod e081_basic_privileges {
                 {
                     if let Privileges::Actions(actions) = privileges {
                         assert_eq!(actions.len(), 3);
-                        assert!(matches!(actions[0], Action::Insert { .. }));
-                        assert!(matches!(actions[1], Action::Update { .. }));
-                        assert!(matches!(actions[2], Action::Delete));
+                        assert!(matches!(actions[0].action, Action::Insert));
+                        assert!(matches!(actions[1].action, Action::Update));
+                        assert!(matches!(actions[2].action, Action::Delete));
                     } else {
                         panic!("Expected Actions privileges");
                     }
@@ -2072,7 +2094,7 @@ mod e081_basic_privileges {
                 {
                     if let Privileges::Actions(actions) = privileges {
                         assert_eq!(actions.len(), 1);
-                        assert!(matches!(actions[0], Action::Usage));
+                        assert!(matches!(actions[0].action, Action::Usage));
                     } else {
                         panic!("Expected Actions privileges");
                     }
@@ -2098,7 +2120,7 @@ mod e081_basic_privileges {
                 } = stmt
                 {
                     if let Privileges::Actions(actions) = privileges {
-                        assert!(matches!(actions[0], Action::Usage));
+                        assert!(matches!(actions[0].action, Action::Usage));
                     }
                     if let Some(GrantObjects::Domains(domains)) = objects {
                         assert_eq!(domains.len(), 1);
@@ -2125,7 +2147,7 @@ mod e081_basic_privileges {
                 {
                     if let Privileges::Actions(actions) = privileges {
                         assert_eq!(actions.len(), 1);
-                        assert!(matches!(actions[0], Action::Execute));
+                        assert!(matches!(actions[0].action, Action::Execute));
                     } else {
                         panic!("Expected Actions privileges");
                     }
@@ -2150,7 +2172,7 @@ mod e081_basic_privileges {
                 } = stmt
                 {
                     if let Privileges::Actions(actions) = privileges {
-                        assert!(matches!(actions[0], Action::Execute));
+                        assert!(matches!(actions[0].action, Action::Execute));
                     }
                     if let Some(GrantObjects::Procedure(procedures)) = objects {
                         assert_eq!(procedures[0].name.to_string(), "process_order");
@@ -2178,7 +2200,7 @@ mod e081_basic_privileges {
                 // Verify SELECT privilege
                 if let Privileges::Actions(actions) = privileges {
                     assert_eq!(actions.len(), 1);
-                    assert!(matches!(actions[0], Action::Select { .. }));
+                    assert!(matches!(actions[0].action, Action::Select));
                 } else {
                     panic!("Expected Actions privileges");
                 }
@@ -2207,8 +2229,8 @@ mod e081_basic_privileges {
                 } = stmt
                 {
                     assert_eq!(actions.len(), 2);
-                    assert!(matches!(actions[0], Action::Insert { .. }));
-                    assert!(matches!(actions[1], Action::Update { .. }));
+                    assert!(matches!(actions[0].action, Action::Insert));
+                    assert!(matches!(actions[1].action, Action::Update));
                 }
             }
         );
@@ -2269,10 +2291,10 @@ mod e081_basic_privileges {
                 if let Statement::Grant { privileges, .. } = stmt {
                     if let Privileges::Actions(actions) = privileges {
                         assert_eq!(actions.len(), 4);
-                        assert!(matches!(actions[0], Action::Select { .. }));
-                        assert!(matches!(actions[1], Action::Insert { .. }));
-                        assert!(matches!(actions[2], Action::Update { .. }));
-                        assert!(matches!(actions[3], Action::Delete));
+                        assert!(matches!(actions[0].action, Action::Select));
+                        assert!(matches!(actions[1].action, Action::Insert));
+                        assert!(matches!(actions[2].action, Action::Update));
+                        assert!(matches!(actions[3].action, Action::Delete));
                     } else {
                         panic!("Expected Actions privileges");
                     }

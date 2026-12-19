@@ -757,19 +757,18 @@ impl Parser<'_> {
                 None
             };
             if self.parse_keywords(&[Keyword::NOT, Keyword::NULL]) {
-                let _ = self.parse_keywords(&[Keyword::NO, Keyword::INHERIT]);
                 return Ok(AlterDomainAction::AddNotNull {
                     constraint_name,
-                    not_valid: self.parse_keywords(&[Keyword::NOT, Keyword::VALID]),
+                    characteristics: self.parse_table_constraint_attributes()?,
                 });
             }
             self.rewind_to(start);
-            let Some(constraint) = self.parse_optional_added_constraint()? else {
+            let Some((constraint, not_valid)) = self.parse_optional_added_constraint()? else {
                 return self.expected("a domain constraint after ADD", self.peek_token());
             };
             return Ok(AlterDomainAction::AddConstraint {
                 constraint,
-                not_valid: self.parse_keywords(&[Keyword::NOT, Keyword::VALID]),
+                not_valid,
             });
         }
         if self.parse_keyword(Keyword::RENAME) {

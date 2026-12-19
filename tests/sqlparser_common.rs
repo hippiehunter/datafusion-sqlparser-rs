@@ -33,7 +33,7 @@ use sqlparser::ast::AstBox as Box;
 use sqlparser::ast::SelectItem::UnnamedExpr;
 use sqlparser::ast::TableFactor::{Pivot, Unpivot};
 use sqlparser::ast::*;
-use sqlparser::dialect::{Dialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect};
+use sqlparser::dialect::{Dialect, MsSqlDialect, MySqlDialect, OracleDialect, PostgreSqlDialect};
 use sqlparser::keywords::{Keyword, ALL_KEYWORDS};
 use sqlparser::parser::{Parser, ParserError, ParserOptions};
 use sqlparser::tokenizer::Tokenizer;
@@ -3756,13 +3756,11 @@ fn parse_create_table() {
                             ColumnOptionDef {
                                 name: None,
                                 option: ColumnOption::Check(CheckConstraint {
-                                    no_inherit: false,
-                                    not_valid: false,
+                                    characteristics: None,
                                     open_paren: AttachedToken::empty(),
                                     close_paren: AttachedToken::empty(),
                                     name: None,
                                     expr: Box::new(verified_expr("constrained > 0")),
-                                    enforced: None,
                                 }),
                             },
                         ],
@@ -9553,9 +9551,10 @@ fn parse_grant() {
             (Privileges::Actions(actions), Some(GrantObjects::Tables(objects))) => {
                 assert_eq!(
                     vec![
-                        Action::Select { columns: None },
-                        Action::Insert { columns: None },
-                        Action::Update {
+                        AccessPrivilege::from(Action::Select),
+                        AccessPrivilege::from(Action::Insert),
+                        AccessPrivilege {
+                            action: Action::Update,
                             columns: Some(vec![
                                 Ident {
                                     value: "shape".into(),
@@ -9569,16 +9568,16 @@ fn parse_grant() {
                                 },
                             ])
                         },
-                        Action::Usage,
-                        Action::Delete,
-                        Action::Truncate,
-                        Action::References { columns: None },
-                        Action::Trigger,
-                        Action::Connect,
-                        Action::Create,
-                        Action::Execute,
-                        Action::Temporary,
-                        Action::Drop,
+                        AccessPrivilege::from(Action::Usage),
+                        AccessPrivilege::from(Action::Delete),
+                        AccessPrivilege::from(Action::Truncate),
+                        AccessPrivilege::from(Action::References),
+                        AccessPrivilege::from(Action::Trigger),
+                        AccessPrivilege::from(Action::Connect),
+                        AccessPrivilege::from(Action::Create),
+                        AccessPrivilege::from(Action::Execute),
+                        AccessPrivilege::from(Action::Temporary),
+                        AccessPrivilege::from(Action::Drop),
                     ],
                     actions
                 );
@@ -9602,7 +9601,7 @@ fn parse_grant() {
             ..
         } => match (privileges, objects) {
             (Privileges::Actions(actions), Some(GrantObjects::AllTablesInSchema { schemas })) => {
-                assert_eq!(vec![Action::Insert { columns: None }], actions);
+                assert_eq!(vec![AccessPrivilege::from(Action::Insert)], actions);
                 assert_eq_vec(&["public"], &schemas);
                 assert_eq_vec(&["browser"], &grantees);
                 assert!(!with_grant_option);
@@ -9623,7 +9622,10 @@ fn parse_grant() {
         } => match (privileges, objects, granted_by) {
             (Privileges::Actions(actions), Some(GrantObjects::Sequences(objects)), None) => {
                 assert_eq!(
-                    vec![Action::Usage, Action::Select { columns: None }],
+                    vec![
+                        AccessPrivilege::from(Action::Usage),
+                        AccessPrivilege::from(Action::Select)
+                    ],
                     actions
                 );
                 assert_eq_vec(&["p"], &objects);
@@ -9681,7 +9683,7 @@ fn parse_grant() {
                 Privileges::Actions(actions),
                 Some(GrantObjects::AllSequencesInSchema { schemas }),
             ) => {
-                assert_eq!(vec![Action::Usage], actions);
+                assert_eq!(vec![AccessPrivilege::from(Action::Usage)], actions);
                 assert_eq_vec(&["bus"], &schemas);
             }
             _ => unreachable!(),
@@ -9728,7 +9730,10 @@ fn parse_deny() {
     match verified_stmt(sql) {
         Statement::Deny(deny) => {
             assert_eq!(
-                Privileges::Actions(vec![Action::Insert { columns: None }, Action::Delete]),
+                Privileges::Actions(vec![
+                    AccessPrivilege::from(Action::Insert),
+                    AccessPrivilege::from(Action::Delete)
+                ]),
                 deny.privileges
             );
             assert_eq!(
@@ -9789,7 +9794,7 @@ fn test_revoke() {
                 Privileges::Actions(actions),
                 Some(GrantObjects::MaterializedViews(materialized_views)),
             ) => {
-                assert_eq!(vec![Action::UseForRewrite], actions);
+                assert_eq!(vec![AccessPrivilege::from(Action::UseForRewrite)], actions);
                 assert_eq_vec(&["mv_sales"], &materialized_views);
                 assert_eq_vec(&["analyst"], &grantees);
             }
@@ -9807,7 +9812,7 @@ fn test_revoke() {
             ..
         } => match (privileges, objects) {
             (Privileges::Actions(actions), Some(GrantObjects::PropertyGraphs(graphs))) => {
-                assert_eq!(vec![Action::Select { columns: None }], actions);
+                assert_eq!(vec![AccessPrivilege::from(Action::Select)], actions);
                 assert_eq_vec(&["social_graph", "org_graph"], &graphs);
                 assert_eq_vec(&["analyst"], &grantees);
             }
@@ -9837,7 +9842,7 @@ fn test_revoke_with_cascade() {
                 privileges
             );
             assert_eq_vec(&["users", "auth"], &tables);
-            assert_eq_vec(&["analyst"], &grantees);
+                assert_eq_vec(&["analyst"], &grantees);
             assert_eq!(cascade, Some(CascadeOption::Cascade));
             assert_eq!(None, granted_by);
         }
@@ -9855,7 +9860,10 @@ fn test_revoke_use_for_rewrite_on_materialized_view() {
             grantees,
             ..
         } => {
-            assert_eq!(Privileges::Actions(vec![Action::UseForRewrite]), privileges);
+            assert_eq!(
+                Privileges::Actions(vec![AccessPrivilege::from(Action::UseForRewrite)]),
+                privileges
+            );
             assert_eq_vec(&["mv_sales"], &materialized_views);
             assert_eq_vec(&["analyst"], &grantees);
         }
@@ -10489,6 +10497,278 @@ fn single_graph_match(sql: &str) -> GraphMatchClause {
     match_clause.as_ref().clone()
 }
 
+/// The patterns of `MATCH <pattern>` in each dialect that has GRAPH_TABLE,
+/// each checked to render to SQL that parses to the same statement.
+fn graph_patterns(pattern: &str) -> Vec<GraphPatternExpr> {
+    let sql = format!("SELECT * FROM GRAPH_TABLE (g MATCH {pattern} COLUMNS (1 AS one))");
+    let postgres = PostgreSqlDialect {};
+    let oracle = OracleDialect {};
+    let dialects: [&dyn Dialect; 2] = [&postgres, &oracle];
+    dialects
+        .into_iter()
+        .map(|dialect| {
+            let parsed = Parser::parse_sql(dialect, &sql)
+                .unwrap_or_else(|error| panic!("{dialect:?}: {sql}: {error}"));
+            let rendered = parsed[0].to_string();
+            let reparsed = Parser::parse_sql(dialect, &rendered)
+                .unwrap_or_else(|error| panic!("{dialect:?}: {sql} -> {rendered}: {error}"));
+            assert_eq!(reparsed, parsed, "{dialect:?}: {sql} -> {rendered}");
+            let Statement::Query(query) = &parsed[0] else {
+                panic!("expected query statement: {sql}");
+            };
+            let select = query.body.as_select().expect("expected SELECT body");
+            let TableFactor::GraphTable { match_clause, .. } = &select.from[0].relation else {
+                panic!("expected GRAPH_TABLE relation: {sql}");
+            };
+            match_clause.patterns[0].expr.clone()
+        })
+        .collect()
+}
+
+/// Every quantifier follows every edge form and group, written together or
+/// apart, whatever operators the dialect's lexer makes of the punctuation.
+#[test]
+fn every_graph_edge_form_takes_every_quantifier() {
+    let edges = [
+        ("->", EdgeDirection::Right, true),
+        ("<-", EdgeDirection::Left, true),
+        ("-", EdgeDirection::Undirected, true),
+        ("<->", EdgeDirection::Any, true),
+        ("-[]->", EdgeDirection::Right, false),
+        ("-[:x]->", EdgeDirection::Right, false),
+        ("<-[:x]-", EdgeDirection::Left, false),
+        ("-[IS x]-", EdgeDirection::Undirected, false),
+        ("<-[:x WHERE 1 = 1]->", EdgeDirection::Any, false),
+    ];
+    let quantifiers = [
+        ("", None),
+        ("*", Some(RepetitionQuantifier::ZeroOrMore)),
+        ("+", Some(RepetitionQuantifier::OneOrMore)),
+        ("?", Some(RepetitionQuantifier::AtMostOne)),
+        ("{2}", Some(RepetitionQuantifier::Exactly(2))),
+        ("{2,}", Some(RepetitionQuantifier::AtLeast(2))),
+        ("{,4}", Some(RepetitionQuantifier::AtMost(4))),
+        ("{2,4}", Some(RepetitionQuantifier::Range(2, 4))),
+        ("*2..4", Some(RepetitionQuantifier::Range(2, 4))),
+        ("*..4", Some(RepetitionQuantifier::Range(0, 4))),
+    ];
+    for (edge, direction, anonymous) in &edges {
+        for (quantifier, expected) in &quantifiers {
+            for space in ["", " "] {
+                let pattern = format!("(){space}{edge}{space}{quantifier}{space}()");
+                for expr in graph_patterns(&pattern) {
+                    let GraphPatternExpr::Chain(elements) = &expr else {
+                        panic!("expected a chain: {pattern}");
+                    };
+                    let [GraphPatternElement::Node(_), GraphPatternElement::Edge(edge), GraphPatternElement::Node(_)] =
+                        elements.as_slice()
+                    else {
+                        panic!("expected one edge between two vertices: {pattern}: {elements:?}");
+                    };
+                    assert_eq!(&edge.direction, direction, "{pattern}");
+                    assert_eq!(edge.anonymous, *anonymous, "{pattern}");
+                    assert_eq!(&edge.quantifier, expected, "{pattern}");
+                }
+
+                let pattern = format!("((){space}{edge}{space}()){space}{quantifier}");
+                for expr in graph_patterns(&pattern) {
+                    assert!(
+                        matches!(&expr, GraphPatternExpr::Group { quantifier, .. }
+                            if quantifier == expected),
+                        "{pattern}: {expr:?}"
+                    );
+                }
+            }
+        }
+    }
+    // Inside the brackets a quantifier follows the variable and the labels.
+    for (quantifier, expected) in &quantifiers {
+        for filler in ["", "e", ":x", "e:x", "e IS x"] {
+            for tail in ["", " WHERE 1 = 1"] {
+                let pattern = format!("()-[{filler}{quantifier}{tail}]->()");
+                for expr in graph_patterns(&pattern) {
+                    let GraphPatternExpr::Chain(elements) = &expr else {
+                        panic!("expected a chain: {pattern}");
+                    };
+                    assert!(
+                        matches!(&elements[1], GraphPatternElement::Edge(edge)
+                            if &edge.quantifier == expected),
+                        "{pattern}: {elements:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Label operators, alternation and the edge after them read the characters
+/// the lexer merged: `%*`, `|!`, `&!`, `!%`, `?|` and `*->`.
+#[test]
+fn graph_symbols_are_read_out_of_merged_operators() {
+    let label = |name: &str| LabelExpression::Label(Ident::new(name));
+    for (written, expected) in [
+        ("%", LabelExpression::Wildcard),
+        (
+            "!%",
+            LabelExpression::Not(Box::new(LabelExpression::Wildcard)),
+        ),
+        (
+            "\"a\"|!\"b\"",
+            LabelExpression::Or(
+                Box::new(LabelExpression::Label(Ident::with_quote('"', "a"))),
+                Box::new(LabelExpression::Not(Box::new(LabelExpression::Label(
+                    Ident::with_quote('"', "b"),
+                )))),
+            ),
+        ),
+        (
+            "%|%&!(%|%)",
+            LabelExpression::Or(
+                Box::new(LabelExpression::Wildcard),
+                Box::new(LabelExpression::And(
+                    Box::new(LabelExpression::Wildcard),
+                    Box::new(LabelExpression::Not(Box::new(LabelExpression::Group(
+                        Box::new(LabelExpression::Or(
+                            Box::new(LabelExpression::Wildcard),
+                            Box::new(LabelExpression::Wildcard),
+                        )),
+                    )))),
+                )),
+            ),
+        ),
+    ] {
+        for quantifier in ["", "*", "?"] {
+            let pattern = format!("(:{written})-[IS {written}{quantifier}]->(IS {written})");
+            for expr in graph_patterns(&pattern) {
+                let GraphPatternExpr::Chain(elements) = &expr else {
+                    panic!("expected a chain: {pattern}");
+                };
+                let [GraphPatternElement::Node(first), GraphPatternElement::Edge(edge), GraphPatternElement::Node(last)] =
+                    elements.as_slice()
+                else {
+                    panic!("expected one edge between two vertices: {pattern}");
+                };
+                assert_eq!(first.labels, [expected.clone()], "{pattern}");
+                assert_eq!(edge.labels, [expected.clone()], "{pattern}");
+                assert_eq!(last.labels, [expected.clone()], "{pattern}");
+                assert_eq!(
+                    edge.quantifier.is_some(),
+                    !quantifier.is_empty(),
+                    "{pattern}"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        graph_patterns("(v:a)")[0],
+        GraphPatternExpr::Chain(vec![GraphPatternElement::Node(NodePattern {
+            variable: Some(Ident::new("v")),
+            labels: vec![label("a")],
+            is_label_syntax: false,
+            properties: vec![],
+            where_clause: None,
+        })])
+    );
+
+    // Edges may follow one another, and end an alternative.
+    for (pattern, edges) in [
+        ("()->*<-()", 2),
+        ("()->?-[]->+()", 2),
+        ("()- -()", 2),
+        ("()-<-()", 2),
+    ] {
+        for expr in graph_patterns(pattern) {
+            let GraphPatternExpr::Chain(elements) = &expr else {
+                panic!("expected a chain: {pattern}");
+            };
+            let found = elements
+                .iter()
+                .filter(|element| matches!(element, GraphPatternElement::Edge(_)))
+                .count();
+            assert_eq!(found, edges, "{pattern}");
+        }
+    }
+    for pattern in [
+        "(->|<-)",
+        "(()->*|()<-?|()-())",
+        "(() | ()){1,2}",
+        "(->|<-)*",
+    ] {
+        for expr in graph_patterns(pattern) {
+            let alternation = match &expr {
+                GraphPatternExpr::Group { pattern, .. } => pattern.as_ref(),
+                expr => expr,
+            };
+            assert!(
+                matches!(alternation, GraphPatternExpr::Alternation(_)),
+                "{pattern}: {expr:?}"
+            );
+        }
+    }
+}
+
+/// A symbol no pattern continues with is refused at its token, and an
+/// element's own condition keeps the operators that look like patterns.
+#[test]
+fn graph_symbols_end_where_expressions_begin() {
+    let dialect = PostgreSqlDialect {};
+    for (pattern, offset) in [
+        ("()->>()", 2),
+        ("()->&()", 2),
+        ("()-[e]->*?()", 6),
+        ("()-[*&]->()", 4),
+        ("(:a|)", 4),
+        ("(:!!a)", 2),
+        ("()<()", 3),
+        ("(*)", 1),
+        ("()-[e{1}]->{2}()", 11),
+        ("()-[e{,}]->()", 7),
+    ] {
+        let prefix = "SELECT * FROM GRAPH_TABLE (g MATCH ";
+        let sql = format!("{prefix}{pattern} COLUMNS (1 AS one))");
+        let error = Parser::parse_sql(&dialect, &sql).expect_err(pattern);
+        assert_eq!(
+            error.location(),
+            Some(Location::new(1, (prefix.len() + offset) as u64 + 1)),
+            "{pattern}: {error}"
+        );
+    }
+    // `--` is a comment, with a `>` after it or not.
+    for pattern in ["()-->()", "()--()"] {
+        let sql = format!("SELECT * FROM GRAPH_TABLE (g MATCH {pattern} COLUMNS (1 AS one))");
+        assert!(Parser::parse_sql(&dialect, &sql).is_err(), "{pattern}");
+    }
+    let statements = Parser::parse_sql(&dialect, "SELECT 1 --> 2").unwrap();
+    assert_eq!(statements[0].to_string(), "SELECT 1");
+
+    for (condition, op) in [
+        ("a.j ? 'k'", BinaryOperator::Question),
+        ("a.p <-> b.p", BinaryOperator::LtDashGt),
+        ("a.n % 2", BinaryOperator::Modulo),
+    ] {
+        for pattern in [
+            format!("(a WHERE {condition})->*()"),
+            format!("()-[a WHERE {condition}]->*()"),
+        ] {
+            let clause = single_graph_match(&format!(
+                "SELECT * FROM GRAPH_TABLE (g MATCH {pattern} COLUMNS (1 AS one))"
+            ));
+            let GraphPatternExpr::Chain(elements) = &clause.patterns[0].expr else {
+                panic!("expected a chain: {pattern}");
+            };
+            let read = elements.iter().find_map(|element| match element {
+                GraphPatternElement::Node(node) => node.where_clause.as_ref(),
+                GraphPatternElement::Edge(edge) => edge.where_clause.as_ref(),
+                GraphPatternElement::Subpattern(_) => None,
+            });
+            assert!(
+                matches!(read, Some(Expr::BinaryOp { op: found, .. }) if *found == op),
+                "{pattern}: {read:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn parse_graph_table_path_pattern_prefixes_belong_to_each_pattern() {
     let clause = single_graph_match(
@@ -10906,7 +11186,7 @@ fn parse_cursor() {
         Statement::Close { cursor } => assert_eq!(
             cursor,
             CloseCursor::Specific {
-                name: Ident::new("my_cursor"),
+                name: ObjectName::from(vec![Ident::new("my_cursor")]),
             }
         ),
         _ => unreachable!(),
@@ -13317,11 +13597,11 @@ fn parse_explain_with_option_list() {
         Some(vec![
             UtilityOption {
                 name: Ident::new("analyze"),
-                arg: Some(Expr::Value((Value::Boolean(false)).with_empty_span())),
+                arg: Some(UtilityOptionArg::Word(Ident::new("false"))),
             },
             UtilityOption {
                 name: Ident::new("verbose"),
-                arg: Some(Expr::Value((Value::Boolean(true)).with_empty_span())),
+                arg: Some(UtilityOptionArg::Word(Ident::new("true"))),
             },
         ]),
     );
@@ -13335,11 +13615,11 @@ fn parse_explain_with_option_list() {
         Some(vec![
             UtilityOption {
                 name: Ident::new("analyze"),
-                arg: Some(Expr::Identifier(Ident::new("on"))),
+                arg: Some(UtilityOptionArg::Word(Ident::new("on"))),
             },
             UtilityOption {
                 name: Ident::new("verbose"),
-                arg: Some(Expr::Identifier(Ident::new("off"))),
+                arg: Some(UtilityOptionArg::Word(Ident::new("off"))),
             },
         ]),
     );
@@ -13353,21 +13633,19 @@ fn parse_explain_with_option_list() {
         Some(vec![
             UtilityOption {
                 name: Ident::new("format1"),
-                arg: Some(Expr::Identifier(Ident::new("text"))),
+                arg: Some(UtilityOptionArg::Word(Ident::new("text"))),
             },
             UtilityOption {
                 name: Ident::new("format2"),
-                arg: Some(Expr::Value(
-                    (Value::SingleQuotedString("JSON".to_string())).with_empty_span(),
-                )),
+                arg: Some(UtilityOptionArg::String("JSON".to_string())),
             },
             UtilityOption {
                 name: Ident::new("format3"),
-                arg: Some(Expr::Identifier(Ident::with_quote('"', "XML"))),
+                arg: Some(UtilityOptionArg::Word(Ident::with_quote('"', "XML"))),
             },
             UtilityOption {
                 name: Ident::new("format4"),
-                arg: Some(Expr::Identifier(Ident::new("yaml"))),
+                arg: Some(UtilityOptionArg::Word(Ident::new("yaml"))),
             },
         ]),
     );
@@ -13381,29 +13659,15 @@ fn parse_explain_with_option_list() {
         Some(vec![
             UtilityOption {
                 name: Ident::new("num1"),
-                arg: Some(Expr::Value(
-                    (Value::Number("10".parse().unwrap(), false)).with_empty_span(),
-                )),
+                arg: Some(UtilityOptionArg::Number("10".to_string())),
             },
             UtilityOption {
                 name: Ident::new("num2"),
-                arg: Some(Expr::UnaryOp {
-                    op: UnaryOperator::Plus,
-                    expr: Box::new(Expr::Value(
-                        (Value::Number("10.1".parse().unwrap(), false)).with_empty_span(),
-                    )),
-                    op_token: AttachedToken::empty(),
-                }),
+                arg: Some(UtilityOptionArg::Number("10.1".to_string())),
             },
             UtilityOption {
                 name: Ident::new("num3"),
-                arg: Some(Expr::UnaryOp {
-                    op: UnaryOperator::Minus,
-                    expr: Box::new(Expr::Value(
-                        (Value::Number("10.2".parse().unwrap(), false)).with_empty_span(),
-                    )),
-                    op_token: AttachedToken::empty(),
-                }),
+                arg: Some(UtilityOptionArg::Number("-10.2".to_string())),
             },
         ]),
     );
@@ -13415,25 +13679,19 @@ fn parse_explain_with_option_list() {
         },
         UtilityOption {
             name: Ident::new("verbose"),
-            arg: Some(Expr::Value((Value::Boolean(true)).with_empty_span())),
+            arg: Some(UtilityOptionArg::Word(Ident::new("true"))),
         },
         UtilityOption {
             name: Ident::new("wal"),
-            arg: Some(Expr::Identifier(Ident::new("off"))),
+            arg: Some(UtilityOptionArg::Word(Ident::new("off"))),
         },
         UtilityOption {
             name: Ident::new("format"),
-            arg: Some(Expr::Identifier(Ident::new("yaml"))),
+            arg: Some(UtilityOptionArg::Word(Ident::new("yaml"))),
         },
         UtilityOption {
             name: Ident::new("user_def_num"),
-            arg: Some(Expr::UnaryOp {
-                op: UnaryOperator::Minus,
-                expr: Box::new(Expr::Value(
-                    (Value::Number("100.1".parse().unwrap(), false)).with_empty_span(),
-                )),
-                op_token: AttachedToken::empty(),
-            }),
+            arg: Some(UtilityOptionArg::Number("-100.1".to_string())),
         },
     ];
     run_explain_analyze(
@@ -15200,7 +15458,7 @@ fn test_open() {
     assert_eq!(
         stmt,
         Statement::Open(OpenStatement {
-            cursor_name: Ident::new("Employee_Cursor"),
+            cursor_name: ObjectName::from(vec![Ident::new("Employee_Cursor")]),
             scroll: None,
             open_for: None,
         })
@@ -16005,6 +16263,34 @@ fn test_parse_set_session_authorization() {
             })
         })
     );
+
+    // LOCAL lasts as long as the transaction, so it must not be lost.
+    let stmt = verified_stmt("SET LOCAL SESSION AUTHORIZATION DEFAULT");
+    assert_eq!(stmt.to_string(), "SET LOCAL SESSION AUTHORIZATION DEFAULT");
+    assert!(matches!(
+        stmt,
+        Statement::Set(SetStatement {
+            inner: Set::SetSessionAuthorization(SetSessionAuthorizationParam {
+                scope: ContextModifier::Local,
+                kind: SetSessionAuthorizationParamKind::Default,
+            }),
+            ..
+        })
+    ));
+    one_statement_parses_to(
+        "SET SESSION SESSION AUTHORIZATION 'username'",
+        "SET SESSION AUTHORIZATION 'username'",
+    );
+    for sql in [
+        "SET AUTHORIZATION 'username'",
+        "SET LOCAL AUTHORIZATION 'username'",
+        "SET GLOBAL SESSION AUTHORIZATION 'username'",
+    ] {
+        assert!(
+            Parser::parse_sql(&PostgreSqlDialect {}, sql).is_err(),
+            "{sql}"
+        );
+    }
 }
 
 #[test]
@@ -16528,25 +16814,50 @@ fn test_error_missing_parenthesis() {
 fn parse_wait_for_lsn() {
     let dialects = all_dialects_where(|d| d.supports_wait_for_lsn());
 
-    match dialects.verified_stmt("WAIT FOR LSN '0/18724C0'") {
+    let option = |name: &str, arg: Option<UtilityOptionArg>| UtilityOption {
+        name: Ident::new(name),
+        arg,
+    };
+    let number = |number: &str| Some(UtilityOptionArg::Number(number.to_string()));
+    let string = |text: &str| Some(UtilityOptionArg::String(text.to_string()));
+    for (sql, expected) in [
+        ("WAIT FOR LSN '0/18724C0'", vec![]),
+        (
+            "WAIT FOR LSN '0/18724C0' WITH (TIMEOUT '5000')",
+            vec![option("timeout", string("5000"))],
+        ),
+        (
+            "WAIT FOR LSN '0/18724C0' WITH (TIMEOUT 5000)",
+            vec![option("timeout", number("5000"))],
+        ),
+        (
+            "WAIT FOR LSN '0/18724C0' WITH (timeout -1, no_throw)",
+            vec![option("timeout", number("-1")), option("no_throw", None)],
+        ),
+        (
+            "WAIT FOR LSN $$0/18724C0$$ WITH (TIMEOUT E'5\\x30')",
+            vec![option("timeout", string("50"))],
+        ),
+    ] {
+        match dialects.verified_stmt(sql) {
         Statement::WaitForLsn {
-            lsn, timeout_ms, ..
+            lsn, options, ..
         } => {
-            assert_eq!("0/18724C0", lsn);
-            assert_eq!(None, timeout_ms);
+            assert_eq!("0/18724C0", lsn, "{sql}");
+            assert_eq!(expected, options, "{sql}");
         }
         _ => unreachable!(),
     };
-
-    match dialects.verified_stmt("WAIT FOR LSN '0/18724C0' WITH (TIMEOUT '5000')") {
-        Statement::WaitForLsn {
-            lsn, timeout_ms, ..
-        } => {
-            assert_eq!("0/18724C0", lsn);
-            assert_eq!(Some("5000".to_string()), timeout_ms);
-        }
-        _ => unreachable!(),
-    };
+    }
+    for sql in [
+        "WAIT FOR LSN lsn",
+        "WAIT FOR LSN '0/18724C0' WITH ()",
+        "WAIT FOR LSN '0/18724C0' WITH (TIMEOUT *)",
+        "WAIT FOR LSN '0/18724C0' WITH (TIMEOUT (1))",
+        "WAIT FOR LSN '0/18724C0' WITH (TIMEOUT 1 + 1)",
+    ] {
+        assert!(dialects.parse_sql_statements(sql).is_err(), "{sql}");
+    }
 
     let dialects = all_dialects_where(|d| !d.supports_wait_for_lsn());
 

@@ -36,10 +36,10 @@ use sqlparser_derive::{Visit, VisitMut};
 
 use crate::ast::helpers::attached_token::AttachedToken;
 use crate::ast::{
-    display_comma_separated, AggregateArgs, DataType, DropBehavior, Expr, FunctionBehavior,
-    FunctionCalledOnNull, FunctionDesc, FunctionParallel, Ident, ObjectName, OperatorClassItem,
-    Owner, ProcedureSecurity, ProcedureSetConfig, ResetConfig, SetStatisticsValue, SqlOption,
-    TableConstraint,
+    display_comma_separated, AggregateArgs, ConstraintCharacteristics, DataType, DropBehavior,
+    Expr, FunctionBehavior, FunctionCalledOnNull, FunctionDesc, FunctionParallel, Ident,
+    ObjectName, OperatorClassItem, Owner, ProcedureSecurity, ProcedureSetConfig, ResetConfig,
+    SetStatisticsValue, SqlOption, TableConstraint,
 };
 
 /// An `ALTER <object>` statement for a PostgreSQL object that is neither a
@@ -413,10 +413,11 @@ pub enum AlterDomainAction {
         constraint: TableConstraint,
         not_valid: bool,
     },
-    /// `ADD [ CONSTRAINT name ] NOT NULL [ NOT VALID ]`
+    /// `ADD [ CONSTRAINT name ] NOT NULL [ <attributes> ]`. PostgreSQL reads
+    /// every constraint attribute here and then refuses it.
     AddNotNull {
         constraint_name: Option<Ident>,
-        not_valid: bool,
+        characteristics: Option<ConstraintCharacteristics>,
     },
     /// `DROP CONSTRAINT [ IF EXISTS ] name [ RESTRICT | CASCADE ]`
     DropConstraint {
@@ -455,15 +456,15 @@ impl fmt::Display for AlterDomainAction {
             }
             Self::AddNotNull {
                 constraint_name,
-                not_valid,
+                characteristics,
             } => {
                 write!(f, "ADD ")?;
                 if let Some(name) = constraint_name {
                     write!(f, "CONSTRAINT {name} ")?;
                 }
                 write!(f, "NOT NULL")?;
-                if *not_valid {
-                    write!(f, " NOT VALID")?;
+                if let Some(characteristics) = characteristics {
+                    write!(f, " {characteristics}")?;
                 }
                 Ok(())
             }

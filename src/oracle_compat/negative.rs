@@ -618,12 +618,12 @@ pub const NEGATIVE_CASES: &[NegativeCase] = &[
         sql: "DROP DIRECTORY data_dir FORCE",
     },
     NegativeCase {
-        id: "create.sequence.conflicting_cache",
-        sql: "CREATE SEQUENCE employee_seq CACHE 20 NOCACHE",
+        id: "create.sequence.missing_cache",
+        sql: "CREATE SEQUENCE employee_seq CACHE",
     },
     NegativeCase {
-        id: "create.sequence.duplicate_cycle",
-        sql: "CREATE SEQUENCE employee_seq CYCLE NOCYCLE",
+        id: "create.sequence.missing_start",
+        sql: "CREATE SEQUENCE employee_seq START WITH NOCYCLE",
     },
     NegativeCase {
         id: "condition.likec.missing_pattern",

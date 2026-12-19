@@ -35,7 +35,7 @@ use sqlparser::ast::{
     Analyze, ContextModifier, Expr, FetchDirection, Ident, ObjectName, PgLockTable,
     PgLockTableMode, PgRelationExpr, PreparedTransactionAction, Query, Reset, ResetStatement, Set,
     SetExpr, Statement, TransactionAccessMode, TransactionIsolationLevel, TransactionMode,
-    VacuumOption, VacuumOptionName, VacuumOptionValue, VacuumStatement, Value,
+    UtilityOption, UtilityOptionArg, VacuumStatement, Value,
 };
 
 use crate::postgres_compat::common::{try_parse_pg, verified_pg_stmt};
@@ -89,8 +89,15 @@ fn query(sql: &str) -> Query {
     }
 }
 
-fn option(name: VacuumOptionName, value: Option<VacuumOptionValue>) -> VacuumOption {
-    VacuumOption { name, value }
+fn option(name: &str, arg: Option<UtilityOptionArg>) -> UtilityOption {
+    UtilityOption {
+        name: Ident::new(name),
+        arg,
+    }
+}
+
+fn word(word: &str) -> UtilityOptionArg {
+    UtilityOptionArg::Word(Ident::new(word))
 }
 
 fn number(text: &str) -> Value {
@@ -143,62 +150,61 @@ fn vacuum_option_list_records_every_postgres_option() {
     );
     assert_eq!(
         vec![
-            option(VacuumOptionName::Full, None),
-            option(VacuumOptionName::Freeze, None),
-            option(VacuumOptionName::Verbose, None),
-            option(VacuumOptionName::Analyze, None),
-            option(VacuumOptionName::DisablePageSkipping, None),
-            option(VacuumOptionName::SkipLocked, None),
+            option("full", None),
+            option("freeze", None),
+            option("verbose", None),
+            option("analyze", None),
+            option("disable_page_skipping", None),
+            option("skip_locked", None),
+            option("index_cleanup", Some(word("auto")),),
+            option("process_main", Some(word("false")),),
+            option("process_toast", Some(word("false")),),
+            option("truncate", Some(word("false")),),
+            option("parallel", Some(UtilityOptionArg::Number("2".to_owned())),),
             option(
-                VacuumOptionName::IndexCleanup,
-                Some(VacuumOptionValue::Word(Ident::new("auto"))),
+                "buffer_usage_limit",
+                Some(UtilityOptionArg::String("512 kB".to_owned())),
             ),
-            option(
-                VacuumOptionName::ProcessMain,
-                Some(VacuumOptionValue::Boolean(false)),
-            ),
-            option(
-                VacuumOptionName::ProcessToast,
-                Some(VacuumOptionValue::Boolean(false)),
-            ),
-            option(
-                VacuumOptionName::Truncate,
-                Some(VacuumOptionValue::Boolean(false)),
-            ),
-            option(
-                VacuumOptionName::Parallel,
-                Some(VacuumOptionValue::Number(number("2"))),
-            ),
-            option(
-                VacuumOptionName::BufferUsageLimit,
-                Some(VacuumOptionValue::StringLiteral(Value::SingleQuotedString(
-                    "512 kB".to_owned(),
-                ))),
-            ),
-            option(VacuumOptionName::SkipDatabaseStats, None),
-            option(VacuumOptionName::OnlyDatabaseStats, None),
+            option("skip_database_stats", None),
+            option("only_database_stats", None),
         ],
         statement.options
     );
 }
 
+/// A parenthesized option is its owner's to read: the keyword flags record
+/// the bare words only.
 #[test]
-fn vacuum_option_flags_mirror_the_keyword_flags() {
-    let statement = vacuum("VACUUM (FULL, ANALYZE) t");
-    assert!(statement.full);
-    assert!(statement.analyze);
-
-    let statement = vacuum("VACUUM (FULL TRUE, ANALYZE FALSE) t");
-    assert!(statement.full);
+fn vacuum_options_leave_the_keyword_flags_alone() {
+    let statement = vacuum("VACUUM (FULL, ANALYSE FALSE) t");
+    assert!(!statement.full);
     assert!(!statement.analyze);
+    assert_eq!(
+        vec![option("full", None), option("analyze", Some(word("false")))],
+        statement.options
+    );
 
-    for (sql, enabled) in [
-        ("VACUUM (FULL ON) t", true),
-        ("VACUUM (FULL OFF) t", false),
-        ("VACUUM (FULL 1) t", true),
-        ("VACUUM (FULL 0) t", false),
+    for (sql, arg) in [
+        ("VACUUM (FULL ON) t", word("on")),
+        ("VACUUM (FULL maybe) t", word("maybe")),
+        (
+            "VACUUM (FULL 1) t",
+            UtilityOptionArg::Number("1".to_owned()),
+        ),
+        (
+            "VACUUM (FULL +0) t",
+            UtilityOptionArg::Number("0".to_owned()),
+        ),
+        (
+            "VACUUM (FULL $$on$$) t",
+            UtilityOptionArg::String("on".to_owned()),
+        ),
     ] {
-        assert_eq!(enabled, vacuum(sql).full, "{sql}");
+        assert_eq!(
+            vec![option("full", Some(arg))],
+            vacuum(sql).options,
+            "{sql}"
+        );
     }
 }
 
@@ -207,8 +213,8 @@ fn vacuum_option_with_an_unrecognized_name_still_parses() {
     let statement = vacuum("VACUUM (bogus_option 3) t");
     assert_eq!(
         vec![option(
-            VacuumOptionName::Other(Ident::new("bogus_option")),
-            Some(VacuumOptionValue::Number(number("3"))),
+            "bogus_option",
+            Some(UtilityOptionArg::Number("3".to_owned())),
         )],
         statement.options
     );
@@ -220,8 +226,8 @@ fn vacuum_option_takes_a_negative_number() {
     let statement = vacuum("VACUUM (PARALLEL -1) t");
     assert_eq!(
         vec![option(
-            VacuumOptionName::Parallel,
-            Some(VacuumOptionValue::Number(number("-1"))),
+            "parallel",
+            Some(UtilityOptionArg::Number("-1".to_owned())),
         )],
         statement.options
     );
@@ -291,11 +297,8 @@ fn analyze_verbose_parses_in_both_spellings() {
     assert!(analyze("ANALYZE VERBOSE").verbose);
 
     let statement = analyze("ANALYZE (VERBOSE) se_vac_anz_a");
-    assert!(statement.verbose);
-    assert_eq!(
-        vec![option(VacuumOptionName::Verbose, None)],
-        statement.options
-    );
+    assert!(!statement.verbose);
+    assert_eq!(vec![option("verbose", None)], statement.options);
 }
 
 #[test]
@@ -304,13 +307,11 @@ fn analyze_accepts_its_own_option_set() {
         analyze("ANALYZE (SKIP_LOCKED, VERBOSE, BUFFER_USAGE_LIMIT '512 kB') se_vac_anz_a");
     assert_eq!(
         vec![
-            option(VacuumOptionName::SkipLocked, None),
-            option(VacuumOptionName::Verbose, None),
+            option("skip_locked", None),
+            option("verbose", None),
             option(
-                VacuumOptionName::BufferUsageLimit,
-                Some(VacuumOptionValue::StringLiteral(Value::SingleQuotedString(
-                    "512 kB".to_owned(),
-                ))),
+                "buffer_usage_limit",
+                Some(UtilityOptionArg::String("512 kB".to_owned())),
             ),
         ],
         statement.options
@@ -318,8 +319,8 @@ fn analyze_accepts_its_own_option_set() {
 
     assert_eq!(
         vec![option(
-            VacuumOptionName::BufferUsageLimit,
-            Some(VacuumOptionValue::Number(number("0"))),
+            "buffer_usage_limit",
+            Some(UtilityOptionArg::Number("0".to_owned())),
         )],
         analyze("ANALYZE (BUFFER_USAGE_LIMIT 0) se_vac_anz_a").options
     );

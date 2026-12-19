@@ -93,6 +93,12 @@ impl Parser<'_> {
         self.features.supports_plpgsql && self.in_procedural_body()
     }
 
+    /// Whether the statement being read is a statement of a PL/pgSQL block,
+    /// whose grammar has its own transaction commands.
+    pub(super) fn in_plpgsql_block(&self) -> bool {
+        self.features.supports_plpgsql && self.plpgsql_block_depth.get() != 0
+    }
+
     /// Whether the statement being read is a statement of a PL/pgSQL body or
     /// a PL/SQL unit, whose `INTO` stores in the body's variables.
     pub(super) fn in_procedural_statement(&self) -> bool {

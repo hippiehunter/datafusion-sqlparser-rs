@@ -144,8 +144,7 @@ pub use self::object_ddl::{
     RoleGrantOptionValue,
 };
 pub use self::pg_utility::{
-    PgRelationExpr, PreparedTransactionAction, PreparedTransactionStatement, VacuumOption,
-    VacuumOptionName, VacuumOptionValue, VacuumRelation,
+    PgRelationExpr, PreparedTransactionAction, PreparedTransactionStatement, VacuumRelation,
 };
 
 pub use self::trigger::{
@@ -5038,7 +5037,8 @@ pub struct Pragma {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub struct PlSqlFetch {
-    pub cursor: Ident,
+    /// The cursor, qualified by its package if it is a package's.
+    pub cursor: ObjectName,
     pub bulk_collect: bool,
     pub targets: Vec<Expr>,
     pub limit: Option<Expr>,
@@ -6422,6 +6422,9 @@ pub struct DoStatement {
     #[cfg_attr(feature = "visitor", visit(with = "visit_token"))]
     pub token: AttachedToken,
     pub language: Option<Ident>,
+    /// Where the body's string constant is in the statement's own text. The
+    /// spans inside `body` are positions in the constant's value.
+    pub body_token: AttachedToken,
     pub body: DoBody,
 }
 
@@ -6430,6 +6433,7 @@ impl fmt::Display for DoStatement {
         let DoStatement {
             token,
             language,
+            body_token: _,
             body,
         } = self;
         write!(f, "{token}")?;
@@ -6590,7 +6594,7 @@ impl fmt::Display for DollarQuoted<'_> {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub enum ProcedureBody {
-    /// A string-constant body in PL/pgSQL (the default language).
+    /// A string-constant body of a `LANGUAGE plpgsql` procedure.
     PlBlock(PlBlock),
     /// A string-constant body of a `LANGUAGE sql` procedure: `source` is the
     /// constant's value and `statements` is that value parsed.
@@ -6598,17 +6602,22 @@ pub enum ProcedureBody {
         source: String,
         statements: Vec<Statement>,
     },
+    /// The value of a string-constant body in any other language, or of one
+    /// whose statement has no LANGUAGE clause.
+    Source(String),
     /// A body written in the statement itself: `BEGIN ... END`,
     /// `BEGIN ATOMIC ... END`, or a statement list.
     Inline(ConditionalStatements),
 }
 
 impl ProcedureBody {
-    /// The top-level statements of the body.
-    pub fn statements(&self) -> &Vec<Statement> {
+    /// The top-level statements of the body; none for one the parser does not
+    /// read.
+    pub fn statements(&self) -> &[Statement] {
         match self {
             ProcedureBody::PlBlock(block) => &block.block.statements,
             ProcedureBody::SqlStatements { statements, .. } => statements,
+            ProcedureBody::Source(_) => &[],
             ProcedureBody::Inline(body) => body.statements(),
         }
     }
@@ -6618,7 +6627,7 @@ impl fmt::Display for ProcedureBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ProcedureBody::PlBlock(block) => write!(f, "{block}"),
-            ProcedureBody::SqlStatements { source, .. } => {
+            ProcedureBody::SqlStatements { source, .. } | ProcedureBody::Source(source) => {
                 write!(f, "{}", DollarQuoted(source))
             }
             ProcedureBody::Inline(body) => write!(f, "{body}"),
@@ -6633,6 +6642,7 @@ impl Spanned for ProcedureBody {
             ProcedureBody::SqlStatements { statements, .. } => {
                 Span::union_iter(statements.iter().map(|statement| statement.span()))
             }
+            ProcedureBody::Source(_) => Span::empty(),
             ProcedureBody::Inline(body) => body.span(),
         }
     }
@@ -7359,7 +7369,7 @@ pub enum Set {
     /// Session authorization for PostgreSQL
     ///
     /// ```sql
-    /// SET SESSION AUTHORIZATION { user_name | DEFAULT }
+    /// SET [ SESSION | LOCAL ] SESSION AUTHORIZATION { user_name | DEFAULT }
     /// ```
     ///
     /// See <https://www.postgresql.org/docs/current/sql-set-session-authorization.html>
@@ -7446,7 +7456,7 @@ impl Display for Set {
                     modifier = context_modifier.map(|m| format!("{m}")).unwrap_or_default()
                 )
             }
-            Self::SetSessionAuthorization(kind) => write!(f, "SET SESSION AUTHORIZATION {kind}"),
+            Self::SetSessionAuthorization(authorization) => write!(f, "SET {authorization}"),
             Self::SetSessionParam(kind) => write!(f, "SET {kind}"),
             Self::SetTransaction {
                 modes,
@@ -7571,13 +7581,12 @@ pub struct Analyze {
     pub has_table_keyword: bool,
     /// The parenthesized option list of PostgreSQL's
     /// `ANALYZE ( option [, ...] )`.
-    pub options: Vec<VacuumOption>,
+    pub options: Vec<UtilityOption>,
     /// PostgreSQL's `table_and_columns` list. `table_name` names the first of
     /// these so that consumers written against the single-table form keep
     /// working.
     pub relations: Vec<VacuumRelation>,
-    /// The effective `VERBOSE` request, whether spelled as a bare keyword or
-    /// inside `options`.
+    /// `ANALYZE VERBOSE`, the older spelling of the `VERBOSE` option.
     pub verbose: bool,
 }
 
@@ -7966,7 +7975,7 @@ pub enum Statement {
         /// `BINARY` / `CSV HEADER DELIMITER AS ','` / `[USING] DELIMITERS ','`
         /// one, which reads into the same options (`COPY BINARY t` is
         /// `FORMAT binary`).
-        options: Vec<CopyOption>,
+        options: Vec<UtilityOption>,
         /// Predicate applied to input rows by COPY FROM.
         selection: Option<Expr>,
         /// VALUES a vector of values to be copied
@@ -8233,8 +8242,8 @@ pub enum Statement {
         token: AttachedToken,
         name: ObjectName,
         if_exists: bool,
+        /// Every option in written order, repeated ones included.
         sequence_options: Vec<SequenceOptions>,
-        owned_by: Option<ObjectName>,
         /// The `RENAME TO` / `OWNER TO` / `SET SCHEMA` / `SET { LOGGED | UNLOGGED }`
         /// forms, which are mutually exclusive with `sequence_options`.
         operation: Option<AlterSequenceOperation>,
@@ -9305,9 +9314,8 @@ pub enum Statement {
         unlogged: bool,
         if_not_exists: bool,
         name: ObjectName,
-        data_type: Option<DataType>,
+        /// Every option in written order, repeated ones included.
         sequence_options: Vec<SequenceOptions>,
-        owned_by: Option<ObjectName>,
     },
     /// A `CREATE DOMAIN` statement.
     CreateDomain(CreateDomain),
@@ -9412,7 +9420,7 @@ pub enum Statement {
         payload: Option<String>,
     },
     /// ```sql
-    /// WAIT FOR LSN '0/18724C0' WITH ( TIMEOUT '5000' )
+    /// WAIT FOR LSN '0/18724C0' WITH ( TIMEOUT 5000 )
     /// ```
     /// Blocks until the server has replayed WAL up to the specified LSN.
     ///
@@ -9422,8 +9430,8 @@ pub enum Statement {
         wait_token: AttachedToken,
         /// LSN value as a string literal (e.g., '0/18724C0')
         lsn: String,
-        /// Optional timeout in milliseconds
-        timeout_ms: Option<String>,
+        /// The `WITH ( ... )` options, such as `TIMEOUT`.
+        options: Vec<UtilityOption>,
     },
     /// ```sql
     /// { QUIESCE | UNQUIESCE } TABLE table_name
@@ -9641,12 +9649,93 @@ pub struct OracleCreateStatement {
     pub definition: OracleCreateDefinition,
 }
 
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+/// Oracle's `size_clause`: an integer and an optional unit, such as `100M`.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub struct OracleSize {
-    pub value: Expr,
-    pub unit: Option<Ident>,
+    pub value: u64,
+    /// Absent means bytes.
+    pub unit: Option<OracleSizeUnit>,
+}
+
+/// The unit of an [`OracleSize`], each 1024 times the one before it.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum OracleSizeUnit {
+    Kilobyte,
+    Megabyte,
+    Gigabyte,
+    Terabyte,
+    Petabyte,
+    Exabyte,
+}
+
+/// How much of a tablespace a user may fill.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum OracleQuota {
+    Unlimited,
+    Size(OracleSize),
+}
+
+/// One clause of Oracle's `CREATE USER` and `ALTER USER`.
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum OracleUserClause {
+    /// `IDENTIFIED BY password`
+    IdentifiedBy(Ident),
+    /// `DEFAULT TABLESPACE tablespace`
+    DefaultTablespace(ObjectName),
+    /// `TEMPORARY TABLESPACE tablespace`
+    TemporaryTablespace(ObjectName),
+    /// `QUOTA { size | UNLIMITED } ON tablespace`
+    Quota {
+        quota: OracleQuota,
+        tablespace: ObjectName,
+    },
+    /// `PROFILE profile`
+    Profile(Ident),
+    /// `PASSWORD EXPIRE`
+    PasswordExpire,
+    /// `ACCOUNT { LOCK | UNLOCK }`
+    Account { locked: bool },
+}
+
+/// How an Oracle role is enabled: freely, or with a password.
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum OracleRoleIdentification {
+    /// `NOT IDENTIFIED`, which is also what a role without the clause is.
+    NotIdentified,
+    /// `IDENTIFIED BY password`
+    IdentifiedBy(Ident),
+}
+
+/// The roles Oracle's `SET ROLE` enables in place of those now enabled.
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum OracleSetRole {
+    /// `ALL [EXCEPT role [, ...]]`
+    All { except: Vec<Ident> },
+    /// `NONE`
+    None,
+    /// `role [IDENTIFIED BY password] [, ...]`
+    Roles(Vec<OracleSetRoleItem>),
+}
+
+/// One role an Oracle `SET ROLE` names.
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub struct OracleSetRoleItem {
+    pub role: Ident,
+    pub password: Option<Ident>,
 }
 
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
@@ -10029,7 +10118,7 @@ pub enum OracleCreateDefinition {
         /// `IF NOT EXISTS`: creating a role that exists does nothing.
         if_not_exists: bool,
         name: ObjectName,
-        not_identified: bool,
+        identification: Option<OracleRoleIdentification>,
     },
     RollbackSegment {
         name: ObjectName,
@@ -10066,14 +10155,9 @@ pub enum OracleCreateDefinition {
         /// `IF NOT EXISTS`: creating a user that exists does nothing.
         if_not_exists: bool,
         name: ObjectName,
-        password: Ident,
-        /// `DEFAULT TABLESPACE <name>`, optional in Oracle: a user created
-        /// without one takes the database default.
-        default_tablespace: Option<ObjectName>,
-        /// `QUOTA <size> ON <tablespace>`, optional and independent of
-        /// `DEFAULT TABLESPACE`.
-        quota: Option<OracleSize>,
-        quota_tablespace: Option<ObjectName>,
+        /// The clauses as written. One of them is `IDENTIFIED BY`, each kind
+        /// occurs once, and `QUOTA` once for each tablespace.
+        clauses: Vec<OracleUserClause>,
     },
 }
 
@@ -10082,6 +10166,101 @@ impl fmt::Display for OracleSize {
         write!(f, "{}", self.value)?;
         if let Some(unit) = &self.unit {
             write!(f, "{unit}")?;
+        }
+        Ok(())
+    }
+}
+
+impl OracleSizeUnit {
+    /// The unit `letter` writes, in either case.
+    pub fn from_letter(letter: &str) -> Option<Self> {
+        Some(match letter {
+            "K" | "k" => OracleSizeUnit::Kilobyte,
+            "M" | "m" => OracleSizeUnit::Megabyte,
+            "G" | "g" => OracleSizeUnit::Gigabyte,
+            "T" | "t" => OracleSizeUnit::Terabyte,
+            "P" | "p" => OracleSizeUnit::Petabyte,
+            "E" | "e" => OracleSizeUnit::Exabyte,
+            _ => return None,
+        })
+    }
+}
+
+impl fmt::Display for OracleSizeUnit {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            OracleSizeUnit::Kilobyte => "K",
+            OracleSizeUnit::Megabyte => "M",
+            OracleSizeUnit::Gigabyte => "G",
+            OracleSizeUnit::Terabyte => "T",
+            OracleSizeUnit::Petabyte => "P",
+            OracleSizeUnit::Exabyte => "E",
+        })
+    }
+}
+
+impl fmt::Display for OracleQuota {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            OracleQuota::Unlimited => f.write_str("UNLIMITED"),
+            OracleQuota::Size(size) => size.fmt(f),
+        }
+    }
+}
+
+impl fmt::Display for OracleUserClause {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            OracleUserClause::IdentifiedBy(password) => write!(f, "IDENTIFIED BY {password}"),
+            OracleUserClause::DefaultTablespace(tablespace) => {
+                write!(f, "DEFAULT TABLESPACE {tablespace}")
+            }
+            OracleUserClause::TemporaryTablespace(tablespace) => {
+                write!(f, "TEMPORARY TABLESPACE {tablespace}")
+            }
+            OracleUserClause::Quota { quota, tablespace } => {
+                write!(f, "QUOTA {quota} ON {tablespace}")
+            }
+            OracleUserClause::Profile(profile) => write!(f, "PROFILE {profile}"),
+            OracleUserClause::PasswordExpire => f.write_str("PASSWORD EXPIRE"),
+            OracleUserClause::Account { locked: true } => f.write_str("ACCOUNT LOCK"),
+            OracleUserClause::Account { locked: false } => f.write_str("ACCOUNT UNLOCK"),
+        }
+    }
+}
+
+impl fmt::Display for OracleRoleIdentification {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            OracleRoleIdentification::NotIdentified => f.write_str("NOT IDENTIFIED"),
+            OracleRoleIdentification::IdentifiedBy(password) => {
+                write!(f, "IDENTIFIED BY {password}")
+            }
+        }
+    }
+}
+
+impl fmt::Display for OracleSetRole {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            OracleSetRole::All { except } => {
+                f.write_str("ALL")?;
+                if !except.is_empty() {
+                    write!(f, " EXCEPT {}", display_comma_separated(except))?;
+                }
+                Ok(())
+            }
+            OracleSetRole::None => f.write_str("NONE"),
+            OracleSetRole::Roles(roles) => display_comma_separated(roles).fmt(f),
+        }
+    }
+}
+
+impl fmt::Display for OracleSetRoleItem {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}", self.role)?;
+        if let Some(password) = &self.password {
+            write!(f, " IDENTIFIED BY {password}")?;
         }
         Ok(())
     }
@@ -10613,11 +10792,11 @@ impl fmt::Display for OracleCreateStatement {
             OracleCreateDefinition::Role {
                 if_not_exists,
                 name,
-                not_identified,
+                identification,
             } => {
                 write!(f, " ROLE {}{name}", if *if_not_exists { "IF NOT EXISTS " } else { "" })?;
-                if *not_identified {
-                    write!(f, " NOT IDENTIFIED")?;
+                if let Some(identification) = identification {
+                    write!(f, " {identification}")?;
                 }
                 Ok(())
             }
@@ -10687,27 +10866,13 @@ impl fmt::Display for OracleCreateStatement {
             OracleCreateDefinition::User {
                 if_not_exists,
                 name,
-                password,
-                default_tablespace,
-                quota,
-                quota_tablespace,
-            } => {
-                write!(
-                    f,
-                    " USER {}{name} IDENTIFIED BY {password}",
-                    if *if_not_exists { "IF NOT EXISTS " } else { "" }
-                )?;
-                if let Some(default_tablespace) = default_tablespace {
-                    write!(f, " DEFAULT TABLESPACE {default_tablespace}")?;
-                }
-                if let Some(quota) = quota {
-                    write!(f, " QUOTA {quota}")?;
-                    if let Some(quota_tablespace) = quota_tablespace {
-                        write!(f, " ON {quota_tablespace}")?;
-                    }
-                }
-                Ok(())
-            }
+                clauses,
+            } => write!(
+                f,
+                " USER {}{name} {}",
+                if *if_not_exists { "IF NOT EXISTS " } else { "" },
+                display_separated(clauses, " ")
+            ),
         }
     }
 }
@@ -10785,10 +10950,7 @@ pub enum OracleCommand {
         modes: Vec<TransactionMode>,
         name: Option<Expr>,
     },
-    SetRole {
-        role: ObjectName,
-        password: Ident,
-    },
+    SetRole(OracleSetRole),
     ExplainPlan {
         statement_id: Option<Expr>,
         into: ObjectName,
@@ -10952,9 +11114,7 @@ impl fmt::Display for OracleCommandStatement {
                 }
                 Ok(())
             }
-            OracleCommand::SetRole { role, password } => {
-                write!(f, "SET ROLE {role} IDENTIFIED BY {password}")
-            }
+            OracleCommand::SetRole(roles) => write!(f, "SET ROLE {roles}"),
             OracleCommand::ExplainPlan {
                 statement_id,
                 into,
@@ -11098,12 +11258,10 @@ pub enum OracleAlterOperation {
         value: Expr,
     },
     OpenReadWrite,
-    Resize {
-        value: Expr,
-        unit: Option<Ident>,
-    },
+    Resize(OracleSize),
     Limit(Vec<OracleResourceValue>),
-    NotIdentified,
+    /// `ALTER ROLE role { NOT IDENTIFIED | IDENTIFIED BY password }`
+    RoleIdentification(OracleRoleIdentification),
     Online,
     /// `SET <parameter> = <value> [ <parameter> = <value> ... ] [ SCOPE = <scope> ]`.
     /// `ALTER SESSION` takes any number of assignments, separated by white
@@ -11114,11 +11272,9 @@ pub enum OracleAlterOperation {
     },
     ReadOnly,
     ResourceValues(Vec<OracleResourceValue>),
-    UserQuota {
-        amount: Expr,
-        tablespace: ObjectName,
-        account_unlock: bool,
-    },
+    /// The clauses of `ALTER USER`, at least one, each kind once and `QUOTA`
+    /// once for each tablespace.
+    UserClauses(Vec<OracleUserClause>),
     EnableEditions {
         object_types: Vec<Ident>,
         force: bool,
@@ -11411,13 +11567,7 @@ impl fmt::Display for OracleAlterStatement {
                 write!(f, " SET METADATA USING {data_type} {value}")
             }
             OracleAlterOperation::OpenReadWrite => write!(f, " OPEN READ WRITE"),
-            OracleAlterOperation::Resize { value, unit } => {
-                write!(f, " RESIZE {value}")?;
-                if let Some(unit) = unit {
-                    write!(f, "{unit}")?;
-                }
-                Ok(())
-            }
+            OracleAlterOperation::Resize(size) => write!(f, " RESIZE {size}"),
             OracleAlterOperation::Limit(limits) => {
                 write!(f, " LIMIT")?;
                 for limit in limits {
@@ -11425,7 +11575,9 @@ impl fmt::Display for OracleAlterStatement {
                 }
                 Ok(())
             }
-            OracleAlterOperation::NotIdentified => write!(f, " NOT IDENTIFIED"),
+            OracleAlterOperation::RoleIdentification(identification) => {
+                write!(f, " {identification}")
+            }
             OracleAlterOperation::Online => write!(f, " ONLINE"),
             OracleAlterOperation::SetParameter { assignments, scope } => {
                 write!(f, " SET {}", display_separated(assignments, " "))?;
@@ -11451,16 +11603,8 @@ impl fmt::Display for OracleAlterStatement {
                 }
                 Ok(())
             }
-            OracleAlterOperation::UserQuota {
-                amount,
-                tablespace,
-                account_unlock,
-            } => {
-                write!(f, " QUOTA {amount} ON {tablespace}")?;
-                if *account_unlock {
-                    write!(f, " ACCOUNT UNLOCK")?;
-                }
-                Ok(())
+            OracleAlterOperation::UserClauses(clauses) => {
+                write!(f, " {}", display_separated(clauses, " "))
             }
         }
     }
@@ -12527,9 +12671,9 @@ impl fmt::Display for Statement {
                 if !*has_as {
                     return write!(f, " {body}");
                 }
-                let is_plpgsql = language.as_ref().is_some_and(|l| {
-                    l.value.eq_ignore_ascii_case("plpgsql") || l.value.eq_ignore_ascii_case("pgsql")
-                });
+                let is_plpgsql = language
+                    .as_ref()
+                    .is_some_and(|language| language.value.eq_ignore_ascii_case("plpgsql"));
                 match body {
                     ProcedureBody::Inline(statements) if is_plpgsql => {
                         write!(f, " AS $$ {statements} $$")
@@ -12735,7 +12879,6 @@ impl fmt::Display for Statement {
                 name,
                 if_exists,
                 sequence_options,
-                owned_by,
                 operation,
                 ..
             } => {
@@ -12746,9 +12889,6 @@ impl fmt::Display for Statement {
                 )?;
                 for option in sequence_options {
                     write!(f, "{option}")?;
-                }
-                if let Some(owner) = owned_by {
-                    write!(f, " OWNED BY {owner}")?;
                 }
                 if let Some(operation) = operation {
                     write!(f, " {operation}")?;
@@ -13790,34 +13930,24 @@ impl fmt::Display for Statement {
                 unlogged,
                 if_not_exists,
                 name,
-                data_type,
                 sequence_options,
-                owned_by,
             } => {
-                let as_type: String = if let Some(dt) = data_type.as_ref() {
-                    //Cannot use format!(" AS {}", dt), due to format! is not available in --target thumbv6m-none-eabi
-                    // " AS ".to_owned() + &dt.to_string()
-                    [" AS ", &dt.to_string()].concat()
-                } else {
-                    "".to_string()
-                };
                 write!(
                     f,
-                    "CREATE {global}{temporary}{unlogged}SEQUENCE {if_not_exists}{name}{as_type}",
-                    global = if noise_global.is_some() { "GLOBAL " } else { "" },
+                    "CREATE {global}{temporary}{unlogged}SEQUENCE {if_not_exists}{name}",
+                    global = if noise_global.is_some() {
+                        "GLOBAL "
+                    } else {
+                        ""
+                    },
                     if_not_exists = if *if_not_exists { "IF NOT EXISTS " } else { "" },
                     temporary = if *temporary { "TEMPORARY " } else { "" },
                     unlogged = if *unlogged { "UNLOGGED " } else { "" },
-                    name = name,
-                    as_type = as_type
                 )?;
                 for sequence_option in sequence_options {
                     write!(f, "{sequence_option}")?;
                 }
-                if let Some(ob) = owned_by.as_ref() {
-                    write!(f, " OWNED BY {ob}")?;
-                }
-                write!(f, "")
+                Ok(())
             }
             Statement::CreateType {
                 create_token: _,
@@ -13920,11 +14050,15 @@ impl fmt::Display for Statement {
             Statement::WaitForLsn {
                 wait_token: _,
                 lsn,
-                timeout_ms,
+                options,
             } => {
-                write!(f, "WAIT FOR LSN '{lsn}'")?;
-                if let Some(ms) = timeout_ms {
-                    write!(f, " WITH (TIMEOUT '{ms}')")?;
+                write!(
+                    f,
+                    "WAIT FOR LSN '{}'",
+                    value::escape_single_quote_string(lsn)
+                )?;
+                if !options.is_empty() {
+                    write!(f, " WITH ({})", display_comma_separated(options))?;
                 }
                 Ok(())
             }
@@ -14013,24 +14147,41 @@ impl fmt::Display for Statement {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub enum SequenceOptions {
+    /// `AS data_type`
+    As(DataType),
+    /// `INCREMENT [ BY ] value`; the flag says whether `BY` is written.
     IncrementBy(Expr, bool),
+    /// `MINVALUE value`, or `NO MINVALUE` without a value.
     MinValue(Option<Expr>),
+    /// `MAXVALUE value`, or `NO MAXVALUE` without a value.
     MaxValue(Option<Expr>),
+    /// `START [ WITH ] value`; the flag says whether `WITH` is written.
     StartWith(Expr, bool),
-    Cache(Expr),
-    NoCache,
-    Cycle(bool),
-    Order(bool),
     /// SQL:2016 T174: RESTART [ WITH value ]
     Restart {
         with: bool,
         value: Option<Expr>,
     },
-    /// PostgreSQL `ALTER SEQUENCE ... AS data_type`
-    As(DataType),
+    Cache(Expr),
+    /// Oracle `NOCACHE`
+    NoCache,
+    Cycle,
+    /// `NO CYCLE`, or Oracle's `NOCYCLE`
+    NoCycle,
+    /// Oracle `ORDER`
+    Order,
+    /// Oracle `NOORDER`
+    NoOrder,
+    /// `OWNED BY table_name.column_name`, or `OWNED BY NONE` without a name.
+    OwnedBy(Option<ObjectName>),
     /// PostgreSQL identity column option naming the backing sequence:
     /// `GENERATED ... AS IDENTITY (SEQUENCE NAME name ...)`
     SequenceName(ObjectName),
+    /// PostgreSQL identity column option: the backing sequence is logged,
+    /// whatever the table is.
+    Logged,
+    /// PostgreSQL identity column option: the backing sequence is unlogged.
+    Unlogged,
 }
 
 impl fmt::Display for SequenceOptions {
@@ -14074,12 +14225,14 @@ impl fmt::Display for SequenceOptions {
                 write!(f, " CACHE {}", *cache)
             }
             SequenceOptions::NoCache => write!(f, " NOCACHE"),
-            SequenceOptions::Cycle(no) => {
-                write!(f, " {}CYCLE", if *no { "NO " } else { "" })
-            }
-            SequenceOptions::Order(no) => {
-                write!(f, " {}ORDER", if *no { "NO" } else { "" })
-            }
+            SequenceOptions::Cycle => write!(f, " CYCLE"),
+            SequenceOptions::NoCycle => write!(f, " NO CYCLE"),
+            SequenceOptions::Order => write!(f, " ORDER"),
+            SequenceOptions::NoOrder => write!(f, " NOORDER"),
+            SequenceOptions::OwnedBy(Some(column)) => write!(f, " OWNED BY {column}"),
+            SequenceOptions::OwnedBy(None) => write!(f, " OWNED BY NONE"),
+            SequenceOptions::Logged => write!(f, " LOGGED"),
+            SequenceOptions::Unlogged => write!(f, " UNLOGGED"),
             SequenceOptions::Restart { with, value } => {
                 write!(f, " RESTART")?;
                 if *with {
@@ -14343,8 +14496,8 @@ pub enum Privileges {
         /// `GRANT ALL (id, nm) ON TABLE t TO r`.
         columns: Option<Vec<Ident>>,
     },
-    /// Specific privileges (e.g. `SELECT`, `INSERT`)
-    Actions(Vec<Action>),
+    /// Specific privileges (e.g. `SELECT`, `INSERT (a, b)`)
+    Actions(Vec<AccessPrivilege>),
 }
 
 impl fmt::Display for Privileges {
@@ -14372,6 +14525,38 @@ impl fmt::Display for Privileges {
                 write!(f, "{}", display_comma_separated(actions))
             }
         }
+    }
+}
+
+/// One privilege of a `GRANT` or `REVOKE` list: the privilege word and the
+/// column list written after it. PostgreSQL's grammar takes a column list
+/// after every word; whether the privilege has one is for the statement's
+/// owner to decide.
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub struct AccessPrivilege {
+    pub action: Action,
+    /// The parenthesized column list; `None` when none is written.
+    pub columns: Option<Vec<Ident>>,
+}
+
+impl From<Action> for AccessPrivilege {
+    fn from(action: Action) -> Self {
+        Self {
+            action,
+            columns: None,
+        }
+    }
+}
+
+impl fmt::Display for AccessPrivilege {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}", self.action)?;
+        if let Some(columns) = &self.columns {
+            write!(f, " ({})", display_comma_separated(columns))?;
+        }
+        Ok(())
     }
 }
 
@@ -14488,9 +14673,7 @@ pub enum Action {
     Failover,
     ImportedPrivileges,
     ImportShare,
-    Insert {
-        columns: Option<Vec<Ident>>,
-    },
+    Insert,
     Maintain,
     Manage,
     ManageReleases,
@@ -14504,25 +14687,19 @@ pub enum Action {
     Read,
     ReadSession,
     Refresh,
-    References {
-        columns: Option<Vec<Ident>>,
-    },
+    References,
     Replicate,
     ResolveAll,
     Role {
         role: ObjectName,
     },
-    Select {
-        columns: Option<Vec<Ident>>,
-    },
+    Select,
     /// `SET`, a configuration parameter's privilege
     Set,
     Temporary,
     Trigger,
     Truncate,
-    Update {
-        columns: Option<Vec<Ident>>,
-    },
+    Update,
     UseForRewrite,
     Usage,
     Write,
@@ -14551,7 +14728,7 @@ impl fmt::Display for Action {
             Action::Failover => f.write_str("FAILOVER")?,
             Action::ImportedPrivileges => f.write_str("IMPORTED PRIVILEGES")?,
             Action::ImportShare => f.write_str("IMPORT SHARE")?,
-            Action::Insert { .. } => f.write_str("INSERT")?,
+            Action::Insert => f.write_str("INSERT")?,
             Action::Maintain => f.write_str("MAINTAIN")?,
             Action::Manage => f.write_str("MANAGE")?,
             Action::ManageReleases => f.write_str("MANAGE RELEASES")?,
@@ -14565,31 +14742,20 @@ impl fmt::Display for Action {
             Action::Read => f.write_str("READ")?,
             Action::ReadSession => f.write_str("READ SESSION")?,
             Action::Refresh => f.write_str("REFRESH")?,
-            Action::References { .. } => f.write_str("REFERENCES")?,
+            Action::References => f.write_str("REFERENCES")?,
             Action::Replicate => f.write_str("REPLICATE")?,
             Action::ResolveAll => f.write_str("RESOLVE ALL")?,
             Action::Role { role } => write!(f, "ROLE {role}")?,
-            Action::Select { .. } => f.write_str("SELECT")?,
+            Action::Select => f.write_str("SELECT")?,
             Action::Set => f.write_str("SET")?,
             Action::Temporary => f.write_str("TEMPORARY")?,
             Action::Trigger => f.write_str("TRIGGER")?,
             Action::Truncate => f.write_str("TRUNCATE")?,
-            Action::Update { .. } => f.write_str("UPDATE")?,
+            Action::Update => f.write_str("UPDATE")?,
             Action::UseForRewrite => f.write_str("USE FOR REWRITE")?,
             Action::Usage => f.write_str("USAGE")?,
             Action::Write => f.write_str("WRITE")?,
             Action::Use => f.write_str("USE")?,
-        };
-        match self {
-            Action::Insert { columns }
-            | Action::References { columns }
-            | Action::Select { columns }
-            | Action::Update { columns } => {
-                if let Some(columns) = columns {
-                    write!(f, " ({})", display_comma_separated(columns))?;
-                }
-            }
-            _ => (),
         };
         Ok(())
     }
@@ -14606,34 +14772,22 @@ pub struct Grantee {
 
 impl fmt::Display for Grantee {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self.grantee_type {
-            GranteesType::Role => {
-                write!(f, "ROLE ")?;
+        let prefix = match self.grantee_type {
+            GranteesType::Role => "ROLE",
+            GranteesType::Share => "SHARE",
+            GranteesType::User => "USER",
+            GranteesType::Group => "GROUP",
+            GranteesType::Public => "PUBLIC",
+            GranteesType::DatabaseRole => "DATABASE ROLE",
+            GranteesType::Application => "APPLICATION",
+            GranteesType::ApplicationRole => "APPLICATION ROLE",
+            GranteesType::None => "",
+        };
+        f.write_str(prefix)?;
+        if let Some(name) = &self.name {
+            if !prefix.is_empty() {
+                f.write_str(" ")?;
             }
-            GranteesType::Share => {
-                write!(f, "SHARE ")?;
-            }
-            GranteesType::User => {
-                write!(f, "USER ")?;
-            }
-            GranteesType::Group => {
-                write!(f, "GROUP ")?;
-            }
-            GranteesType::Public => {
-                write!(f, "PUBLIC ")?;
-            }
-            GranteesType::DatabaseRole => {
-                write!(f, "DATABASE ROLE ")?;
-            }
-            GranteesType::Application => {
-                write!(f, "APPLICATION ")?;
-            }
-            GranteesType::ApplicationRole => {
-                write!(f, "APPLICATION ROLE ")?;
-            }
-            GranteesType::None => (),
-        }
-        if let Some(ref name) = self.name {
             name.fmt(f)?;
         }
         Ok(())
@@ -15327,7 +15481,10 @@ impl fmt::Display for FunctionArg {
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub enum CloseCursor {
     All,
-    Specific { name: Ident },
+    /// One cursor. Only Oracle's `CLOSE package.cursor` has a qualified name.
+    Specific {
+        name: ObjectName,
+    },
 }
 
 impl fmt::Display for CloseCursor {
@@ -17286,113 +17443,6 @@ pub enum OnCommit {
     Drop,
 }
 
-/// The columns a `COPY` `FORCE_QUOTE`, `FORCE_NOT_NULL` or `FORCE_NULL`
-/// option applies to.
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
-pub enum CopyForceColumns {
-    /// `*`: every column copied.
-    All,
-    /// `( column_name [, ...] )`
-    Columns(Vec<Ident>),
-}
-
-impl fmt::Display for CopyForceColumns {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            CopyForceColumns::All => write!(f, "*"),
-            CopyForceColumns::Columns(columns) => {
-                write!(f, "({})", display_comma_separated(columns))
-            }
-        }
-    }
-}
-
-/// An option in `COPY` statement.
-///
-/// <https://www.postgresql.org/docs/14/sql-copy.html>
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
-pub enum CopyOption {
-    /// FORMAT format_name
-    Format(Ident),
-    /// FREEZE \[ boolean \]
-    Freeze(bool),
-    /// DELIMITER 'delimiter_character'
-    Delimiter(char),
-    /// NULL 'null_string'
-    Null(String),
-    /// HEADER \[ boolean \]
-    Header(bool),
-    /// Validate the CSV header against the copied column names.
-    HeaderMatch,
-    /// QUOTE 'quote_character'
-    Quote(char),
-    /// ESCAPE 'escape_character'
-    Escape(char),
-    /// FORCE_QUOTE { ( column_name [, ...] ) | * }
-    ForceQuote(CopyForceColumns),
-    /// FORCE_NOT_NULL { ( column_name [, ...] ) | * }
-    ForceNotNull(CopyForceColumns),
-    /// FORCE_NULL { ( column_name [, ...] ) | * }
-    ForceNull(CopyForceColumns),
-    /// ENCODING 'encoding_name'
-    Encoding(String),
-    /// ON_ERROR { stop | ignore } (PostgreSQL 17+)
-    OnError(Ident),
-    /// REJECT_LIMIT n (PostgreSQL 17+)
-    RejectLimit(u64),
-    /// MAX_REJECT_ROWS n (Gantry extension)
-    MaxRejectRows(u64),
-    /// LOG_VERBOSITY { default | verbose } (PostgreSQL 17+)
-    LogVerbosity(Ident),
-    /// DEFAULT 'default_string'
-    Default(String),
-}
-
-impl fmt::Display for CopyOption {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        use CopyOption::*;
-        match self {
-            Format(name) => write!(f, "FORMAT {name}"),
-            Freeze(true) => write!(f, "FREEZE"),
-            Freeze(false) => write!(f, "FREEZE FALSE"),
-            Delimiter(char) => write!(
-                f,
-                "DELIMITER '{}'",
-                value::escape_single_quote_string(&char.to_string())
-            ),
-            Null(string) => write!(f, "NULL '{}'", value::escape_single_quote_string(string)),
-            HeaderMatch => write!(f, "HEADER MATCH"),
-            Header(true) => write!(f, "HEADER"),
-            Header(false) => write!(f, "HEADER FALSE"),
-            Quote(char) => write!(
-                f,
-                "QUOTE '{}'",
-                value::escape_single_quote_string(&char.to_string())
-            ),
-            Escape(char) => write!(
-                f,
-                "ESCAPE '{}'",
-                value::escape_single_quote_string(&char.to_string())
-            ),
-            ForceQuote(columns) => write!(f, "FORCE_QUOTE {columns}"),
-            ForceNotNull(columns) => write!(f, "FORCE_NOT_NULL {columns}"),
-            ForceNull(columns) => write!(f, "FORCE_NULL {columns}"),
-            Encoding(name) => write!(f, "ENCODING '{}'", value::escape_single_quote_string(name)),
-            OnError(mode) => write!(f, "ON_ERROR {mode}"),
-            RejectLimit(n) => write!(f, "REJECT_LIMIT {n}"),
-            MaxRejectRows(n) => write!(f, "MAX_REJECT_ROWS {n}"),
-            LogVerbosity(level) => write!(f, "LOG_VERBOSITY {level}"),
-            Default(string) => {
-                write!(f, "DEFAULT '{}'", value::escape_single_quote_string(string))
-            }
-        }
-    }
-}
-
 /// An option in `COPY` statement before PostgreSQL version 9.0.
 ///
 /// [PostgreSQL](https://www.postgresql.org/docs/8.4/sql-copy.html)
@@ -18842,43 +18892,70 @@ where
     }
 }
 
-/// Represents a single PostgreSQL utility option.
+/// One option of a PostgreSQL utility statement's parenthesized option list.
 ///
-/// A utility option is a key-value pair where the key is an identifier (IDENT) and the value
-/// can be one of the following:
-/// - A number with an optional sign (`+` or `-`). Example: `+10`, `-10.2`, `3`
-/// - A non-keyword string. Example: `option1`, `'option2'`, `"option3"`
-/// - keyword: `TRUE`, `FALSE`, `ON` (`off` is also accept).
-/// - Empty. Example: `ANALYZE` (identifier only)
+/// VACUUM, ANALYZE, EXPLAIN, REINDEX, CLUSTER, COPY and WAIT FOR LSN write
+/// their options as `( option [, ...] )`, each a name and an optional
+/// argument. The grammar knows neither the names nor what each one takes: the
+/// statement's owner reads the argument as the Boolean, text or number its
+/// option wants, and refuses the rest.
 ///
-/// Utility options are used in various PostgreSQL DDL statements, including statements such as
-/// `CLUSTER`, `EXPLAIN`, `VACUUM`, and `REINDEX`. These statements format options as `( option [, ...] )`.
-///
-/// [CLUSTER](https://www.postgresql.org/docs/current/sql-cluster.html)
-/// [EXPLAIN](https://www.postgresql.org/docs/current/sql-explain.html)
-/// [VACUUM](https://www.postgresql.org/docs/current/sql-vacuum.html)
-/// [REINDEX](https://www.postgresql.org/docs/current/sql-reindex.html)
-///
-/// For example, the `EXPLAIN` AND `VACUUM` statements with options might look like this:
 /// ```sql
 /// EXPLAIN (ANALYZE, VERBOSE TRUE, FORMAT TEXT) SELECT * FROM my_table;
-///
 /// VACUUM (VERBOSE, ANALYZE ON, PARALLEL 10) my_table;
+/// COPY t FROM STDIN (FORMAT csv, DELIMITER E'\t', FORCE_NULL (a, b));
 /// ```
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub struct UtilityOption {
+    /// The option's name, in lower case unless it is quoted.
     pub name: Ident,
-    pub arg: Option<Expr>,
+    pub arg: Option<UtilityOptionArg>,
 }
 
 impl Display for UtilityOption {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(ref arg) = self.arg {
-            write!(f, "{} {}", self.name, arg)
-        } else {
-            write!(f, "{}", self.name)
+        match self.name.quote_style {
+            Some(_) => write!(f, "{}", self.name)?,
+            None => f.write_str(&self.name.value.to_ascii_uppercase())?,
+        }
+        if let Some(arg) = &self.arg {
+            write!(f, " {arg}")?;
+        }
+        Ok(())
+    }
+}
+
+/// The argument of a [`UtilityOption`].
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum UtilityOptionArg {
+    /// A word, quoted or not: `csv`, `TRUE`, `ON`, `DEFAULT`, `"Latin1"`.
+    Word(Ident),
+    /// The text of a string constant in any of its spellings (`'a'`,
+    /// `E'a'`, `U&'a'`, `$$a$$`).
+    String(String),
+    /// A number as written, after a `-` if it has one; a `+` is dropped.
+    Number(String),
+    /// `*`, which COPY alone reads: every column.
+    Star,
+    /// `( item [, ...] )`, which COPY alone reads. Each item is a
+    /// [`UtilityOptionArg::Word`] or a [`UtilityOptionArg::String`].
+    List(Vec<UtilityOptionArg>),
+}
+
+impl Display for UtilityOptionArg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Word(word) => write!(f, "{word}"),
+            Self::String(text) => {
+                write!(f, "'{}'", value::escape_single_quote_string(text))
+            }
+            Self::Number(number) => f.write_str(number),
+            Self::Star => f.write_str("*"),
+            Self::List(items) => write!(f, "({})", display_comma_separated(items)),
         }
     }
 }
@@ -19360,7 +19437,9 @@ impl fmt::Display for TableObject {
     }
 }
 
-/// Represents a SET SESSION AUTHORIZATION statement
+/// What `SET [ SESSION | LOCAL ] SESSION AUTHORIZATION` sets, and for how long:
+/// [`ContextModifier::Local`] ends with the transaction,
+/// [`ContextModifier::Session`] is the form without a modifier.
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
@@ -19371,7 +19450,10 @@ pub struct SetSessionAuthorizationParam {
 
 impl fmt::Display for SetSessionAuthorizationParam {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}", self.kind)
+        if self.scope == ContextModifier::Local {
+            write!(f, "{}", self.scope)?;
+        }
+        write!(f, "SESSION AUTHORIZATION {}", self.kind)
     }
 }
 
@@ -19686,8 +19768,8 @@ impl fmt::Display for OpenFor {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub struct OpenStatement {
-    /// Cursor name
-    pub cursor_name: Ident,
+    /// Cursor name. Only Oracle's `OPEN package.cursor` has a qualified one.
+    pub cursor_name: ObjectName,
     /// PL/pgSQL `[ NO ] SCROLL` of an unbound cursor variable:
     /// `Some(true)` for `SCROLL`, `Some(false)` for `NO SCROLL`, `None` when
     /// absent. The parser accepts it only before `FOR`.
@@ -20001,8 +20083,8 @@ impl fmt::Display for CreateTableLike {
 ///
 /// `table_name` names the first relation of `relations`, so that consumers
 /// written against the single-table form keep working. `full`, `freeze`,
-/// `verbose` and `analyze` record the effective request whether it was spelled
-/// as a bare keyword or inside `options`.
+/// `verbose` and `analyze` record the bare keywords only; the same words
+/// inside parentheses are in `options`.
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
@@ -20021,7 +20103,7 @@ pub struct VacuumStatement {
     pub freeze: bool,
     pub verbose: bool,
     /// The parenthesized option list, empty for the bare keyword spelling.
-    pub options: Vec<VacuumOption>,
+    pub options: Vec<UtilityOption>,
     /// The relations to vacuum, empty when the whole database is meant.
     pub relations: Vec<VacuumRelation>,
 }

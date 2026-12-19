@@ -33,6 +33,25 @@ use sqlparser::parser::{
     Parser, ParserError, ParserOptions, CREATE_TABLE_PLACEMENT_CONFLICT_MESSAGE,
 };
 
+fn option(name: &str, arg: Option<UtilityOptionArg>) -> UtilityOption {
+    UtilityOption {
+        name: name.into(),
+        arg,
+    }
+}
+
+fn word(word: &str) -> UtilityOptionArg {
+    UtilityOptionArg::Word(word.into())
+}
+
+fn text(text: &str) -> UtilityOptionArg {
+    UtilityOptionArg::String(text.into())
+}
+
+fn words(items: &[&str]) -> UtilityOptionArg {
+    UtilityOptionArg::List(items.iter().copied().map(word).collect())
+}
+
 #[test]
 fn postgres_relation_names_reject_reserved_initial_words() {
     let dialect = PostgreSqlDialect {};
@@ -158,7 +177,7 @@ fn postgres_grants_on_languages_tablespaces_and_parameters_are_typed() {
         objects: Some(GrantObjects::Parameters(names)),
         privileges: Privileges::Actions(actions),
         ..
-    } if names[1].0.len() == 2 && actions == &[Action::Set, Action::AlterSystem]));
+    } if names[1].0.len() == 2 && actions == &[AccessPrivilege::from(Action::Set), AccessPrivilege::from(Action::AlterSystem)]));
     for statement in statements {
         let printed = statement.to_string();
         assert_eq!(
@@ -178,7 +197,7 @@ fn postgres_header_match_and_maintain_survive_round_trip() {
     .unwrap();
     statements.extend(Parser::parse_sql(&dialect, "GRANT MAINTAIN ON records TO reader").unwrap());
     assert!(matches!(&statements[0], Statement::Copy { options, .. }
-        if options.contains(&CopyOption::HeaderMatch)));
+        if options.contains(&option("header", Some(word("match"))))));
     assert!(statements[1].to_string().contains("MAINTAIN"));
     for statement in statements {
         let printed = statement.to_string();
@@ -671,10 +690,9 @@ fn parse_create_table_check_and_fk_not_valid() {
     else {
         panic!("expected a CHECK and a FOREIGN KEY constraint");
     };
-    assert!(check.not_valid);
-    assert!(foreign_key
-        .characteristics
-        .is_some_and(|characteristics| characteristics.not_valid));
+    for characteristics in [check.characteristics, foreign_key.characteristics] {
+        assert!(characteristics.is_some_and(|characteristics| characteristics.not_valid));
+    }
 
     for sql in [
         "CREATE TABLE r4 (x INT, CHECK (x > 0) NOT VALID NO INHERIT)",
@@ -687,7 +705,12 @@ fn parse_create_table_check_and_fk_not_valid() {
         let [TableConstraint::Check(check)] = table.constraints.as_slice() else {
             panic!("expected a CHECK constraint");
         };
-        assert!(check.not_valid, "{sql}");
+        assert!(
+            check
+                .characteristics
+                .is_some_and(|characteristics| characteristics.not_valid),
+            "{sql}"
+        );
     }
 
     // A foreign table keeps its NOT VALID constraint unvalidated in
@@ -699,7 +722,8 @@ fn parse_create_table_check_and_fk_not_valid() {
     };
     assert!(matches!(
         foreign_table.constraints.as_slice(),
-        [TableConstraint::Check(check)] if check.not_valid
+        [TableConstraint::Check(check)]
+            if check.characteristics.is_some_and(|characteristics| characteristics.not_valid)
     ));
 
     // ALTER TABLE ... ADD records NOT VALID on the operation.
@@ -713,7 +737,7 @@ fn parse_create_table_check_and_fk_not_valid() {
         [AlterTableOperation::AddConstraint {
             constraint: TableConstraint::Check(check),
             not_valid: true,
-        }] if !check.not_valid
+        }] if check.characteristics.is_none()
     ));
 
     // NOT VALID is a table-constraint attribute only; PostgreSQL rejects it
@@ -1943,7 +1967,7 @@ fn test_copy_from() {
             target: CopyTarget::File {
                 filename: "data.csv".to_string(),
             },
-            options: vec![CopyOption::Delimiter(',')],
+            options: vec![option("delimiter", Some(text(",")))],
             values: vec![],
         }
     );
@@ -1965,9 +1989,9 @@ fn test_copy_from() {
                 filename: "data.csv".to_string(),
             },
             options: vec![
-                CopyOption::Delimiter(','),
-                CopyOption::Format("csv".into()),
-                CopyOption::Header(true),
+                option("delimiter", Some(text(","))),
+                option("format", Some(word("csv"))),
+                option("header", None),
             ],
             values: vec![],
         }
@@ -2032,7 +2056,7 @@ fn test_copy_to() {
             target: CopyTarget::File {
                 filename: "data.csv".to_string(),
             },
-            options: vec![CopyOption::Delimiter(',')],
+            options: vec![option("delimiter", Some(text(",")))],
             values: vec![],
         }
     );
@@ -2054,9 +2078,9 @@ fn test_copy_to() {
                 filename: "data.csv".to_string(),
             },
             options: vec![
-                CopyOption::Delimiter(','),
-                CopyOption::Format("csv".into()),
-                CopyOption::Header(true),
+                option("delimiter", Some(text(","))),
+                option("format", Some(word("csv"))),
+                option("header", None),
             ],
             values: vec![],
         }
@@ -2104,29 +2128,29 @@ fn parse_copy_from() {
                 filename: "file.csv".into()
             },
             options: vec![
-                CopyOption::Format("csv".into()),
-                CopyOption::Freeze(true),
-                CopyOption::Freeze(true),
-                CopyOption::Freeze(true),
-                CopyOption::Freeze(true),
-                CopyOption::Freeze(true),
-                CopyOption::Freeze(false),
-                CopyOption::Freeze(false),
-                CopyOption::Freeze(false),
-                CopyOption::Freeze(false),
-                CopyOption::Delimiter(','),
-                CopyOption::Null("".into()),
-                CopyOption::Header(true),
-                CopyOption::Header(true),
-                CopyOption::Header(true),
-                CopyOption::Header(false),
-                CopyOption::Header(false),
-                CopyOption::Quote('"'),
-                CopyOption::Escape('\\'),
-                CopyOption::ForceQuote(CopyForceColumns::Columns(vec!["a".into(), "b".into()])),
-                CopyOption::ForceNotNull(CopyForceColumns::Columns(vec!["a".into()])),
-                CopyOption::ForceNull(CopyForceColumns::Columns(vec!["b".into()])),
-                CopyOption::Encoding("utf8".into()),
+                option("format", Some(word("CSV"))),
+                option("freeze", None),
+                option("freeze", Some(word("TRUE"))),
+                option("freeze", Some(word("ON"))),
+                option("freeze", Some(word("YES"))),
+                option("freeze", Some(UtilityOptionArg::Number("1".into()))),
+                option("freeze", Some(word("FALSE"))),
+                option("freeze", Some(word("OFF"))),
+                option("freeze", Some(word("NO"))),
+                option("freeze", Some(UtilityOptionArg::Number("0".into()))),
+                option("delimiter", Some(text(","))),
+                option("null", Some(text(""))),
+                option("header", None),
+                option("header", Some(word("TRUE"))),
+                option("header", Some(word("ON"))),
+                option("header", Some(word("FALSE"))),
+                option("header", Some(word("OFF"))),
+                option("quote", Some(text("\""))),
+                option("escape", Some(text("\\"))),
+                option("force_quote", Some(words(&["a", "b"]))),
+                option("force_not_null", Some(words(&["a"]))),
+                option("force_null", Some(words(&["b"]))),
+                option("encoding", Some(text("utf8"))),
             ],
             values: vec![],
         }
@@ -2173,7 +2197,7 @@ fn parse_copy_to() {
             },
             to: true,
             target: CopyTarget::Stdout,
-            options: vec![CopyOption::Delimiter('|')],
+            options: vec![option("delimiter", Some(text("|")))],
             values: vec![],
         }
     );
@@ -2258,7 +2282,7 @@ fn parse_copy_to() {
 
 /// The options of the only COPY statement `sql` holds, checked to print in
 /// the parenthesized spelling as `canonical`.
-fn copy_options(sql: &str, canonical: &str) -> Vec<CopyOption> {
+fn copy_options(sql: &str, canonical: &str) -> Vec<UtilityOption> {
     match pg().one_statement_parses_to(sql, canonical) {
         Statement::Copy { options, .. } => options,
         other => panic!("{sql}: expected COPY, got {other:?}"),
@@ -2270,8 +2294,6 @@ fn copy_options(sql: &str, canonical: &str) -> Vec<CopyOption> {
 /// these).
 #[test]
 fn parse_copy_before_v9_0() {
-    let columns =
-        |names: &[&str]| CopyForceColumns::Columns(names.iter().map(|name| (*name).into()).collect());
     assert_eq!(
         copy_options(
             "COPY users FROM 'data.csv' BINARY DELIMITER ',' NULL 'null' CSV HEADER QUOTE '\"' \
@@ -2280,14 +2302,14 @@ fn parse_copy_before_v9_0() {
              HEADER, QUOTE '\"', ESCAPE '\\', FORCE_NOT_NULL (a, b))",
         ),
         vec![
-            CopyOption::Format("binary".into()),
-            CopyOption::Delimiter(','),
-            CopyOption::Null("null".into()),
-            CopyOption::Format("csv".into()),
-            CopyOption::Header(true),
-            CopyOption::Quote('"'),
-            CopyOption::Escape('\\'),
-            CopyOption::ForceNotNull(columns(&["a", "b"])),
+            option("format", Some(word("binary"))),
+            option("delimiter", Some(text(","))),
+            option("null", Some(text("null"))),
+            option("format", Some(word("csv"))),
+            option("header", None),
+            option("quote", Some(text("\""))),
+            option("escape", Some(text("\\"))),
+            option("force_not_null", Some(words(&["a", "b"]))),
         ]
     );
     assert_eq!(
@@ -2298,14 +2320,14 @@ fn parse_copy_before_v9_0() {
              ESCAPE '!', FORCE_NULL *, ENCODING 'UTF8', FREEZE)",
         ),
         vec![
-            CopyOption::Delimiter(','),
-            CopyOption::Null("null".into()),
-            CopyOption::Format("csv".into()),
-            CopyOption::Quote('\''),
-            CopyOption::Escape('!'),
-            CopyOption::ForceNull(CopyForceColumns::All),
-            CopyOption::Encoding("UTF8".into()),
-            CopyOption::Freeze(true),
+            option("delimiter", Some(text(","))),
+            option("null", Some(text("null"))),
+            option("format", Some(word("csv"))),
+            option("quote", Some(text("'"))),
+            option("escape", Some(text("!"))),
+            option("force_null", Some(UtilityOptionArg::Star)),
+            option("encoding", Some(text("UTF8"))),
+            option("freeze", None),
         ]
     );
     assert_eq!(
@@ -2314,9 +2336,9 @@ fn parse_copy_before_v9_0() {
             "COPY users (a, b) TO STDOUT (FORMAT csv, FORCE_QUOTE *, HEADER)",
         ),
         vec![
-            CopyOption::Format("csv".into()),
-            CopyOption::ForceQuote(CopyForceColumns::All),
-            CopyOption::Header(true),
+            option("format", Some(word("csv"))),
+            option("force_quote", Some(UtilityOptionArg::Star)),
+            option("header", None),
         ]
     );
     assert_eq!(
@@ -2325,8 +2347,8 @@ fn parse_copy_before_v9_0() {
             "COPY users TO STDOUT (FORMAT csv, FORCE_QUOTE (a, b))",
         ),
         vec![
-            CopyOption::Format("csv".into()),
-            CopyOption::ForceQuote(columns(&["a", "b"])),
+            option("format", Some(word("csv"))),
+            option("force_quote", Some(words(&["a", "b"]))),
         ]
     );
     assert_eq!(
@@ -2334,35 +2356,41 @@ fn parse_copy_before_v9_0() {
             "COPY BINARY users TO STDOUT",
             "COPY users TO STDOUT (FORMAT binary)"
         ),
-        vec![CopyOption::Format("binary".into())]
+        vec![option("format", Some(word("binary")))]
     );
     assert_eq!(
         copy_options(
             "COPY users TO STDOUT USING DELIMITERS '|' WITH NULL 'N'",
             "COPY users TO STDOUT (DELIMITER '|', NULL 'N')",
         ),
-        vec![CopyOption::Delimiter('|'), CopyOption::Null("N".into())]
+        vec![
+            option("delimiter", Some(text("|"))),
+            option("null", Some(text("N")))
+        ]
     );
     assert_eq!(
         copy_options(
             "COPY users TO STDOUT DELIMITERS '|' CSV",
             "COPY users TO STDOUT (DELIMITER '|', FORMAT csv)",
         ),
-        vec![CopyOption::Delimiter('|'), CopyOption::Format("csv".into())]
+        vec![
+            option("delimiter", Some(text("|"))),
+            option("format", Some(word("csv")))
+        ]
     );
     assert_eq!(
         copy_options(
             "COPY (SELECT 1) TO STDOUT CSV HEADER",
             "COPY (SELECT 1) TO STDOUT (FORMAT csv, HEADER)",
         ),
-        vec![CopyOption::Format("csv".into()), CopyOption::Header(true)]
+        vec![option("format", Some(word("csv"))), option("header", None)]
     );
     assert_eq!(
         copy_options(
             "COPY users FROM STDIN CSV WHERE a = 7",
             "COPY users FROM STDIN (FORMAT csv) WHERE a = 7",
         ),
-        vec![CopyOption::Format("csv".into())]
+        vec![option("format", Some(word("csv")))]
     );
     // The parenthesized spelling takes `*` too.
     assert_eq!(
@@ -2371,9 +2399,9 @@ fn parse_copy_before_v9_0() {
             "COPY users FROM STDIN (FORMAT csv, FORCE_NOT_NULL *, FORCE_NULL (a))",
         ),
         vec![
-            CopyOption::Format("csv".into()),
-            CopyOption::ForceNotNull(CopyForceColumns::All),
-            CopyOption::ForceNull(columns(&["a"])),
+            option("format", Some(word("csv"))),
+            option("force_not_null", Some(UtilityOptionArg::Star)),
+            option("force_null", Some(words(&["a"]))),
         ]
     );
 }
@@ -7394,8 +7422,7 @@ fn parse_create_domain() {
         domain_constraints: vec![DomainConstraint {
             name: None,
             option: ColumnOption::Check(CheckConstraint {
-                no_inherit: false,
-                not_valid: false,
+                characteristics: None,
                 open_paren: AttachedToken::empty(),
                 close_paren: AttachedToken::empty(),
                 name: None,
@@ -7405,9 +7432,7 @@ fn parse_create_domain() {
                     op: BinaryOperator::Gt,
                     right: Box::new(Expr::Value(test_utils::number("0").into())),
                 }),
-                enforced: None,
             }),
-            no_inherit: false,
         }],
         token: AttachedToken::empty(),
         not_null: false,
@@ -7416,8 +7441,7 @@ fn parse_create_domain() {
         collation: None,
         default: None,
         constraints: vec![CheckConstraint {
-            no_inherit: false,
-            not_valid: false,
+            characteristics: None,
             open_paren: AttachedToken::empty(),
             close_paren: AttachedToken::empty(),
             name: None,
@@ -7427,7 +7451,6 @@ fn parse_create_domain() {
                 op: BinaryOperator::Gt,
                 right: Box::new(Expr::Value(test_utils::number("0").into())),
             }),
-            enforced: None,
         }
         .into()],
     });
@@ -7440,8 +7463,7 @@ fn parse_create_domain() {
         domain_constraints: vec![DomainConstraint {
             name: None,
             option: ColumnOption::Check(CheckConstraint {
-                no_inherit: false,
-                not_valid: false,
+                characteristics: None,
                 open_paren: AttachedToken::empty(),
                 close_paren: AttachedToken::empty(),
                 name: None,
@@ -7451,9 +7473,7 @@ fn parse_create_domain() {
                     op: BinaryOperator::Gt,
                     right: Box::new(Expr::Value(test_utils::number("0").into())),
                 }),
-                enforced: None,
             }),
-            no_inherit: false,
         }],
         token: AttachedToken::empty(),
         not_null: false,
@@ -7462,8 +7482,7 @@ fn parse_create_domain() {
         collation: Some(ObjectName::from(vec![Ident::with_quote('"', "en_US")])),
         default: None,
         constraints: vec![CheckConstraint {
-            no_inherit: false,
-            not_valid: false,
+            characteristics: None,
             open_paren: AttachedToken::empty(),
             close_paren: AttachedToken::empty(),
             name: None,
@@ -7473,7 +7492,6 @@ fn parse_create_domain() {
                 op: BinaryOperator::Gt,
                 right: Box::new(Expr::Value(test_utils::number("0").into())),
             }),
-            enforced: None,
         }
         .into()],
     });
@@ -7486,8 +7504,7 @@ fn parse_create_domain() {
         domain_constraints: vec![DomainConstraint {
             name: None,
             option: ColumnOption::Check(CheckConstraint {
-                no_inherit: false,
-                not_valid: false,
+                characteristics: None,
                 open_paren: AttachedToken::empty(),
                 close_paren: AttachedToken::empty(),
                 name: None,
@@ -7497,9 +7514,7 @@ fn parse_create_domain() {
                     op: BinaryOperator::Gt,
                     right: Box::new(Expr::Value(test_utils::number("0").into())),
                 }),
-                enforced: None,
             }),
-            no_inherit: false,
         }],
         token: AttachedToken::empty(),
         not_null: false,
@@ -7508,8 +7523,7 @@ fn parse_create_domain() {
         collation: None,
         default: Some(Expr::Value(test_utils::number("1").into())),
         constraints: vec![CheckConstraint {
-            no_inherit: false,
-            not_valid: false,
+            characteristics: None,
             open_paren: AttachedToken::empty(),
             close_paren: AttachedToken::empty(),
             name: None,
@@ -7519,7 +7533,6 @@ fn parse_create_domain() {
                 op: BinaryOperator::Gt,
                 right: Box::new(Expr::Value(test_utils::number("0").into())),
             }),
-            enforced: None,
         }
         .into()],
     });
@@ -7533,8 +7546,7 @@ fn parse_create_domain() {
         domain_constraints: vec![DomainConstraint {
             name: None,
             option: ColumnOption::Check(CheckConstraint {
-                no_inherit: false,
-                not_valid: false,
+                characteristics: None,
                 open_paren: AttachedToken::empty(),
                 close_paren: AttachedToken::empty(),
                 name: None,
@@ -7544,9 +7556,7 @@ fn parse_create_domain() {
                     op: BinaryOperator::Gt,
                     right: Box::new(Expr::Value(test_utils::number("0").into())),
                 }),
-                enforced: None,
             }),
-            no_inherit: false,
         }],
         token: AttachedToken::empty(),
         not_null: false,
@@ -7555,8 +7565,7 @@ fn parse_create_domain() {
         collation: Some(ObjectName::from(vec![Ident::with_quote('"', "en_US")])),
         default: Some(Expr::Value(test_utils::number("1").into())),
         constraints: vec![CheckConstraint {
-            no_inherit: false,
-            not_valid: false,
+            characteristics: None,
             open_paren: AttachedToken::empty(),
             close_paren: AttachedToken::empty(),
             name: None,
@@ -7566,7 +7575,6 @@ fn parse_create_domain() {
                 op: BinaryOperator::Gt,
                 right: Box::new(Expr::Value(test_utils::number("0").into())),
             }),
-            enforced: None,
         }
         .into()],
     });
@@ -7580,8 +7588,7 @@ fn parse_create_domain() {
         domain_constraints: vec![DomainConstraint {
             name: Some(Ident::new("my_constraint")),
             option: ColumnOption::Check(CheckConstraint {
-                no_inherit: false,
-                not_valid: false,
+                characteristics: None,
                 open_paren: AttachedToken::empty(),
                 close_paren: AttachedToken::empty(),
                 name: None,
@@ -7591,9 +7598,7 @@ fn parse_create_domain() {
                     op: BinaryOperator::Gt,
                     right: Box::new(Expr::Value(test_utils::number("0").into())),
                 }),
-                enforced: None,
             }),
-            no_inherit: false,
         }],
         token: AttachedToken::empty(),
         not_null: false,
@@ -7602,8 +7607,7 @@ fn parse_create_domain() {
         collation: None,
         default: None,
         constraints: vec![CheckConstraint {
-            no_inherit: false,
-            not_valid: false,
+            characteristics: None,
             open_paren: AttachedToken::empty(),
             close_paren: AttachedToken::empty(),
             name: Some(Ident::new("my_constraint")),
@@ -7613,7 +7617,6 @@ fn parse_create_domain() {
                 op: BinaryOperator::Gt,
                 right: Box::new(Expr::Value(test_utils::number("0").into())),
             }),
-            enforced: None,
         }
         .into()],
     });
@@ -10880,4 +10883,197 @@ fn parse_xmltable_passing_namespaces_and_column_options() {
     assert!(pg()
         .parse_sql_statements("SELECT * FROM XMLTABLE('/r' PASSING doc)")
         .is_err());
+}
+
+/// The server, not the grammar, knows which privileges have columns: every
+/// privilege word takes a column list, and the list is kept.
+#[test]
+fn every_privilege_word_takes_a_column_list() {
+    for (written, action) in [
+        ("SELECT", Action::Select),
+        ("INSERT", Action::Insert),
+        ("UPDATE", Action::Update),
+        ("REFERENCES", Action::References),
+        ("DELETE", Action::Delete),
+        ("TRUNCATE", Action::Truncate),
+        ("TRIGGER", Action::Trigger),
+        ("MAINTAIN", Action::Maintain),
+        ("TEMP", Action::Temporary),
+        ("TEMPORARY", Action::Temporary),
+        ("USAGE", Action::Usage),
+        ("EXECUTE", Action::Execute),
+    ] {
+        for (list, columns) in [
+            ("", None),
+            (
+                " (a, \"B\")",
+                Some(vec!["a".into(), Ident::with_quote('"', "B")]),
+            ),
+        ] {
+            for (statement, to) in [("GRANT", "TO"), ("REVOKE", "FROM")] {
+                let sql = format!("{statement} {written}{list}, SELECT ON t {to} r");
+                let canonical = format!("{statement} {action}{list}, SELECT ON t {to} r");
+                let privileges = match pg().one_statement_parses_to(&sql, &canonical) {
+                    Statement::Grant { privileges, .. } => privileges,
+                    Statement::Revoke { privileges, .. } => privileges,
+                    other => panic!("{sql}: got {other:?}"),
+                };
+                assert_eq!(
+                    privileges,
+                    Privileges::Actions(vec![
+                        AccessPrivilege {
+                            action: action.clone(),
+                            columns: columns.clone(),
+                        },
+                        AccessPrivilege::from(Action::Select),
+                    ]),
+                    "{sql}"
+                );
+            }
+        }
+    }
+    for sql in [
+        "GRANT DELETE () ON t TO r",
+        "GRANT nosuch ON t TO r",
+        "GRANT SELECT (a) (b) ON t TO r",
+    ] {
+        assert!(pg().parse_sql_statements(sql).is_err(), "{sql}");
+    }
+}
+
+/// The word before a grantee applies to the names after it up to the next
+/// such word, and `PUBLIC` stands alone.
+#[test]
+fn grantee_words_apply_up_to_the_next_word() {
+    let grantee = |grantee_type: GranteesType, name: Option<&str>| Grantee {
+        grantee_type,
+        name: name.map(|name| GranteeName::ObjectName(ObjectName::from(vec![name.into()]))),
+    };
+    for (list, canonical, expected) in [
+        (
+            "a, PUBLIC, b",
+            "a, PUBLIC, b",
+            vec![
+                grantee(GranteesType::None, Some("a")),
+                grantee(GranteesType::Public, None),
+                grantee(GranteesType::None, Some("b")),
+            ],
+        ),
+        (
+            "GROUP a, PUBLIC, b",
+            "GROUP a, PUBLIC, GROUP b",
+            vec![
+                grantee(GranteesType::Group, Some("a")),
+                grantee(GranteesType::Public, None),
+                grantee(GranteesType::Group, Some("b")),
+            ],
+        ),
+    ] {
+        let sql = format!("GRANT SELECT ON t TO {list}");
+        let canonical = format!("GRANT SELECT ON t TO {canonical}");
+        match pg().one_statement_parses_to(&sql, &canonical) {
+            Statement::Grant { grantees, .. } => assert_eq!(grantees, expected, "{sql}"),
+            other => panic!("{sql}: got {other:?}"),
+        }
+    }
+}
+
+/// COPY's file, program and option strings are string constants in any of
+/// PostgreSQL's spellings, and the option list is read without knowing the
+/// options: names and values are the reader's to judge.
+#[test]
+fn copy_reads_string_constants_and_any_option() {
+    for (sql, target) in [
+        (
+            "COPY t FROM PROGRAM $$gzip -dc 'x'$$",
+            CopyTarget::Program {
+                command: "gzip -dc 'x'".into(),
+            },
+        ),
+        (
+            "COPY t FROM E'a\\tb'",
+            CopyTarget::File {
+                filename: "a\tb".into(),
+            },
+        ),
+        (
+            "COPY t TO $f$it's$f$",
+            CopyTarget::File {
+                filename: "it's".into(),
+            },
+        ),
+    ] {
+        let statement = pg().verified_stmt(sql);
+        assert!(
+            matches!(&statement, Statement::Copy { target: read, .. } if *read == target),
+            "{sql}: {statement:?}"
+        );
+    }
+    for (list, expected) in [
+        ("nosuch", option("nosuch", None)),
+        (
+            "nosuch -5",
+            option("nosuch", Some(UtilityOptionArg::Number("-5".into()))),
+        ),
+        ("reject_limit '7'", option("reject_limit", Some(text("7")))),
+        ("delimiter E'\\t'", option("delimiter", Some(text("\t")))),
+        ("null $$N$$", option("null", Some(text("N")))),
+        (
+            "force_quote *",
+            option("force_quote", Some(UtilityOptionArg::Star)),
+        ),
+        ("format 'csv'", option("format", Some(text("csv")))),
+        (
+            "force_null (a, 'B')",
+            option(
+                "force_null",
+                Some(UtilityOptionArg::List(vec![word("a"), text("B")])),
+            ),
+        ),
+    ] {
+        let sql = format!("COPY t FROM STDIN WITH ({list})");
+        match pg().verified_stmt(&sql) {
+            Statement::Copy { options, .. } => assert_eq!(options, [expected], "{sql}"),
+            other => panic!("{sql}: got {other:?}"),
+        }
+    }
+    for sql in [
+        "COPY t FROM file",
+        "COPY t TO \"file\"",
+        "COPY t FROM PROGRAM cat",
+        "COPY t FROM 5",
+        "COPY t FROM STDIN WITH ()",
+        "COPY t FROM STDIN WITH (delimiter a b)",
+        "COPY t FROM STDIN WITH (force_null ((a)))",
+    ] {
+        assert!(pg().parse_sql_statements(sql).is_err(), "{sql}");
+    }
+}
+
+/// `TABLESPACE` of a materialized view follows its storage parameters.
+#[test]
+fn materialized_views_take_a_tablespace() {
+    for (clauses, tablespace) in [
+        ("", None),
+        (" TABLESPACE fast", Some("fast")),
+        (" WITH (fillfactor = 70) TABLESPACE fast", Some("fast")),
+        (" USING heap TABLESPACE fast", Some("fast")),
+    ] {
+        let sql = format!("CREATE MATERIALIZED VIEW mv{clauses} AS SELECT 1 AS a");
+        let statement = pg().verified_stmt(&sql);
+        assert_eq!(statement.to_string(), sql);
+        match statement {
+            Statement::CreateView(view) => {
+                assert_eq!(view.tablespace, tablespace.map(Ident::new), "{sql}")
+            }
+            other => panic!("{sql}: got {other:?}"),
+        }
+    }
+    for sql in [
+        "CREATE VIEW v TABLESPACE fast AS SELECT 1",
+        "CREATE MATERIALIZED VIEW mv TABLESPACE AS SELECT 1",
+        "CREATE MATERIALIZED VIEW mv TABLESPACE fast WITH (fillfactor = 70) AS SELECT 1",
+    ] {
+        assert!(pg().parse_sql_statements(sql).is_err(), "{sql}");
+    }
 }

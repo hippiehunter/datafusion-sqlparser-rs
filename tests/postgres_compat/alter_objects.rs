@@ -30,8 +30,8 @@ use sqlparser::ast::{
     AlterTypeAction, AlterTypeOperation, AlterViewOperation, DataType, DatabaseOptionValue,
     DefinitionValue, DropBehavior, EventTriggerEnableMode, Expr, FunctionBehavior,
     FunctionCalledOnNull, FunctionParallel, Ident, ObjectName, Owner, ProcedureSecurity,
-    ResetConfig, RoutineKind, RoutineOption, SetConfigValue, SetStatisticsValue, SqlOption,
-    Statement, TableConstraint,
+    ResetConfig, RoutineKind, RoutineOption, SequenceOptions, SetConfigValue, SetStatisticsValue,
+    SqlOption, Statement, TableConstraint,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::test_utils::TestedDialects;
@@ -566,7 +566,7 @@ fn parse_alter_domain_add_not_null_constraint() {
             action,
             AlterDomainAction::AddNotNull {
                 constraint_name: None,
-                not_valid: false
+                characteristics: None
             }
         ),
         other => panic!("Expected Domain, got {other:?}"),
@@ -576,7 +576,7 @@ fn parse_alter_domain_add_not_null_constraint() {
             action,
             AlterDomainAction::AddNotNull {
                 constraint_name: Some("c".into()),
-                not_valid: false
+                characteristics: None
             }
         ),
         other => panic!("Expected Domain, got {other:?}"),
@@ -1601,9 +1601,7 @@ fn parse_alter_sequence_as_data_type() {
         } => {
             assert_eq!(
                 sequence_options,
-                vec![sqlparser::ast::SequenceOptions::As(DataType::SmallInt(
-                    None
-                ))]
+                vec![SequenceOptions::As(DataType::SmallInt(None))]
             );
             assert!(operation.is_none());
         }
@@ -1617,6 +1615,56 @@ fn parse_alter_sequence_full_option_list() {
     pg().verified_stmt(
         "ALTER SEQUENCE s AS BIGINT INCREMENT BY 2 MINVALUE 1 MAXVALUE 100 CYCLE START WITH 5 RESTART WITH 7 CACHE 3 OWNED BY t.c",
     );
+}
+
+/// CREATE SEQUENCE, ALTER SEQUENCE, an identity column's list and `ALTER
+/// COLUMN ... SET` read the same options, in any order and as often as they are
+/// written: whether the list makes sense is for the statement's owner.
+#[test]
+fn every_sequence_option_list_keeps_what_is_written() {
+    let options = " OWNED BY t.c AS BIGINT INCREMENT 1 INCREMENT BY -2 RESTART RESTART WITH 4 \
+                   RESTART 5 START 1 START WITH 2 MINVALUE 1 NO MINVALUE MAXVALUE 9 NO MAXVALUE \
+                   CACHE 1 CACHE 1 CYCLE NO CYCLE AS SMALLINT OWNED BY NONE";
+    for statement in ["CREATE SEQUENCE s", "ALTER SEQUENCE s"] {
+        let sql = format!("{statement}{options}");
+        let parsed = pg().verified_stmt(&sql);
+        assert_eq!(parsed.to_string(), sql);
+        let (Statement::CreateSequence {
+            sequence_options, ..
+        }
+        | Statement::AlterSequence {
+            sequence_options, ..
+        }) = &parsed
+        else {
+            panic!("{sql}: {parsed:?}");
+        };
+        assert_eq!(sequence_options.len(), 19);
+        assert!(matches!(
+            sequence_options[0],
+            SequenceOptions::OwnedBy(Some(_))
+        ));
+        assert_eq!(
+            sequence_options[15..17],
+            [SequenceOptions::Cycle, SequenceOptions::NoCycle]
+        );
+        assert_eq!(sequence_options[18], SequenceOptions::OwnedBy(None));
+    }
+    for sql in [
+        "CREATE TABLE t (c INT GENERATED ALWAYS AS IDENTITY ( START 3 RESTART WITH 4 AS BIGINT OWNED BY NONE ))",
+        "CREATE TABLE t (c INT GENERATED ALWAYS AS IDENTITY ( SEQUENCE NAME s UNLOGGED CACHE 2 LOGGED ))",
+        "ALTER TABLE t ALTER COLUMN c SET START 1 SET START 2 RESTART SET CYCLE SET NO CYCLE",
+    ] {
+        pg().verified_stmt(sql);
+    }
+    for sql in [
+        "CREATE SEQUENCE s START",
+        "CREATE SEQUENCE s OWNED t.c",
+        "ALTER SEQUENCE s RESTART WITH",
+        "ALTER TABLE t ALTER COLUMN c SET START 1 INCREMENT 2",
+        "CREATE SEQUENCE s NOORDER",
+    ] {
+        assert!(pg().parse_sql_statements(sql).is_err(), "{sql}");
+    }
 }
 
 // =============================================================================

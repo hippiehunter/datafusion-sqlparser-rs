@@ -1783,14 +1783,8 @@ impl<'a> Tokenizer<'a> {
 
                     match chars.peek() {
                         Some('-') => {
-                            let next_after = chars.peek_nth(1);
-                            let is_comment =
-                                if self.features.requires_single_line_comment_whitespace {
-                                    next_after == Some(' ')
-                                } else {
-                                    // Don't treat --> as a comment (used in SQL/PGQ graph patterns)
-                                    next_after != Some('>')
-                                };
+                            let is_comment = !self.features.requires_single_line_comment_whitespace
+                                || chars.peek_nth(1) == Some(' ');
 
                             if is_comment {
                                 chars.next(); // consume second '-'

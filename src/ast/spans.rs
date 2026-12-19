@@ -31,7 +31,7 @@ use super::{
     CaseStatement, CloseCursor, ClusteredIndex, ColumnDef, ColumnOption, ColumnOptionDef,
     ConditionalStatementBlock, ConditionalStatements, ConflictTarget, ConnectBy,
     ConstraintCharacteristics, CopySource, CreateIndex, CreateTable, CreateTableOptions, Cte,
-    Delete, DoBody, DoStatement, DoUpdate, ExceptSelectItem, Expr, ExprWithAlias, Fetch,
+    Delete, DoStatement, DoUpdate, ExceptSelectItem, Expr, ExprWithAlias, Fetch,
     ForPortionOf, FromTable, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
     FunctionArgumentList, FunctionArguments, GroupByExpr, HavingBound, IfStatement,
     IlikeSelectItem, IndexColumn, Insert, Interpolate, InterpolateExpr, IterateStatement, Join,
@@ -335,7 +335,7 @@ impl Spanned for Statement {
             Statement::Open(open) => open.span(),
             Statement::Close { cursor } => match cursor {
                 CloseCursor::All => Span::empty(),
-                CloseCursor::Specific { name } => name.span,
+                CloseCursor::Specific { name } => name.span(),
             },
             Statement::Update(update) => update.span(),
             Statement::Delete(delete) => delete.span(),
@@ -583,13 +583,10 @@ impl Spanned for Statement {
             Statement::UNCache { uncache_token, .. } => uncache_token.0,
             Statement::CreateSequence {
                 create_token,
-                name,
-                owned_by,
-                ..
+                name, ..
             } => create_token
                 .0
-                .union(&name.span())
-                .union_opt(&owned_by.as_ref().map(|o| o.span())),
+                .union(&name.span()),
             Statement::CreateType {
                 create_token, name, ..
             } => create_token.0.union(&name.span()),
@@ -1017,27 +1014,21 @@ impl Spanned for SqlPsmQueryAssignment {
     }
 }
 
+/// The statement's own tokens: the body's string constant, not the block read
+/// from its value, whose spans are positions in that value.
 impl Spanned for DoStatement {
     fn span(&self) -> Span {
         let DoStatement {
             token,
             language,
-            body,
+            body_token,
+            body: _,
         } = self;
         union_spans(
             iter::once(token.0)
                 .chain(language.as_ref().map(|l| l.span()))
-                .chain(iter::once(body.span())),
+                .chain(iter::once(body_token.0)),
         )
-    }
-}
-
-impl Spanned for DoBody {
-    fn span(&self) -> Span {
-        match self {
-            DoBody::Block(block) => block.span(),
-            DoBody::RawBody(expr) => expr.span(),
-        }
     }
 }
 
@@ -1073,10 +1064,9 @@ impl Spanned for ColumnOption {
             ColumnOption::Srid(..) => Span::empty(),
             ColumnOption::Invisible => Span::empty(),
             ColumnOption::NotNullNoInherit => Span::empty(),
-            ColumnOption::NoInherit => Span::empty(),
             ColumnOption::Storage(_) => Span::empty(),
             ColumnOption::Compression(_) => Span::empty(),
-            ColumnOption::ConstraintAttribute(_) => Span::empty(),
+            ColumnOption::ConstraintAttribute(_, token) => token.0,
             ColumnOption::GenericOptions(_) => Span::empty(),
         }
     }
@@ -3430,7 +3420,7 @@ impl Spanned for Pragma {
 impl Spanned for PlSqlFetch {
     fn span(&self) -> Span {
         union_spans(
-            core::iter::once(self.cursor.span)
+            core::iter::once(self.cursor.span())
                 .chain(self.targets.iter().map(|target| target.span()))
                 .chain(self.limit.iter().map(|limit| limit.span())),
         )
@@ -3511,7 +3501,7 @@ impl Spanned for OpenStatement {
             scroll: _,
             open_for,
         } = self;
-        union_spans(iter::once(cursor_name.span).chain(open_for.iter().map(Spanned::span)))
+        union_spans(iter::once(cursor_name.span()).chain(open_for.iter().map(Spanned::span)))
     }
 }
 

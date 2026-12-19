@@ -14,16 +14,16 @@
 //! `VACUUM`, `ANALYZE`, `TABLE`, and the two-phase commit commands.
 
 #[cfg(not(feature = "std"))]
-use alloc::{format, string::ToString, vec, vec::Vec};
+use alloc::{format, string::{String, ToString}, vec, vec::Vec,
+};
 
 use super::{Parser, ParserError};
 use crate::{
     ast::{
-        Analyze, AttachedToken, ObjectName, PgRelationExpr, PreparedTransactionAction,
-        PreparedTransactionStatement, Statement, Table, VacuumOption, VacuumOptionName,
-        VacuumOptionValue, VacuumRelation, VacuumStatement, Value, ValueWithSpan,
+        Analyze, AttachedToken, Ident, ObjectName, PgRelationExpr, PreparedTransactionAction,
+        PreparedTransactionStatement, Statement, Table, UtilityOption, UtilityOptionArg, VacuumRelation, VacuumStatement, Value, ValueWithSpan,
     },
-    keywords::Keyword,
+    keywords::{Keyword, POSTGRES_RESERVED_KEYWORDS},
     tokenizer::BorrowedToken,
 };
 
@@ -82,84 +82,130 @@ impl Parser<'_> {
         self.parse_comma_separated(Parser::parse_vacuum_relation)
     }
 
-    /// Parse the parenthesized `( option [, ...] )` list of `VACUUM` or
-    /// `ANALYZE`.
-    fn parse_vacuum_options(&self) -> Result<Vec<VacuumOption>, ParserError> {
+    /// The parenthesized `( option [, ...] )` list of VACUUM, ANALYZE,
+    /// EXPLAIN, REINDEX, CLUSTER and WAIT FOR LSN, PostgreSQL's
+    /// `utility_option_list`.
+    pub fn parse_utility_options(&self) -> Result<Vec<UtilityOption>, ParserError> {
         self.expect_token(&BorrowedToken::LParen)?;
-        let options = self.parse_comma_separated(Parser::parse_vacuum_option)?;
+        let options = self.parse_comma_separated(|parser| {
+            let mut name = parser.parse_utility_option_name()?;
+            if name.quote_style.is_none() && name.value == "analyse" {
+                name.value = "analyze".to_string();
+            }
+            Ok(UtilityOption {
+                name,
+                arg: parser.parse_utility_option_arg()?,
+            })
+        })?;
         self.expect_token(&BorrowedToken::RParen)?;
         Ok(options)
     }
 
-    fn parse_vacuum_option(&self) -> Result<VacuumOption, ParserError> {
-        let ident = self.parse_identifier()?;
-        let name = match ident.quote_style {
-            Some(_) => VacuumOptionName::Other(ident),
-            None => match ident.value.to_ascii_uppercase().as_str() {
-                "FULL" => VacuumOptionName::Full,
-                "FREEZE" => VacuumOptionName::Freeze,
-                "VERBOSE" => VacuumOptionName::Verbose,
-                "ANALYZE" | "ANALYSE" => VacuumOptionName::Analyze,
-                "DISABLE_PAGE_SKIPPING" => VacuumOptionName::DisablePageSkipping,
-                "SKIP_LOCKED" => VacuumOptionName::SkipLocked,
-                "INDEX_CLEANUP" => VacuumOptionName::IndexCleanup,
-                "PROCESS_MAIN" => VacuumOptionName::ProcessMain,
-                "PROCESS_TOAST" => VacuumOptionName::ProcessToast,
-                "TRUNCATE" => VacuumOptionName::Truncate,
-                "PARALLEL" => VacuumOptionName::Parallel,
-                "BUFFER_USAGE_LIMIT" => VacuumOptionName::BufferUsageLimit,
-                "SKIP_DATABASE_STATS" => VacuumOptionName::SkipDatabaseStats,
-                "ONLY_DATABASE_STATS" => VacuumOptionName::OnlyDatabaseStats,
-                _ => VacuumOptionName::Other(ident),
-            },
-        };
-        Ok(VacuumOption {
-            name,
-            value: self.parse_vacuum_option_value()?,
-        })
+    /// COPY's parenthesized option list, PostgreSQL's
+    /// `copy_generic_opt_list`: its arguments are also `*`, `DEFAULT` and a
+    /// parenthesized list of words and string constants.
+    pub(super) fn parse_copy_options(&self) -> Result<Vec<UtilityOption>, ParserError> {
+        self.expect_token(&BorrowedToken::LParen)?;
+        let options = self.parse_comma_separated(|parser| {
+            let name = parser.parse_utility_option_name()?;
+            let arg = if parser.consume_token(&BorrowedToken::Mul) {
+                Some(UtilityOptionArg::Star)
+            } else if parser.consume_token(&BorrowedToken::LParen) {
+                let items = parser.parse_comma_separated(Parser::parse_word_or_string_arg)?;
+                parser.expect_token(&BorrowedToken::RParen)?;
+                Some(UtilityOptionArg::List(items))
+            } else if parser.peek_keyword(Keyword::DEFAULT) {
+                Some(UtilityOptionArg::Word(parser.parse_identifier()?))
+            } else {
+                parser.parse_utility_option_arg()?
+            };
+            Ok(UtilityOption { name, arg })
+        })?;
+        self.expect_token(&BorrowedToken::RParen)?;
+        Ok(options)
     }
 
-    fn parse_vacuum_option_value(&self) -> Result<Option<VacuumOptionValue>, ParserError> {
-        if matches!(
-            self.peek_token_ref().token,
-            BorrowedToken::Comma | BorrowedToken::RParen
-        ) {
-            return Ok(None);
+    /// A word naming an option, keywords included. The names are
+    /// PostgreSQL's own, so an unquoted one folds to lower case whatever the
+    /// dialect does with the names of objects.
+    fn parse_utility_option_name(&self) -> Result<Ident, ParserError> {
+        let next = self.peek_token_ref();
+        if !matches!(next.token, BorrowedToken::Word(_)) {
+            return self.expected_ref("an option name", next);
         }
-        if matches!(
-            self.peek_token_ref().token,
-            BorrowedToken::Number(_, _) | BorrowedToken::Minus | BorrowedToken::Plus
-        ) {
-            return Ok(Some(VacuumOptionValue::Number(
-                self.parse_signed_number_value()?.value,
-            )));
+        let mut name = self.parse_identifier()?;
+        if name.quote_style.is_none() {
+            name.value = name.value.to_ascii_lowercase();
         }
-        if matches!(
-            self.peek_token_ref().token,
-            BorrowedToken::SingleQuotedString(_)
-        ) {
-            return Ok(Some(VacuumOptionValue::StringLiteral(
-                self.parse_value()?.value,
-            )));
-        }
-        let word = self.parse_identifier()?;
-        if word.quote_style.is_none() {
-            match word.value.to_ascii_uppercase().as_str() {
-                "TRUE" => return Ok(Some(VacuumOptionValue::Boolean(true))),
-                "FALSE" => return Ok(Some(VacuumOptionValue::Boolean(false))),
-                _ => {}
+        Ok(name)
+    }
+
+    /// The optional argument of a utility option: a word, a string constant
+    /// or a signed number; `None` before the `,` or `)` that ends the option.
+    fn parse_utility_option_arg(&self) -> Result<Option<UtilityOptionArg>, ParserError> {
+        match self.peek_token_ref().token {
+            BorrowedToken::Comma | BorrowedToken::RParen => Ok(None),
+            BorrowedToken::Number(..) | BorrowedToken::Minus | BorrowedToken::Plus => {
+                let sign = if self.consume_token(&BorrowedToken::Minus) {
+                    "-"
+                } else {
+                    let _ = self.consume_token(&BorrowedToken::Plus);
+                    ""
+                };
+                let next = self.next_token();
+                match &next.token {
+                    BorrowedToken::Number(number, _) => {
+                        Ok(Some(UtilityOptionArg::Number(format!("{sign}{number}"))))
+                    }
+                    _ => self.expected("a number", next),
+                }
             }
+            _ => self.parse_word_or_string_arg().map(Some),
         }
-        Ok(Some(VacuumOptionValue::Word(word)))
     }
 
-    /// The value of the named option, read as a boolean; `None` when the
-    /// option was not given.
-    fn vacuum_option_flag(options: &[VacuumOption], name: &VacuumOptionName) -> bool {
-        options
-            .iter()
-            .rfind(|option| &option.name == name)
-            .is_some_and(VacuumOption::is_enabled)
+    /// PostgreSQL's `opt_boolean_or_string`: `TRUE`, `FALSE`, `ON`, any word
+    /// that is not reserved, or a string constant.
+    fn parse_word_or_string_arg(&self) -> Result<UtilityOptionArg, ParserError> {
+        if let Some(text) = self.maybe_parse_string_constant() {
+            return Ok(UtilityOptionArg::String(text));
+        }
+        let next = self.peek_token_ref();
+        match &next.token {
+            BorrowedToken::Word(word)
+                if matches!(word.keyword, Keyword::TRUE | Keyword::FALSE | Keyword::ON)
+                    || !POSTGRES_RESERVED_KEYWORDS.contains(&word.keyword) =>
+            {
+                Ok(UtilityOptionArg::Word(self.parse_identifier()?))
+            }
+            _ => self.expected_ref("a word, a string constant or a number", next),
+        }
+    }
+
+    /// The text of the string constant that is next, PostgreSQL's `Sconst`,
+    /// in any of its spellings: `'a'`, `E'a'`, `U&'a'` (with or without
+    /// `UESCAPE`), `$$a$$`, and `"a"` in a dialect whose strings are written
+    /// so. `None`, consuming nothing, when no string constant is next.
+    pub(super) fn maybe_parse_string_constant(&self) -> Option<String> {
+        let text = match &self.peek_token_ref().token {
+            BorrowedToken::SingleQuotedString(text) => text.to_string(),
+            BorrowedToken::DoubleQuotedString(text)
+            | BorrowedToken::EscapedStringLiteral(text)
+            | BorrowedToken::UnicodeStringLiteral(text) => text.clone(),
+            BorrowedToken::DollarQuotedString(text) => text.value.clone(),
+                _ => return None,
+        };
+        self.advance_token();
+        Some(text)
+    }
+
+    /// A string constant ([`Parser::maybe_parse_string_constant`]); anything
+    /// else, a bare word included, is a syntax error.
+    pub(super) fn parse_string_constant(&self) -> Result<String, ParserError> {
+        match self.maybe_parse_string_constant() {
+            Some(text) => Ok(text),
+            None => self.expected("a string constant", self.peek_token()),
+        }
     }
 
     /// Parse a `VACUUM` statement in either the bare keyword spelling or the
@@ -180,11 +226,8 @@ impl Parser<'_> {
         let options;
         let (full, freeze, verbose, analyze);
         if matches!(self.peek_token_ref().token, BorrowedToken::LParen) {
-            options = self.parse_vacuum_options()?;
-            full = Self::vacuum_option_flag(&options, &VacuumOptionName::Full);
-            freeze = Self::vacuum_option_flag(&options, &VacuumOptionName::Freeze);
-            verbose = Self::vacuum_option_flag(&options, &VacuumOptionName::Verbose);
-            analyze = Self::vacuum_option_flag(&options, &VacuumOptionName::Analyze);
+            options = self.parse_utility_options()?;
+            (full, freeze, verbose, analyze) = (false, false, false, false);
         } else {
             options = vec![];
             full = self.parse_keyword(Keyword::FULL);
@@ -243,8 +286,7 @@ impl Parser<'_> {
             self.parse_object_name(false)?
         } else {
             if matches!(self.peek_token_ref().token, BorrowedToken::LParen) {
-                options = self.parse_vacuum_options()?;
-                verbose = Self::vacuum_option_flag(&options, &VacuumOptionName::Verbose);
+                options = self.parse_utility_options()?;
             } else {
                 verbose = self.parse_keyword(Keyword::VERBOSE);
             }
@@ -390,14 +432,7 @@ impl Parser<'_> {
         token: AttachedToken,
         action: PreparedTransactionAction,
     ) -> Result<Statement, ParserError> {
-        let next_token = self.next_token();
-        let gid = match next_token.token {
-            BorrowedToken::SingleQuotedString(gid) => gid.into_owned(),
-            BorrowedToken::EscapedStringLiteral(gid)
-            | BorrowedToken::UnicodeStringLiteral(gid) => gid,
-            BorrowedToken::DollarQuotedString(gid) => gid.value,
-            _ => return self.expected("a string constant", next_token),
-        };
+        let gid = self.parse_string_constant()?;
         Ok(PreparedTransactionStatement { token, action, gid }.into())
     }
 }

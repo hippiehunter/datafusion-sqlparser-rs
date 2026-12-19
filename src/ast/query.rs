@@ -2555,8 +2555,7 @@ pub struct EdgePattern {
     pub direction: EdgeDirection,
     /// Optional quantifier for path patterns
     pub quantifier: Option<RepetitionQuantifier>,
-    /// Whether this edge was parsed without brackets (-->  vs -[]->)
-    /// When true, display as --> instead of -[]->
+    /// Whether the edge is written without brackets: `->` rather than `-[]->`.
     pub anonymous: bool,
 }
 
@@ -2568,15 +2567,9 @@ impl fmt::Display for EdgePattern {
             _ => {}
         }
 
-        // Use the anonymous field to determine whether to use brackets or not
-        // anonymous=true: --> (no brackets)
-        // anonymous=false: -[]-> (with brackets, even if empty)
-        if self.anonymous {
-            // Anonymous edge: use -- syntax without brackets
-            write!(f, "--")?;
-        } else {
-            // Edge with details: use -[...] syntax
-            write!(f, "-[")?;
+        write!(f, "-")?;
+        if !self.anonymous {
+            write!(f, "[")?;
 
             if let Some(var) = &self.variable {
                 write!(f, "{var}")?;
@@ -2598,17 +2591,6 @@ impl fmt::Display for EdgePattern {
                 }
                 write!(f, "}}")?;
             }
-            // Quantifier comes BEFORE WHERE clause: [e* WHERE ...]
-            if let Some(quantifier) = &self.quantifier {
-                // For Range and AtMost quantifiers, use *n..m syntax (star-range form)
-                // Other quantifiers (*, +, ?, {n}, {n,}) use their default Display
-                match quantifier {
-                    RepetitionQuantifier::Range(0, m) => write!(f, "*..{m}")?, // *..5 means 0 to 5
-                    RepetitionQuantifier::Range(n, m) => write!(f, "*{n}..{m}")?,
-                    RepetitionQuantifier::AtMost(m) => write!(f, "*..{m}")?,
-                    _ => write!(f, "{quantifier}")?,
-                }
-            }
             if let Some(where_clause) = &self.where_clause {
                 write!(f, " WHERE {where_clause}")?;
             }
@@ -2622,6 +2604,9 @@ impl fmt::Display for EdgePattern {
             _ => {}
         }
 
+        if let Some(quantifier) = &self.quantifier {
+            write!(f, "{quantifier}")?;
+        }
         Ok(())
     }
 }
@@ -2667,8 +2652,15 @@ impl fmt::Display for GraphPatternExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             GraphPatternExpr::Chain(elements) => {
-                for elem in elements {
-                    write!(f, "{elem}")?;
+                let mut after_edge = false;
+                for element in elements {
+                    let is_edge = matches!(element, GraphPatternElement::Edge(_));
+                    // `-` before another edge's `-` would start a comment.
+                    if after_edge && is_edge {
+                        write!(f, " ")?;
+                    }
+                    write!(f, "{element}")?;
+                    after_edge = is_edge;
                 }
                 Ok(())
             }
@@ -2686,7 +2678,12 @@ impl fmt::Display for GraphPatternExpr {
                 pattern,
                 quantifier,
             } => {
-                write!(f, "({pattern})")?;
+                // An alternation writes its own parentheses.
+                if matches!(pattern.as_ref(), GraphPatternExpr::Alternation(_)) {
+                    write!(f, "{pattern}")?;
+                } else {
+                    write!(f, "({pattern})")?;
+                }
                 if let Some(q) = quantifier {
                     write!(f, "{q}")?;
                 }

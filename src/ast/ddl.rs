@@ -2177,17 +2177,15 @@ pub enum ColumnOption {
     /// PostgreSQL `NOT NULL NO INHERIT`. Plain `NOT NULL` stays
     /// [`ColumnOption::NotNull`].
     NotNullNoInherit,
-    /// PostgreSQL `CHECK (<expr>) NO INHERIT` on a column definition, and the
-    /// `NO INHERIT` of a domain's `NOT NULL`/`CHECK`.
-    NoInherit,
     /// PostgreSQL column-definition storage clause: `<col> <type> STORAGE PLAIN`.
     Storage(UserDefinedTypeStorage),
     /// PostgreSQL column-definition compression clause:
     /// `<col> <type> COMPRESSION <method>`.
     Compression(ColumnCompression),
-    /// A constraint attribute written as its own qualifier, which PostgreSQL
-    /// attaches to the preceding constraint: `b int CHECK (b > 0) NOT ENFORCED`.
-    ConstraintAttribute(ConstraintAttribute),
+    /// A constraint attribute written as its own qualifier, which belongs to
+    /// the preceding constraint: `b int CHECK (b > 0) NOT ENFORCED`. The token
+    /// is the attribute's first, where a misplaced or repeated one is reported.
+    ConstraintAttribute(ConstraintAttribute, AttachedToken),
     /// PostgreSQL foreign-table column options: `OPTIONS (column_name 'a1')`.
     GenericOptions(Vec<SqlMedOptionAction>),
 }
@@ -2237,6 +2235,9 @@ impl fmt::Display for ColumnOption {
             ColumnOption::DefaultOnNull(on_null) => write!(f, "{on_null}"),
             PrimaryKey(constraint) => {
                 write!(f, "PRIMARY KEY")?;
+                if let Some(details) = &constraint.index_details {
+                    details.fmt_tail(f)?;
+                }
                 if let Some(characteristics) = &constraint.characteristics {
                     write!(f, " {characteristics}")?;
                 }
@@ -2246,6 +2247,9 @@ impl fmt::Display for ColumnOption {
                 write!(f, "UNIQUE")?;
                 // Output NULLS DISTINCT (SQL:2023 standard position for inline constraints)
                 write!(f, "{}", constraint.nulls_distinct)?;
+                if let Some(details) = &constraint.index_details {
+                    details.fmt_tail(f)?;
+                }
                 if let Some(characteristics) = &constraint.characteristics {
                     write!(f, " {characteristics}")?;
                 }
@@ -2352,10 +2356,9 @@ impl fmt::Display for ColumnOption {
                 write!(f, "INVISIBLE")
             }
             NotNullNoInherit => write!(f, "NOT NULL NO INHERIT"),
-            NoInherit => write!(f, "NO INHERIT"),
             Storage(storage) => write!(f, "STORAGE {storage}"),
             Compression(compression) => write!(f, "COMPRESSION {compression}"),
-            ConstraintAttribute(attribute) => write!(f, "{attribute}"),
+            ConstraintAttribute(attribute, _) => write!(f, "{attribute}"),
             GenericOptions(options) => {
                 write!(f, "OPTIONS ({})", display_comma_separated(options))
             }
@@ -2435,10 +2438,10 @@ pub(crate) fn display_option_spaced<T: fmt::Display>(option: &Option<T>) -> impl
 
 /// `<constraint_characteristics> = [ DEFERRABLE | NOT DEFERRABLE ] [ INITIALLY DEFERRED | INITIALLY IMMEDIATE ] [ ENFORCED | NOT ENFORCED ] [ NOT VALID ] [ NO INHERIT ]`
 ///
-/// Used in UNIQUE and foreign key constraints. The individual settings may occur in any order.
-/// PostgreSQL's grammar accepts `NOT VALID` and `NO INHERIT` after a PRIMARY
-/// KEY, UNIQUE or EXCLUDE constraint and then refuses them, so the parser
-/// keeps them on those constraints for the refusal to name.
+/// The individual settings may occur in any order. PostgreSQL's grammar reads
+/// every one of them after any table constraint and then refuses those the
+/// constraint cannot have (`CHECK constraints cannot be marked DEFERRABLE`), so
+/// the parser keeps them for the refusal to name.
 #[derive(Debug, Copy, Clone, PartialEq, PartialOrd, Default, Eq, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
@@ -2466,6 +2469,11 @@ pub enum DeferrableInitial {
 }
 
 impl ConstraintCharacteristics {
+    /// `None` when no attribute is written.
+    pub fn into_option(self) -> Option<Self> {
+        (self != Self::default()).then_some(self)
+    }
+
     fn deferrable_text(&self) -> Option<&'static str> {
         self.deferrable.map(|deferrable| {
             if deferrable {
@@ -3842,9 +3850,7 @@ impl fmt::Display for CreateFunction {
             // exception handlers, is written dollar-quoted: only a string body
             // is parsed as a PL/pgSQL block, and the unquoted `AS BEGIN...END`
             // form has no syntax for those parts.
-            let is_plpgsql = self.language.as_ref().is_some_and(|l| {
-                l.value.eq_ignore_ascii_case("plpgsql") || l.value.eq_ignore_ascii_case("pgsql")
-            });
+            let is_plpgsql = self.language.as_ref().is_some_and(|language| language.value.eq_ignore_ascii_case("plpgsql"));
             let needs_dollar_quoting = is_plpgsql
                 || !bes.declarations.is_empty()
                 || bes.label.is_some()
@@ -4319,6 +4325,8 @@ pub struct CreateView {
     /// method.
     pub access_method: Option<Ident>,
     pub options: CreateTableOptions,
+    /// PostgreSQL `TABLESPACE name` of a materialized view.
+    pub tablespace: Option<Ident>,
     /// MySQL: Optional parameters for the view algorithm, definer, and security context
     pub params: Option<CreateViewParams>,
     /// `WITH DATA` (default) or `WITH NO DATA` after the AS query.
@@ -4552,6 +4560,9 @@ impl fmt::Display for CreateView {
         }
         if matches!(self.options, CreateTableOptions::Options(_)) {
             write!(f, " {}", self.options)?;
+        }
+        if let Some(tablespace) = &self.tablespace {
+            write!(f, " TABLESPACE {tablespace}")?;
         }
         if let Some(collation) = self
             .oracle

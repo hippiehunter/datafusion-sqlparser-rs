@@ -140,13 +140,19 @@ impl Parser<'_> {
         }
         if self.parse_keywords(&[Keyword::ALTER, Keyword::CONSTRAINT]) {
             let name = self.parse_identifier()?;
-            let characteristics = self.parse_constraint_characteristics()?;
-            let inheritability = if self.parse_keywords(&[Keyword::NO, Keyword::INHERIT]) {
-                Some(ConstraintInheritability::NoInherit)
-            } else if self.parse_keyword(Keyword::INHERIT) {
-                Some(ConstraintInheritability::Inherit)
+            // `INHERIT` is an action of its own; `NO INHERIT` is an attribute
+            // among the others.
+            let (characteristics, inheritability) = if self.parse_keyword(Keyword::INHERIT) {
+                (None, Some(ConstraintInheritability::Inherit))
             } else {
-                None
+                let mut written = self
+                    .parse_table_constraint_attributes()?
+                    .unwrap_or_default();
+                let no_inherit = core::mem::take(&mut written.no_inherit);
+                (
+                    written.into_option(),
+                    no_inherit.then_some(ConstraintInheritability::NoInherit),
+                )
             };
             return Ok(Some(AlterTableOperation::AlterConstraint(
                 AlterConstraint {
@@ -297,11 +303,9 @@ impl Parser<'_> {
 
     fn parse_set_sequence_option(&self) -> Result<SequenceOptions, ParserError> {
         self.expect_keyword(Keyword::SET)?;
-        let mut options = self.parse_create_sequence_options()?;
-        if options.len() == 1 {
-            Ok(options.remove(0))
-        } else {
-            self.expected("a single sequence option after SET", self.peek_token())
+        match self.parse_sequence_option()? {
+            Some(option) => Ok(option),
+            None => self.expected("a sequence option after SET", self.peek_token()),
         }
     }
 
@@ -462,9 +466,16 @@ impl Parser<'_> {
                 self.parse_generic_options()?,
             )));
         }
-        if self.parse_keywords(&[Keyword::NO, Keyword::INHERIT]) {
-            return Ok(Some(ColumnOption::NoInherit));
-        }
+        self.parse_column_constraint_attribute()
+    }
+
+    /// Parses one constraint attribute written as its own qualifier in a
+    /// column definition. Oracle has the deferrability attributes only.
+    pub(super) fn parse_column_constraint_attribute(
+        &self,
+    ) -> Result<Option<ColumnOption>, ParserError> {
+        let token = AttachedToken::from(self.peek_token_ref());
+        let enforcement = self.dialect.is::<PostgreSqlDialect>();
         let attribute = if self.parse_keywords(&[Keyword::NOT, Keyword::DEFERRABLE]) {
             ConstraintAttribute::NotDeferrable
         } else if self.parse_keyword(Keyword::DEFERRABLE) {
@@ -473,14 +484,14 @@ impl Parser<'_> {
             ConstraintAttribute::InitiallyDeferred
         } else if self.parse_keywords(&[Keyword::INITIALLY, Keyword::IMMEDIATE]) {
             ConstraintAttribute::InitiallyImmediate
-        } else if self.parse_keywords(&[Keyword::NOT, Keyword::ENFORCED]) {
+        } else if enforcement && self.parse_keywords(&[Keyword::NOT, Keyword::ENFORCED]) {
             ConstraintAttribute::NotEnforced
-        } else if self.parse_keyword(Keyword::ENFORCED) {
+        } else if enforcement && self.parse_keyword(Keyword::ENFORCED) {
             ConstraintAttribute::Enforced
         } else {
             return Ok(None);
         };
-        Ok(Some(ColumnOption::ConstraintAttribute(attribute)))
+        Ok(Some(ColumnOption::ConstraintAttribute(attribute, token)))
     }
 
     /// Parses the `INCLUDE (...)`, `WITH (...)` and `USING INDEX TABLESPACE ...`
@@ -488,12 +499,24 @@ impl Parser<'_> {
     pub(super) fn parse_index_constraint_details(
         &self,
     ) -> Result<IndexConstraintDetails, ParserError> {
-        let mut details = IndexConstraintDetails::default();
-        if self.parse_keyword(Keyword::INCLUDE) {
+        let include = if self.parse_keyword(Keyword::INCLUDE) {
             self.expect_token(&BorrowedToken::LParen)?;
-            details.include = self.parse_comma_separated(Parser::parse_identifier)?;
+            let columns = self.parse_comma_separated(Parser::parse_identifier)?;
             self.expect_token(&BorrowedToken::RParen)?;
-        }
+            columns
+        } else {
+            Vec::new()
+        };
+        Ok(IndexConstraintDetails {
+            include,
+            ..self.parse_column_key_details()?
+        })
+    }
+
+    /// Parses the `WITH (...)` and `USING INDEX TABLESPACE ...` tail of a key
+    /// written on a column, which has no `INCLUDE` list.
+    pub(super) fn parse_column_key_details(&self) -> Result<IndexConstraintDetails, ParserError> {
+        let mut details = IndexConstraintDetails::default();
         if self.peek_keyword(Keyword::WITH) && self.peek_nth_token(1).token == BorrowedToken::LParen
         {
             self.expect_keyword(Keyword::WITH)?;
@@ -529,17 +552,15 @@ impl Parser<'_> {
         }
     }
 
-    /// Parses a table-level `NOT NULL <column> [ NO INHERIT ]` constraint.
+    /// Parses a table-level `NOT NULL <column> [ <attributes> ]` constraint.
     pub(super) fn parse_not_null_table_constraint(
         &self,
         name: Option<Ident>,
     ) -> Result<TableConstraint, ParserError> {
-        let column = self.parse_identifier()?;
-        let no_inherit = self.parse_keywords(&[Keyword::NO, Keyword::INHERIT]);
         Ok(NotNullConstraint {
             name,
-            column,
-            no_inherit,
+            column: self.parse_identifier()?,
+            characteristics: self.parse_table_constraint_attributes()?,
         }
         .into())
     }
@@ -799,12 +820,7 @@ impl Parser<'_> {
                 }
                 break;
             };
-            let no_inherit = self.parse_keywords(&[Keyword::NO, Keyword::INHERIT]);
-            constraints.push(DomainConstraint {
-                name,
-                option,
-                no_inherit,
-            });
+            constraints.push(DomainConstraint { name, option });
         }
         Ok(constraints)
     }

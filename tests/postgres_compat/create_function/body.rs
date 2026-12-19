@@ -20,7 +20,10 @@
 //! Reference: <https://www.postgresql.org/docs/current/sql-createfunction.html>
 
 use crate::postgres_compat::common::*;
-use sqlparser::ast::{CreateFunctionBody, DoBody, ProcedureBody, Statement};
+use sqlparser::ast::{CreateFunctionBody, DoBody, ProcedureBody, Spanned, Statement};
+use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::parser::{Parser, ParserOptions};
+use sqlparser::tokenizer::{Location, Span};
 
 /// A PL/pgSQL body with comments, mixed case, `PERFORM` and a reversed
 /// stepped integer loop.
@@ -96,6 +99,178 @@ fn string_body_source_is_verbatim() {
         panic!("expected a PL/pgSQL DO body");
     };
     assert_eq!(body.source, "\nBEGIN\n  /* b */ PERFORM 1; -- c\nEND\n");
+}
+
+/// Only `DO` has a default language. A string body whose statement names no
+/// language, or another one, stays the string it is, whatever it contains.
+#[test]
+fn a_string_body_is_a_block_only_in_plpgsql() {
+    for language in [
+        "",
+        " LANGUAGE c",
+        " LANGUAGE nosuch",
+        " LANGUAGE \"PLPGSQL\"",
+    ] {
+        for source in ["BEGIN NULL; END", "not a block"] {
+            let sql = format!("CREATE FUNCTION f() RETURNS INT{language} AS $${source}$$");
+            let statement = verified_pg_stmt(&sql);
+            assert_eq!(statement.to_string(), sql);
+            assert!(
+                matches!(
+                    &extract_create_function(&statement).function_body,
+                    Some(CreateFunctionBody::AsBeforeOptions(_))
+                ),
+                "{sql}"
+            );
+
+            let sql = format!("CREATE PROCEDURE p(){language} AS $${source}$$");
+            let statement = verified_pg_stmt(&sql);
+            assert_eq!(statement.to_string(), sql);
+            let Statement::CreateProcedure { body, .. } = &statement else {
+                panic!("expected CREATE PROCEDURE: {sql}");
+            };
+            assert_eq!(body, &ProcedureBody::Source(source.to_string()), "{sql}");
+            assert!(body.statements().is_empty());
+        }
+    }
+    for sql in [
+        "CREATE FUNCTION f() RETURNS INT AS $$not a block$$ LANGUAGE plpgsql",
+        "CREATE PROCEDURE p() AS $$not a block$$ LANGUAGE PLpgSQL",
+        "DO $$not a block$$",
+    ] {
+        assert!(try_parse_pg(sql).is_err(), "{sql}");
+    }
+}
+
+/// A caller that knows a routine's language from elsewhere reads the string
+/// body itself: with the option the parser leaves it a string under every
+/// LANGUAGE clause, and `parse_pl_block` gives the block the statement with
+/// `LANGUAGE plpgsql` holds.
+#[test]
+fn a_string_body_can_be_left_for_the_caller_to_read() {
+    let parse = |sql: &str| -> Statement {
+        let mut statements = Parser::new(&PostgreSqlDialect {})
+            .with_options(ParserOptions::new().with_string_routine_bodies(true))
+            .try_with_sql(sql)
+            .unwrap()
+            .parse_statements()
+            .unwrap();
+        assert_eq!(statements.len(), 1, "{sql}");
+        statements.remove(0)
+    };
+    for language in ["", " LANGUAGE plpgsql", " LANGUAGE sql"] {
+        let sql = format!("CREATE FUNCTION f() RETURNS INT{language} AS $$not a block$$");
+        let statement = parse(&sql);
+        assert_eq!(statement.to_string(), sql);
+        assert!(
+            matches!(
+                &extract_create_function(&statement).function_body,
+                Some(CreateFunctionBody::AsBeforeOptions(_))
+            ),
+            "{sql}"
+        );
+        let sql = format!("CREATE PROCEDURE p(){language} AS $$not a block$$");
+        let statement = parse(&sql);
+        assert_eq!(statement.to_string(), sql);
+        let Statement::CreateProcedure { body, .. } = &statement else {
+            panic!("expected CREATE PROCEDURE: {sql}");
+        };
+        assert_eq!(body, &ProcedureBody::Source("not a block".to_string()));
+    }
+
+    let read = Parser::new(&PostgreSqlDialect {})
+        .parse_pl_block(PL_SOURCE.to_string())
+        .unwrap();
+    let declared = verified_pg_stmt(&format!(
+        "CREATE FUNCTION f(n INT) RETURNS INT LANGUAGE plpgsql AS $${PL_SOURCE}$$"
+    ));
+    assert_eq!(
+        extract_create_function(&declared).function_body,
+        Some(CreateFunctionBody::PlBlock(read))
+    );
+}
+
+/// PL/pgSQL has its own COMMIT, ROLLBACK and BEGIN, and one block is a whole
+/// body. Each refused word is the one PostgreSQL 18 names. `ROLLBACK TO` is
+/// Gantry's extension.
+#[test]
+fn a_plpgsql_body_has_its_own_transaction_commands() {
+    for accepted in [
+        "COMMIT",
+        "COMMIT AND CHAIN",
+        "COMMIT AND NO CHAIN",
+        "ROLLBACK",
+        "ROLLBACK AND CHAIN",
+        "SAVEPOINT s",
+        "ROLLBACK TO s",
+        "ROLLBACK TO SAVEPOINT s",
+        "RELEASE s",
+        "BEGIN NULL; END",
+        "BEGIN END",
+        "IF true THEN COMMIT AND CHAIN; END IF",
+    ] {
+        for body in [
+            format!("DO $$BEGIN {accepted}; END$$"),
+            format!("CREATE PROCEDURE p() LANGUAGE plpgsql AS $$BEGIN {accepted}; END;$$"),
+        ] {
+            assert_eq!(verified_pg_stmt(&body).to_string(), body);
+        }
+    }
+    for (body, column) in [
+        ("BEGIN BEGIN; END; END", 12),
+        ("BEGIN COMMIT WORK; END", 14),
+        ("BEGIN COMMIT TRANSACTION; END", 14),
+        ("BEGIN COMMIT PREPARED 'x'; END", 14),
+        ("BEGIN ROLLBACK WORK; END", 16),
+        ("BEGIN ROLLBACK PREPARED 'x'; END", 16),
+        ("BEGIN ROLLBACK AND CHAIN TO s; END", 26),
+        ("BEGIN NULL; END; END;", 18),
+        ("BEGIN NULL; END; ;", 18),
+        ("BEGIN NULL; END; SELECT 1", 18),
+    ] {
+        for sql in [
+            format!("DO $${body}$$"),
+            format!("CREATE FUNCTION f() RETURNS VOID LANGUAGE plpgsql AS $${body}$$"),
+        ] {
+            let error = try_parse_pg(&sql).expect_err(&sql);
+            assert_eq!(
+                error.location(),
+                Some(Location::new(1, column)),
+                "{sql}: {error}"
+            );
+        }
+    }
+    // The top level keeps the words.
+    for sql in [
+        "COMMIT WORK",
+        "ROLLBACK TRANSACTION TO SAVEPOINT s",
+        "BEGIN",
+    ] {
+        assert!(try_parse_pg(sql).is_ok(), "{sql}");
+    }
+}
+
+/// A `DO` statement's span is in the statement's own text: it covers the
+/// body's string constant, not the positions inside the constant's value.
+#[test]
+fn do_statement_span_covers_its_own_tokens() {
+    for sql in [
+        "DO $$BEGIN\n  NULL;\nEND$$",
+        "DO LANGUAGE plpgsql 'BEGIN NULL; END'",
+        "DO 'BEGIN NULL; END' LANGUAGE plpgsql",
+        "DO LANGUAGE sql $$SELECT 1$$",
+    ] {
+        let line_start = sql.rfind('\n').map_or(0, |newline| newline + 1);
+        let end = Location::new(
+            1 + sql.matches('\n').count() as u64,
+            (sql.len() - line_start) as u64 + 1,
+        );
+        assert_eq!(
+            verified_pg_stmt(sql).span(),
+            Span::new(Location::new(1, 1), end),
+            "{sql}"
+        );
+    }
 }
 
 #[test]

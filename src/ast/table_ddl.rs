@@ -235,14 +235,16 @@ impl IndexConstraintDetails {
 }
 
 /// A PostgreSQL 18 table-level `NOT NULL` constraint:
-/// `[ CONSTRAINT <name> ] NOT NULL <column> [ NO INHERIT ]`.
+/// `[ CONSTRAINT <name> ] NOT NULL <column> [ <attributes> ]`.
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub struct NotNullConstraint {
     pub name: Option<Ident>,
     pub column: Ident,
-    pub no_inherit: bool,
+    /// The attributes written after the column. `ALTER TABLE ... ADD` records
+    /// a `NOT VALID` on the operation instead.
+    pub characteristics: Option<ConstraintCharacteristics>,
 }
 
 impl fmt::Display for NotNullConstraint {
@@ -251,8 +253,8 @@ impl fmt::Display for NotNullConstraint {
             write!(f, "CONSTRAINT {name} ")?;
         }
         write!(f, "NOT NULL {}", self.column)?;
-        if self.no_inherit {
-            f.write_str(" NO INHERIT")?;
+        if let Some(characteristics) = &self.characteristics {
+            write!(f, " {characteristics}")?;
         }
         Ok(())
     }
@@ -365,8 +367,6 @@ impl fmt::Display for CreateTableAsExecute {
 pub struct DomainConstraint {
     pub name: Option<Ident>,
     pub option: ColumnOption,
-    /// `NO INHERIT` written after `NOT NULL` or `CHECK (...)`.
-    pub no_inherit: bool,
 }
 
 impl fmt::Display for DomainConstraint {
@@ -374,11 +374,7 @@ impl fmt::Display for DomainConstraint {
         if let Some(name) = &self.name {
             write!(f, "CONSTRAINT {name} ")?;
         }
-        write!(f, "{}", self.option)?;
-        if self.no_inherit {
-            f.write_str(" NO INHERIT")?;
-        }
-        Ok(())
+        write!(f, "{}", self.option)
     }
 }
 

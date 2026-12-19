@@ -50,7 +50,7 @@ fn test_create_procedure_multiple_commits() {
     // https://www.postgresql.org/docs/current/sql-createprocedure.html
     // Procedures can execute multiple COMMITs
     pg_test!(
-        r#"CREATE PROCEDURE multi_commit() AS $$
+        r#"CREATE PROCEDURE multi_commit() LANGUAGE plpgsql AS $$
 BEGIN
     INSERT INTO tbl VALUES (1);
     COMMIT;
@@ -119,7 +119,7 @@ fn test_create_procedure_conditional_rollback() {
     // https://www.postgresql.org/docs/current/sql-createprocedure.html
     // Typical pattern: conditional rollback based on error handling
     pg_test!(
-        r#"CREATE PROCEDURE conditional_rollback(x INTEGER) AS $$
+        r#"CREATE PROCEDURE conditional_rollback(x INTEGER) LANGUAGE plpgsql AS $$
 BEGIN
     INSERT INTO tbl VALUES (x);
     IF x < 0 THEN
@@ -174,7 +174,7 @@ fn test_create_procedure_exception_with_rollback() {
     // https://www.postgresql.org/docs/current/sql-createprocedure.html
     // Procedures can use EXCEPTION blocks with transaction control
     pg_test!(
-        r#"CREATE PROCEDURE exception_rollback() AS $$
+        r#"CREATE PROCEDURE exception_rollback() LANGUAGE plpgsql AS $$
 BEGIN
     BEGIN
         INSERT INTO tbl VALUES (1);
@@ -202,7 +202,7 @@ fn test_create_procedure_savepoint() {
     // https://www.postgresql.org/docs/current/sql-createprocedure.html
     // Procedures can create SAVEPOINTs for partial rollback
     pg_test!(
-        r#"CREATE PROCEDURE with_savepoint() AS $$
+        r#"CREATE PROCEDURE with_savepoint() LANGUAGE plpgsql AS $$
 BEGIN
     INSERT INTO tbl VALUES (1);
     SAVEPOINT sp1;
@@ -224,7 +224,7 @@ fn test_create_procedure_release_savepoint() {
     // https://www.postgresql.org/docs/current/sql-createprocedure.html
     // RELEASE SAVEPOINT destroys a savepoint
     pg_test!(
-        r#"CREATE PROCEDURE release_savepoint() AS $$
+        r#"CREATE PROCEDURE release_savepoint() LANGUAGE plpgsql AS $$
 BEGIN
     SAVEPOINT sp1;
     INSERT INTO tbl VALUES (1);
@@ -245,7 +245,7 @@ fn test_create_procedure_multiple_savepoints() {
     // https://www.postgresql.org/docs/current/sql-createprocedure.html
     // Procedures can have multiple nested savepoints
     pg_test!(
-        r#"CREATE PROCEDURE nested_savepoints() AS $$
+        r#"CREATE PROCEDURE nested_savepoints() LANGUAGE plpgsql AS $$
 BEGIN
     INSERT INTO tbl VALUES (1);
     SAVEPOINT sp1;
@@ -274,7 +274,7 @@ fn test_create_procedure_commit_in_loop() {
     // https://www.postgresql.org/docs/current/sql-createprocedure.html
     // Common pattern: COMMIT in a loop for batch processing
     pg_test!(
-        r#"CREATE PROCEDURE batch_insert(n INTEGER) AS $$
+        r#"CREATE PROCEDURE batch_insert(n INTEGER) LANGUAGE plpgsql AS $$
 DECLARE
     i INTEGER;
 BEGIN
@@ -300,7 +300,7 @@ fn test_create_procedure_rollback_in_loop() {
     // https://www.postgresql.org/docs/current/sql-createprocedure.html
     // Pattern: try/rollback in a loop
     pg_test!(
-        r#"CREATE PROCEDURE try_insert(vals INTEGER[]) AS $$
+        r#"CREATE PROCEDURE try_insert(vals INTEGER[]) LANGUAGE plpgsql AS $$
 DECLARE
     v INTEGER;
 BEGIN
@@ -332,7 +332,7 @@ fn test_create_procedure_commit_in_subtransaction_invalid() {
     // COMMIT is not allowed in a subtransaction (EXCEPTION block creates one)
     // This should parse but would fail at runtime
     pg_test!(
-        r#"CREATE PROCEDURE invalid_commit() AS $$
+        r#"CREATE PROCEDURE invalid_commit() LANGUAGE plpgsql AS $$
 BEGIN
     BEGIN
         INSERT INTO tbl VALUES (1);
@@ -359,7 +359,7 @@ fn test_create_procedure_mixed_transaction_commands() {
     // https://www.postgresql.org/docs/current/sql-createprocedure.html
     // Complex procedure with various transaction commands
     pg_test!(
-        r#"CREATE PROCEDURE complex_transaction() AS $$
+        r#"CREATE PROCEDURE complex_transaction() LANGUAGE plpgsql AS $$
 BEGIN
     INSERT INTO log VALUES ('start');
     COMMIT;

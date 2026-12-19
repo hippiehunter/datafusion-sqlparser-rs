@@ -194,15 +194,9 @@ impl fmt::Display for TableConstraint {
 pub struct CheckConstraint {
     pub name: Option<Ident>,
     pub expr: Box<Expr>,
-    /// MySQL-specific syntax
-    /// <https://dev.mysql.com/doc/refman/8.4/en/create-table.html>
-    pub enforced: Option<bool>,
-    /// PostgreSQL `NO INHERIT`: the constraint is not copied to child tables.
-    pub no_inherit: bool,
-    /// PostgreSQL `NOT VALID` written on the constraint inside `CREATE [FOREIGN] TABLE`.
-    /// `ALTER TABLE ... ADD` and `ALTER DOMAIN ... ADD` record it on the operation instead.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub not_valid: bool,
+    /// The attributes written after the condition. `ALTER TABLE ... ADD` and
+    /// `ALTER DOMAIN ... ADD` record a `NOT VALID` on the operation instead.
+    pub characteristics: Option<ConstraintCharacteristics>,
     /// The `(` that opens the condition, as the parser read it.
     pub open_paren: AttachedToken,
     /// The `)` that closes the condition, as the parser read it.
@@ -232,14 +226,8 @@ impl fmt::Display for CheckConstraint {
             display_constraint_name(&self.name),
             self.expr
         )?;
-        if self.no_inherit {
-            write!(f, " NO INHERIT")?;
-        }
-        if let Some(b) = self.enforced {
-            write!(f, " {}", if b { "ENFORCED" } else { "NOT ENFORCED" })?;
-        }
-        if self.not_valid {
-            write!(f, " NOT VALID")?;
+        if let Some(characteristics) = &self.characteristics {
+            write!(f, " {characteristics}")?;
         }
         Ok(())
     }

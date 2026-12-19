@@ -15,22 +15,21 @@
 // limitations under the License.
 
 use sqlparser::ast::{
-    HierarchicalPseudoColumn, ListQuantifier, OracleVectorKeyword, VectorDistanceMetric,
-    VectorDistanceOperator, VectorElementFormat, VectorUnconstrainedPosition, FunctionArg,
-    FunctionArgExpr as Arg,
-    ConnectBy, GroupByExpr, Query, SetOperator, SetQuantifier,
-    Action, AlterColumnOperation, BinaryOperator, AlterTableOperation, AlternativeQuotedString, DataType, Expr,
-    ColumnOption, DefaultOnNullScope,
+    Action, AfterMatchSkip, AlterColumnOperation, AlterTableOperation, AlternativeQuotedString,
+    AssignmentTarget, AstBox, BinaryOperator, CloseCursor, ColumnOption, ConnectBy, DataType,
+    DefaultOnNullScope, Expr, ForLoopVariant, FunctionArg, FunctionArgExpr as Arg,
     FunctionArgumentClause, FunctionArguments, GeneratedAs, GrantObjects, GraphPropertiesClause,
-    Ident, IdentityColumnOption, IntervalFields, JsonOnBehavior, JsonPredicateMode,
-    JsonScalarNullPolicy, JsonScalarPolicy,
-    ObjectName, OracleCreateDefinition, OracleDropObjectType, OracleDropTarget,
-    OracleObjectTypeElement, OracleTypeDefinition, PlSqlDeclaration, Privileges, RaiseMessage,
-    SelectItem, SetExpr, SqlPsmDataType, Statement, Value, VectorFormat,
-    OracleAlterOperation, OracleAlterPlSqlUnitAction, OracleCommand, OracleIsPredicate,
-    OracleObjectTypeMethodModifier, OracleSystemPrivilege, AssignmentTarget, PlStatementInto,
-    AfterMatchSkip, AstBox, MatchRecognizePattern, MatchRecognizeSymbol, Measure,
-    RepetitionQuantifier, RowPatternSemantics, SymbolDefinition, UnaryOperator,
+    GroupByExpr, HierarchicalPseudoColumn, Ident, IdentityColumnOption, IntervalFields,
+    JsonOnBehavior, JsonPredicateMode, JsonScalarNullPolicy, JsonScalarPolicy, ListQuantifier,
+    MatchRecognizePattern, MatchRecognizeSymbol, Measure, ObjectName, OracleAlterOperation,
+    OracleAlterPlSqlUnitAction, OracleCommand, OracleCreateDefinition, OracleDropObjectType,
+    OracleDropTarget, OracleIsPredicate, OracleObjectTypeElement, OracleObjectTypeMethodModifier,
+    OracleQuota, OracleRoleIdentification, OracleSetRole, OracleSetRoleItem, OracleSize,
+    OracleSizeUnit, OracleSystemPrivilege, OracleTypeDefinition, OracleUserClause,
+    OracleVectorKeyword, PlSqlDeclaration, PlStatementInto, Privileges, Query, RaiseMessage,
+    RepetitionQuantifier, RowPatternSemantics, SelectItem, SetExpr, SetOperator, SetQuantifier,
+    SqlPsmDataType, Statement, SymbolDefinition, UnaryOperator, Value, VectorDistanceMetric,
+    VectorDistanceOperator, VectorElementFormat, VectorFormat, VectorUnconstrainedPosition,
 };
 use sqlparser::dialect::{is_oracle_reserved_reference_part, OracleDialect, PostgreSqlDialect};
 use sqlparser::parser::{OracleErrorCode, Parser, ParserError};
@@ -1823,9 +1822,9 @@ fn oracle_transaction_privilege_and_explain_commands_are_typed() {
     assert!(matches!(
         &role,
         Statement::OracleCommand(sqlparser::ast::OracleCommandStatement {
-            command: sqlparser::ast::OracleCommand::SetRole { role, password },
+            command: OracleCommand::SetRole(OracleSetRole::Roles(roles)),
             ..
-        }) if role.to_string() == "REPORTING_ROLE" && password.value == "SECRET"
+        }) if roles == &[set_role_item("REPORTING_ROLE", Some("secret"))]
     ));
 
     let grant = parse_one("GRANT CREATE SESSION, CREATE TABLE TO app_user WITH ADMIN OPTION");
@@ -2011,8 +2010,8 @@ fn oracle_synonym_directory_link_and_sequence_lifecycle_is_typed() {
                 sqlparser::ast::SequenceOptions::MinValue(None),
                 sqlparser::ast::SequenceOptions::MaxValue(Some(_)),
                 sqlparser::ast::SequenceOptions::NoCache,
-                sqlparser::ast::SequenceOptions::Order(false),
-                sqlparser::ast::SequenceOptions::Cycle(false),
+                sqlparser::ast::SequenceOptions::Order,
+                sqlparser::ast::SequenceOptions::Cycle,
             ]
         )
     ));
@@ -4103,8 +4102,16 @@ fn oracle_directory_ddl_and_acl_preserve_identity() {
             Statement::Revoke { privileges, objects, .. } => (privileges, objects),
             other => panic!("expected directory ACL statement: {other:?}"),
         };
-        assert_eq!(privileges, Privileges::Actions(vec![Action::Read, Action::Write]));
-        assert_eq!(objects, Some(GrantObjects::Directories(vec![vec![Ident::new("FILES")].into()])));
+        assert_eq!(
+            privileges,
+            Privileges::Actions(vec![Action::Read.into(), Action::Write.into()])
+        );
+        assert_eq!(
+            objects,
+            Some(GrantObjects::Directories(vec![
+                vec![Ident::new("FILES")].into()
+            ]))
+        );
     }
     for sql in [
         "CREATE DIRECTORY files AS path_expression",
@@ -4419,8 +4426,13 @@ fn oracle_editions_and_use_privileges_have_native_ast() {
             Statement::Revoke { privileges, objects, .. } => (privileges, objects),
             _ => panic!("expected privilege statement"),
         };
-        assert_eq!(privileges, Privileges::Actions(vec![Action::Use]));
-        assert_eq!(objects, Some(GrantObjects::Editions(vec![ObjectName::from(vec![Ident::new("NEXT_RELEASE")])])));
+        assert_eq!(privileges, Privileges::Actions(vec![Action::Use.into()]));
+        assert_eq!(
+            objects,
+            Some(GrantObjects::Editions(vec![ObjectName::from(vec![
+                Ident::new("NEXT_RELEASE")
+            ])]))
+        );
     }
     for sql in [
         "GRANT CREATE ANY EDITION, DROP ANY EDITION TO deployment WITH ADMIN OPTION",
@@ -8650,5 +8662,399 @@ fn oracle_concatenation_binds_as_addition() {
         assert_eq!(op, &root, "{sql}");
         let nested = if child_on_right { right } else { left };
         assert!(matches!(nested.as_ref(), Expr::BinaryOp { op, .. } if *op == child), "{sql}");
+    }
+}
+
+/// A cursor declared in a package specification is named through its package
+/// in every cursor statement and attribute.
+#[test]
+fn oracle_package_cursors_have_qualified_names() {
+    let statement = assert_oracle_round_trip(
+        "BEGIN \
+         OPEN pkg.k; \
+         OPEN app.pkg.k(1, p => 2); \
+         OPEN pkg.rc FOR SELECT 1 FROM dual; \
+         FETCH pkg.k INTO a; \
+         FETCH pkg.k BULK COLLECT INTO ids LIMIT 5; \
+         CLOSE pkg.k; \
+         CLOSE k; \
+         FOR r IN pkg.k LOOP NULL; END LOOP; \
+         FOR r IN pkg.k(1) LOOP NULL; END LOOP; \
+         IF pkg.k%FOUND OR pkg.k%NOTFOUND OR pkg.k%ISOPEN THEN n := pkg.k%ROWCOUNT; END IF; \
+         END;",
+    );
+    let Statement::PlSqlBlock(block) = &statement else {
+        panic!("expected a PL/SQL block");
+    };
+    let names: Vec<String> = block
+        .statements
+        .iter()
+        .filter_map(|statement| match statement {
+            Statement::Open(open) => Some(open.cursor_name.to_string()),
+            Statement::PlSqlFetch(fetch) => Some(fetch.cursor.to_string()),
+            Statement::Close {
+                cursor: CloseCursor::Specific { name },
+            } => Some(name.to_string()),
+            Statement::For(for_loop) => match &for_loop.variant {
+                ForLoopVariant::CursorVariable { cursor } => Some(cursor.to_string()),
+                other => panic!("expected a cursor loop, got {other:?}"),
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "PKG.K",
+            "APP.PKG.K",
+            "PKG.RC",
+            "PKG.K",
+            "PKG.K",
+            "PKG.K",
+            "K",
+            "PKG.K",
+            "PKG.K(1)"
+        ]
+    );
+    // A cursor of another dialect has a simple name.
+    for sql in [
+        "CLOSE pkg.k",
+        "DO $$BEGIN OPEN pkg.k; END$$",
+        "DO $$BEGIN CLOSE pkg.k; END$$",
+    ] {
+        assert!(
+            Parser::parse_sql(&PostgreSqlDialect {}, sql).is_err(),
+            "{sql}"
+        );
+    }
+}
+
+fn user_clauses(sql: &str) -> Vec<OracleUserClause> {
+    match assert_oracle_round_trip(sql) {
+        Statement::OracleCreate(sqlparser::ast::OracleCreateStatement {
+            definition: OracleCreateDefinition::User { clauses, .. },
+            ..
+        }) => clauses,
+        Statement::OracleAlter(sqlparser::ast::OracleAlterStatement {
+            operation: OracleAlterOperation::UserClauses(clauses),
+            ..
+        }) => clauses,
+        other => panic!("{sql}: expected CREATE USER or ALTER USER, got {other:?}"),
+    }
+}
+
+fn oracle_name(name: &str) -> ObjectName {
+    ObjectName::from(vec![Ident::new(name)])
+}
+
+/// `CREATE USER` and `ALTER USER` read the same clauses in any order and keep
+/// the order; a clause repeated is refused where it starts again.
+#[test]
+fn oracle_user_clauses_come_in_any_order_and_once() {
+    let size = |value, unit| OracleQuota::Size(OracleSize { value, unit });
+    let clauses = [
+        (
+            "IDENTIFIED BY Secret1",
+            OracleUserClause::IdentifiedBy(Ident::new("Secret1")),
+        ),
+        (
+            "DEFAULT TABLESPACE users",
+            OracleUserClause::DefaultTablespace(oracle_name("USERS")),
+        ),
+        (
+            "TEMPORARY TABLESPACE temp",
+            OracleUserClause::TemporaryTablespace(oracle_name("TEMP")),
+        ),
+        (
+            "QUOTA UNLIMITED ON users",
+            OracleUserClause::Quota {
+                quota: OracleQuota::Unlimited,
+                tablespace: oracle_name("USERS"),
+            },
+        ),
+        (
+            "QUOTA 100 ON data",
+            OracleUserClause::Quota {
+                quota: size(100, None),
+                tablespace: oracle_name("DATA"),
+            },
+        ),
+        (
+            "QUOTA 512k ON extra",
+            OracleUserClause::Quota {
+                quota: size(512, Some(OracleSizeUnit::Kilobyte)),
+                tablespace: oracle_name("EXTRA"),
+            },
+        ),
+        (
+            "PROFILE default",
+            OracleUserClause::Profile(Ident::new("DEFAULT")),
+        ),
+        ("PASSWORD EXPIRE", OracleUserClause::PasswordExpire),
+        ("ACCOUNT LOCK", OracleUserClause::Account { locked: true }),
+    ];
+    for first in 0..clauses.len() {
+        let rotated: Vec<_> = clauses
+            .iter()
+            .cycle()
+            .skip(first)
+            .take(clauses.len())
+            .collect();
+        let text: Vec<&str> = rotated.iter().map(|(text, _)| *text).collect();
+        let expected: Vec<_> = rotated.iter().map(|(_, clause)| clause.clone()).collect();
+        for verb in ["CREATE", "ALTER"] {
+            assert_eq!(
+                user_clauses(&format!("{verb} USER u {}", text.join(" "))),
+                expected
+            );
+        }
+        let (text, clause) = &clauses[first];
+        assert_eq!(
+            user_clauses(&format!("ALTER USER u {text}")),
+            [clause.clone()]
+        );
+
+        let sql = format!("ALTER USER u {text} {text}");
+        let (message, column) = oracle_rejection(&sql);
+        assert!(message.starts_with("ORA-02378: "), "{sql}: {message}");
+        assert_eq!(column, (14 + text.len() + 1) as u64, "{sql}");
+    }
+    assert_eq!(
+        user_clauses("ALTER USER u ACCOUNT UNLOCK"),
+        [OracleUserClause::Account { locked: false }]
+    );
+    for (sql, message) in [
+        (
+            "ALTER USER u;",
+            "ORA-02157: no options specified for ALTER USER",
+        ),
+        (
+            "ALTER USER u ACCOUNT LOCK ACCOUNT UNLOCK",
+            "ORA-02378: duplicate resource name ACCOUNT",
+        ),
+        (
+            "CREATE USER u IDENTIFIED BY 'p'",
+            "ORA-00988: missing or invalid password(s)",
+        ),
+    ] {
+        assert_eq!(oracle_rejection(sql).0, message, "{sql}");
+    }
+    for sql in [
+        "CREATE USER u",
+        "CREATE USER u ACCOUNT LOCK",
+        "CREATE USER u IDENTIFIED BY p QUOTA UNLIMITED x ON users",
+        "CREATE USER u IDENTIFIED BY p QUOTA 1 x ON users",
+        "CREATE USER u IDENTIFIED BY p QUOTA 1.5M ON users",
+        "CREATE USER u IDENTIFIED BY p QUOTA -1 ON users",
+        "CREATE USER u IDENTIFIED BY p ACCOUNT",
+        "ALTER USER u PASSWORD",
+        "ALTER USER u ACCOUNT LOCK trailing",
+    ] {
+        assert!(Parser::parse_sql(&OracleDialect {}, sql).is_err(), "{sql}");
+    }
+}
+
+/// A size without a unit is a number of bytes: the word after it belongs to
+/// the next clause.
+#[test]
+fn oracle_sizes_take_an_optional_unit() {
+    for (unit, expected) in [
+        ("", None),
+        ("K", Some(OracleSizeUnit::Kilobyte)),
+        ("M", Some(OracleSizeUnit::Megabyte)),
+        ("G", Some(OracleSizeUnit::Gigabyte)),
+        ("T", Some(OracleSizeUnit::Terabyte)),
+        ("P", Some(OracleSizeUnit::Petabyte)),
+        ("E", Some(OracleSizeUnit::Exabyte)),
+    ] {
+        let sql = format!(
+            "CREATE TABLESPACE ts DATAFILE '/ts.dbf' SIZE 100{unit} AUTOEXTEND ON NEXT 10{unit}"
+        );
+        let statement = assert_oracle_round_trip(&sql);
+        let Statement::OracleCreate(sqlparser::ast::OracleCreateStatement {
+            definition:
+                OracleCreateDefinition::Tablespace {
+                    size,
+                    autoextend: true,
+                    next: Some(next),
+                    ..
+                },
+            ..
+        }) = &statement
+        else {
+            panic!("{sql}: expected CREATE TABLESPACE, got {statement:?}");
+        };
+        assert_eq!((size.value, size.unit), (100, expected), "{sql}");
+        assert_eq!((next.value, next.unit), (10, expected), "{sql}");
+    }
+}
+
+fn set_role_item(role: &str, password: Option<&str>) -> OracleSetRoleItem {
+    OracleSetRoleItem {
+        role: Ident::new(role),
+        password: password.map(Ident::new),
+    }
+}
+
+/// A role is created and altered with or without a password, and `SET ROLE`
+/// enables all roles, none, or those it lists.
+#[test]
+fn oracle_roles_and_set_role_take_passwords() {
+    let password = || OracleRoleIdentification::IdentifiedBy(Ident::new("Pw"));
+    for (clause, expected) in [
+        ("", None),
+        (
+            " NOT IDENTIFIED",
+            Some(OracleRoleIdentification::NotIdentified),
+        ),
+        (" IDENTIFIED BY Pw", Some(password())),
+    ] {
+        let sql = format!("CREATE ROLE r{clause}");
+        assert!(
+            matches!(
+                assert_oracle_round_trip(&sql),
+                Statement::OracleCreate(sqlparser::ast::OracleCreateStatement {
+                    definition: OracleCreateDefinition::Role { identification, .. },
+                    ..
+                }) if identification == expected
+            ),
+            "{sql}"
+        );
+        let sql = format!("ALTER ROLE r{clause}");
+        match expected {
+            Some(expected) => assert!(
+                matches!(
+                    assert_oracle_round_trip(&sql),
+                    Statement::OracleAlter(sqlparser::ast::OracleAlterStatement {
+                        operation: OracleAlterOperation::RoleIdentification(identification),
+                        ..
+                    }) if identification == expected
+                ),
+                "{sql}"
+            ),
+            None => assert!(Parser::parse_sql(&OracleDialect {}, &sql).is_err(), "{sql}"),
+        }
+    }
+    for (roles, expected) in [
+        ("ALL", OracleSetRole::All { except: vec![] }),
+        (
+            "ALL EXCEPT a, b",
+            OracleSetRole::All {
+                except: vec![Ident::new("A"), Ident::new("B")],
+            },
+        ),
+        ("NONE", OracleSetRole::None),
+        ("a", OracleSetRole::Roles(vec![set_role_item("A", None)])),
+        (
+            "a IDENTIFIED BY Pw, b, c IDENTIFIED BY \"p w\"",
+            OracleSetRole::Roles(vec![
+                set_role_item("A", Some("Pw")),
+                set_role_item("B", None),
+                OracleSetRoleItem {
+                    role: Ident::new("C"),
+                    password: Some(Ident::with_quote('"', "p w")),
+                },
+            ]),
+        ),
+    ] {
+        let sql = format!("SET ROLE {roles}");
+        match assert_oracle_round_trip(&sql) {
+            Statement::OracleCommand(sqlparser::ast::OracleCommandStatement {
+                command: OracleCommand::SetRole(roles),
+                ..
+            }) => assert_eq!(roles, expected, "{sql}"),
+            other => panic!("{sql}: expected SET ROLE, got {other:?}"),
+        }
+    }
+    for sql in [
+        "SET ROLE",
+        "SET ROLE ALL EXCEPT",
+        "SET ROLE ALL, a",
+        "SET ROLE NONE a",
+        "SET ROLE a IDENTIFIED",
+        "SET ROLE a IDENTIFIED BY",
+        "SET ROLE a,",
+    ] {
+        assert!(Parser::parse_sql(&OracleDialect {}, sql).is_err(), "{sql}");
+    }
+}
+
+/// Oracle's constraint state on a column constraint is read and kept, so a
+/// reader can refuse what it does not do; PostgreSQL's own attributes are not
+/// Oracle's.
+#[test]
+fn oracle_column_constraints_keep_their_deferral() {
+    for (constraint, attributes) in [
+        ("CHECK (a > 0) DEFERRABLE", 1),
+        ("NOT NULL DEFERRABLE INITIALLY DEFERRED", 2),
+        ("NOT NULL NOT DEFERRABLE", 1),
+        ("CHECK (a > 0) INITIALLY IMMEDIATE", 1),
+    ] {
+        let sql = format!("CREATE TABLE t (a NUMBER {constraint})");
+        let Statement::CreateTable(table) = assert_oracle_round_trip(&sql) else {
+            panic!("{sql}: expected CREATE TABLE");
+        };
+        let kept = table.columns[0]
+            .options
+            .iter()
+            .filter(|option| matches!(option.option, ColumnOption::ConstraintAttribute(..)))
+            .count();
+        assert_eq!(kept, attributes, "{sql}");
+    }
+    for constraint in ["CHECK (a > 0) NO INHERIT", "CHECK (a > 0) NOT VALID"] {
+        for sql in [
+            format!("CREATE TABLE t (a NUMBER {constraint})"),
+            format!("CREATE TABLE t (a NUMBER, {constraint})"),
+        ] {
+            assert!(Parser::parse_sql(&OracleDialect {}, &sql).is_err(), "{sql}");
+        }
+    }
+}
+
+/// Oracle's column privileges are INSERT, REFERENCES and UPDATE, and a word
+/// that is no privilege is refused at the word.
+#[test]
+fn oracle_grants_read_columns_where_oracle_has_them() {
+    for action in ["INSERT", "REFERENCES", "UPDATE"] {
+        let sql = format!("GRANT {action} (a, b) ON t TO r");
+        match assert_oracle_round_trip(&sql) {
+            Statement::Grant {
+                privileges: Privileges::Actions(actions),
+                ..
+            } => assert_eq!(
+                actions[0].columns,
+                Some(vec![Ident::new("A"), Ident::new("B")]),
+                "{sql}"
+            ),
+            other => panic!("{sql}: got {other:?}"),
+        }
+    }
+    for (sql, message, column) in [
+        (
+            "GRANT SELECT (a) ON t TO r",
+            "ORA-00969: missing ON keyword",
+            14,
+        ),
+        (
+            "GRANT DELETE (a) ON t TO r",
+            "ORA-00969: missing ON keyword",
+            14,
+        ),
+        (
+            "GRANT nosuch ON t TO r",
+            "ORA-00990: missing or invalid privilege",
+            7,
+        ),
+        (
+            "GRANT SELECT, nosuch ON t TO r",
+            "ORA-00990: missing or invalid privilege",
+            15,
+        ),
+    ] {
+        assert_eq!(
+            oracle_rejection(sql),
+            (message.to_string(), column),
+            "{sql}"
+        );
     }
 }

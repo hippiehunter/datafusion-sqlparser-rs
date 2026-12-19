@@ -74,7 +74,7 @@ fn test_create_procedure_dollar_quoted_body() {
     // https://www.postgresql.org/docs/current/sql-createprocedure.html
     // Dollar-quoted strings are the standard way to quote procedure bodies
     pg_test!(
-        "CREATE PROCEDURE dollar_quoted() AS $$ BEGIN SELECT 1; END $$",
+        "CREATE PROCEDURE dollar_quoted() LANGUAGE plpgsql AS $$ BEGIN SELECT 1; END $$",
         |stmt: Statement| {
             let proc = extract_create_procedure(&stmt);
             assert_eq!(proc.name.to_string(), "dollar_quoted");
@@ -89,7 +89,7 @@ fn test_create_procedure_custom_dollar_tag() {
     // https://www.postgresql.org/docs/current/sql-createprocedure.html
     // Dollar-quoted strings can have custom tags
     pg_test!(
-        "CREATE PROCEDURE custom_tag() AS $body$ BEGIN SELECT 1; END $body$",
+        "CREATE PROCEDURE custom_tag() LANGUAGE plpgsql AS $body$ BEGIN SELECT 1; END $body$",
         |stmt: Statement| {
             let proc = extract_create_procedure(&stmt);
             assert_eq!(proc.name.to_string(), "custom_tag");
@@ -243,7 +243,7 @@ fn test_create_procedure_with_single_quotes() {
     // https://www.postgresql.org/docs/current/sql-createprocedure.html
     // Single-quoted strings can also be used (less common)
     pg_test!(
-        "CREATE PROCEDURE single_quoted() AS 'BEGIN SELECT 1; END'",
+        "CREATE PROCEDURE single_quoted() LANGUAGE plpgsql AS 'BEGIN SELECT 1; END'",
         |stmt: Statement| {
             let proc = extract_create_procedure(&stmt);
             assert_eq!(proc.name.to_string(), "single_quoted");
@@ -258,7 +258,7 @@ fn test_create_procedure_multiline_body() {
     // https://www.postgresql.org/docs/current/sql-createprocedure.html
     // Procedures often have multi-line bodies
     pg_test!(
-        r#"CREATE PROCEDURE multiline() AS $$
+        r#"CREATE PROCEDURE multiline() LANGUAGE plpgsql AS $$
 BEGIN
     INSERT INTO tbl VALUES (1);
     UPDATE tbl SET val = 2;
@@ -278,7 +278,7 @@ fn test_create_procedure_empty_body() {
     // https://www.postgresql.org/docs/current/sql-createprocedure.html
     // Procedures can have empty bodies (though not very useful)
     pg_test!(
-        "CREATE PROCEDURE empty_body() AS $$ BEGIN END $$",
+        "CREATE PROCEDURE empty_body() LANGUAGE plpgsql AS $$ BEGIN END $$",
         |stmt: Statement| {
             let proc = extract_create_procedure(&stmt);
             assert_eq!(proc.name.to_string(), "empty_body");

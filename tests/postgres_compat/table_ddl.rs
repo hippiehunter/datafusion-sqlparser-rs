@@ -30,16 +30,27 @@
 //! - <https://www.postgresql.org/docs/current/sql-createview.html>
 
 use crate::postgres_compat::common::try_parse_pg;
+use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::table_ddl::{
     ColumnCompression, ConstraintAttribute, ConstraintInheritability, IdentityColumnOption,
     SetAccessMethod, SetStatisticsValue, TableLikeOptionKind, TypedTableElement, ViewCheckOption,
 };
 use sqlparser::ast::{
     AlterColumnOperation, AlterForeignDataWrapperOperation, AlterForeignTableOperation,
-    AlterTableOperation, ColumnOption, CreateTable, CreateTableLike, CreateTableLikeKind,
-    CreateTableLikeOption, CreateTableOptions, CreateTableWithData, GeneratedAs, Ident, ObjectName,
-    ReferentialAction, SequenceOptions, SetExpr, SqlMedOptionAction, SqlOption, Statement,
-    TableConstraint, TableFactor, TriggerGroup, UserDefinedTypeStorage,
+    AlterTableOperation, ColumnOption, ConstraintCharacteristics, CreateTable, CreateTableLike,
+    CreateTableLikeKind, CreateTableLikeOption, CreateTableOptions, CreateTableWithData,
+    DeferrableInitial, GeneratedAs, Ident, ObjectName, ReferentialAction, SequenceOptions, SetExpr,
+    SqlMedOptionAction, SqlOption, Statement, TableConstraint, TableFactor, TriggerGroup,
+    UserDefinedTypeStorage,
+};
+use sqlparser::tokenizer::{Location, Span};
+
+const NO_INHERIT: ConstraintCharacteristics = ConstraintCharacteristics {
+    deferrable: None,
+    initially: None,
+    enforced: None,
+    not_valid: false,
+    no_inherit: true,
 };
 
 /// Parses `sql`, asserts that rendering the AST reproduces `sql` exactly, and
@@ -599,7 +610,7 @@ fn alter_table_add_not_null_constraint() {
                 Some("c".into())
             );
             assert_eq!(not_null.column.value, "a");
-            assert!(!not_null.no_inherit);
+            assert_eq!(not_null.characteristics, None);
             assert!(!not_valid);
         }
         other => panic!("expected ADD CONSTRAINT ... NOT NULL, got {other:?}"),
@@ -608,7 +619,7 @@ fn alter_table_add_not_null_constraint() {
         AlterTableOperation::AddConstraint {
             constraint: TableConstraint::NotNull(not_null),
             ..
-        } => assert!(not_null.no_inherit),
+        } => assert_eq!(not_null.characteristics, Some(NO_INHERIT)),
         other => panic!("expected NO INHERIT, got {other:?}"),
     }
     match &alter_table_operations("ALTER TABLE t ADD CONSTRAINT c NOT NULL a NOT VALID")[0] {
@@ -624,7 +635,7 @@ fn alter_table_add_check_constraint_with_no_inherit() {
             constraint: TableConstraint::Check(check),
             not_valid,
         } => {
-            assert!(check.no_inherit);
+            assert_eq!(check.characteristics, Some(NO_INHERIT));
             assert!(!not_valid);
         }
         other => panic!("expected ADD CHECK, got {other:?}"),
@@ -637,7 +648,7 @@ fn alter_table_add_check_constraint_with_no_inherit() {
             constraint: TableConstraint::Check(check),
             not_valid,
         } => {
-            assert!(check.no_inherit);
+            assert_eq!(check.characteristics, Some(NO_INHERIT));
             assert!(not_valid);
         }
         other => panic!("expected ADD CHECK, got {other:?}"),
@@ -700,7 +711,10 @@ fn alter_table_add_column_with_named_check_and_enforcement() {
             ));
             assert_eq!(
                 column_def.options[1].option,
-                ColumnOption::ConstraintAttribute(ConstraintAttribute::NotEnforced)
+                ColumnOption::ConstraintAttribute(
+                    ConstraintAttribute::NotEnforced,
+                    AttachedToken::empty()
+                )
             );
         }
         other => panic!("expected ADD COLUMN, got {other:?}"),
@@ -773,13 +787,15 @@ fn create_table_not_null_constraint_forms() {
     match &create.constraints[0] {
         TableConstraint::NotNull(not_null) => {
             assert_eq!(not_null.column.value, "a");
-            assert!(!not_null.no_inherit);
+            assert_eq!(not_null.characteristics, None);
         }
         other => panic!("expected NOT NULL constraint, got {other:?}"),
     }
     let create = create_table("CREATE TABLE t (a INT, CONSTRAINT c NOT NULL a NO INHERIT)");
     match &create.constraints[0] {
-        TableConstraint::NotNull(not_null) => assert!(not_null.no_inherit),
+        TableConstraint::NotNull(not_null) => {
+            assert_eq!(not_null.characteristics, Some(NO_INHERIT))
+        }
         other => panic!("expected NOT NULL constraint, got {other:?}"),
     }
     let create = create_table("CREATE TABLE t (f1 INT CONSTRAINT c NOT NULL NO INHERIT)");
@@ -794,12 +810,12 @@ fn create_table_not_null_constraint_forms() {
 fn create_table_check_constraint_no_inherit() {
     let create = create_table("CREATE TABLE t (f1 INT, CHECK (f1 < 10) NO INHERIT)");
     match &create.constraints[0] {
-        TableConstraint::Check(check) => assert!(check.no_inherit),
+        TableConstraint::Check(check) => assert_eq!(check.characteristics, Some(NO_INHERIT)),
         other => panic!("expected CHECK constraint, got {other:?}"),
     }
     let create = create_table("CREATE TABLE t (t INT CHECK (t > 0) NO INHERIT)");
     match &create.columns[0].options[0].option {
-        ColumnOption::Check(check) => assert!(check.no_inherit),
+        ColumnOption::Check(check) => assert_eq!(check.characteristics, Some(NO_INHERIT)),
         other => panic!("expected a column CHECK, got {other:?}"),
     }
 }
@@ -1024,6 +1040,142 @@ fn create_table_index_constraint_validity_and_inheritance() {
         }] => assert!(constraint.characteristics.is_none()),
         other => panic!("expected ADD FOREIGN KEY, got {other:?}"),
     }
+}
+
+/// Every table constraint takes PostgreSQL's whole `ConstraintAttributeSpec`,
+/// whose attributes come in any order and may repeat. What a constraint cannot
+/// have is refused by its name afterwards, so the parser keeps all of it.
+#[test]
+fn every_table_constraint_reads_every_attribute() {
+    let attributes = |constraint: &TableConstraint| match constraint {
+        TableConstraint::Check(constraint) => constraint.characteristics,
+        TableConstraint::NotNull(constraint) => constraint.characteristics,
+        TableConstraint::Unique(constraint) => constraint.characteristics,
+        TableConstraint::PrimaryKey(constraint) => constraint.characteristics,
+        TableConstraint::ForeignKey(constraint) => constraint.characteristics,
+        TableConstraint::Exclude(constraint) => constraint.characteristics,
+        other => panic!("unexpected constraint {other:?}"),
+    };
+    let every = ConstraintCharacteristics {
+        deferrable: Some(true),
+        initially: Some(DeferrableInitial::Deferred),
+        enforced: Some(false),
+        not_valid: true,
+        no_inherit: true,
+    };
+    for constraint in [
+        "CHECK (a > 0)",
+        "NOT NULL a",
+        "UNIQUE (a)",
+        "PRIMARY KEY (a)",
+        "FOREIGN KEY (a) REFERENCES p(a)",
+        "EXCLUDE (a WITH =)",
+    ] {
+        let canonical = format!(
+            "CREATE TABLE t (a INT, CONSTRAINT c {constraint} \
+             DEFERRABLE INITIALLY DEFERRED NOT ENFORCED NOT VALID NO INHERIT)"
+        );
+        for written in [
+            "NO INHERIT NOT VALID NOT ENFORCED INITIALLY DEFERRED DEFERRABLE",
+            "NOT VALID DEFERRABLE NO INHERIT INITIALLY DEFERRED DEFERRABLE NOT ENFORCED NOT VALID",
+        ] {
+            let sql = format!("CREATE TABLE t (a INT, CONSTRAINT c {constraint} {written})");
+            let Statement::CreateTable(table) = parses_to(&sql, &canonical) else {
+                panic!("expected CREATE TABLE: {sql}");
+            };
+            assert_eq!(attributes(&table.constraints[0]), Some(every), "{sql}");
+        }
+        for conflict in [
+            "DEFERRABLE NOT DEFERRABLE",
+            "NOT DEFERRABLE NOT VALID DEFERRABLE",
+            "INITIALLY DEFERRED INITIALLY IMMEDIATE",
+            "ENFORCED NO INHERIT NOT ENFORCED",
+        ] {
+            let sql = format!("CREATE TABLE t (a INT, {constraint} {conflict})");
+            let refusal = try_parse_pg(&sql).unwrap_err().to_string();
+            assert!(
+                refusal.contains("conflicting constraint properties"),
+                "{sql}: {refusal}"
+            );
+        }
+    }
+    for (sql, canonical) in [
+        (
+            "ALTER TABLE t ADD CHECK (a > 0) NOT VALID NO INHERIT",
+            "ALTER TABLE t ADD CHECK (a > 0) NO INHERIT NOT VALID",
+        ),
+        (
+            "ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES p(a) NOT VALID DEFERRABLE",
+            "ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES p(a) DEFERRABLE NOT VALID",
+        ),
+        (
+            "ALTER TABLE t ALTER CONSTRAINT c NO INHERIT DEFERRABLE",
+            "ALTER TABLE t ALTER CONSTRAINT c DEFERRABLE NO INHERIT",
+        ),
+        (
+            "ALTER DOMAIN d ADD CHECK (value > 0) NOT VALID NO INHERIT",
+            "ALTER DOMAIN d ADD CHECK (value > 0) NO INHERIT NOT VALID",
+        ),
+        (
+            "ALTER DOMAIN d ADD NOT NULL NOT VALID NO INHERIT",
+            "ALTER DOMAIN d ADD NOT NULL NOT VALID NO INHERIT",
+        ),
+    ] {
+        parses_to(sql, canonical);
+    }
+}
+
+/// A key written on a column has no INCLUDE list, and it renders its storage
+/// clauses.
+#[test]
+fn column_keys_take_storage_clauses_but_no_include_list() {
+    verified(
+        "CREATE TABLE t (a INT PRIMARY KEY WITH (fillfactor = 50) USING INDEX TABLESPACE s, \
+         b INT UNIQUE NULLS NOT DISTINCT WITH (fillfactor = 50) DEFERRABLE)",
+    );
+    for sql in [
+        "CREATE TABLE t (a INT, b INT PRIMARY KEY INCLUDE (a))",
+        "CREATE TABLE t (a INT, b INT UNIQUE INCLUDE (a))",
+        "CREATE TABLE t (a INT NO INHERIT)",
+        "CREATE TABLE t (a INT CHECK (a > 0) DEFERRABLE NO INHERIT)",
+    ] {
+        assert!(try_parse_pg(sql).is_err(), "{sql}");
+    }
+}
+
+/// An attribute written as a column qualifier of its own says where it is.
+#[test]
+fn a_column_constraint_attribute_keeps_its_location() {
+    let sql = "CREATE TABLE t (a INT CHECK (a > 0) NOT DEFERRABLE INITIALLY IMMEDIATE)";
+    let create = create_table(sql);
+    let attributes: Vec<_> = create.columns[0]
+        .options
+        .iter()
+        .filter_map(|option| match &option.option {
+            ColumnOption::ConstraintAttribute(attribute, token) => Some((*attribute, token.0)),
+            _ => None,
+        })
+        .collect();
+    let first_word = |attribute: &str, word: &str| {
+        let start = sql.find(attribute).expect("attribute") as u64 + 1;
+        Span::new(
+            Location::new(1, start),
+            Location::new(1, start + word.len() as u64),
+        )
+    };
+    assert_eq!(
+        attributes,
+        [
+            (
+                ConstraintAttribute::NotDeferrable,
+                first_word("NOT DEFERRABLE", "NOT")
+            ),
+            (
+                ConstraintAttribute::InitiallyImmediate,
+                first_word("INITIALLY IMMEDIATE", "INITIALLY")
+            ),
+        ]
+    );
 }
 
 /// A partition key element that calls a function, by a qualified name or
@@ -1364,7 +1516,10 @@ fn create_domain_constraints_use_the_column_qualifier_grammar() {
             assert_eq!(domain.domain_constraints.len(), 2);
             assert_eq!(
                 domain.domain_constraints[1].option,
-                ColumnOption::ConstraintAttribute(ConstraintAttribute::Deferrable)
+                ColumnOption::ConstraintAttribute(
+                    ConstraintAttribute::Deferrable,
+                    AttachedToken::empty()
+                )
             );
             assert_eq!(domain.constraints.len(), 1);
         }

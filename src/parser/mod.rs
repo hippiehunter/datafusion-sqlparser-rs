@@ -33,6 +33,7 @@ use std::borrow::Cow;
 use log::debug;
 use strsim::jaro_winkler;
 
+use graph::GraphPatternParser;
 use recursion::RecursionCounter;
 use IsLateral::*;
 use IsOptional::*;
@@ -55,6 +56,7 @@ use sqlparser::parser::ParserState::ColumnDefinition;
 
 mod alter;
 mod alter_objects;
+mod graph;
 mod object_ddl;
 mod pg_query;
 mod pg_utility;
@@ -804,6 +806,11 @@ pub struct ParserOptions {
     /// unquoted, unqualified `NOW` or `SYSDATE` without parentheses is a call
     /// of that function. Opt-in, like the bracket identifiers.
     pub trifox_client_grammar: bool,
+    /// Leave the string body of `CREATE FUNCTION` and `CREATE PROCEDURE` the
+    /// string it is written as, whatever the `LANGUAGE` clause names. For a
+    /// caller that knows the routine's language from elsewhere, as a catalog
+    /// does, and reads the body itself ([`Parser::parse_pl_block`]).
+    pub string_routine_bodies: bool,
     /// Controls how literal values are unescaped. See
     /// [`Tokenizer::with_unescape`] for more details.
     pub unescape: bool,
@@ -819,6 +826,7 @@ impl Default for ParserOptions {
             bracket_quoted_identifiers: false,
             user_call_parentheses: false,
             trifox_client_grammar: false,
+            string_routine_bodies: false,
             unescape: true,
             require_semicolon_stmt_delimiter: true,
         }
@@ -864,6 +872,13 @@ impl ParserOptions {
     /// ([`ParserOptions::trifox_client_grammar`]).
     pub fn with_trifox_client_grammar(mut self, enabled: bool) -> Self {
         self.trifox_client_grammar = enabled;
+        self
+    }
+
+    /// Set whether routine string bodies are left unread
+    /// ([`ParserOptions::string_routine_bodies`]).
+    pub fn with_string_routine_bodies(mut self, enabled: bool) -> Self {
+        self.string_routine_bodies = enabled;
         self
     }
 
@@ -2662,14 +2677,120 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `integer [K | M | G | T | P | E]`. Any other word after the integer
+    /// belongs to the clause that follows the size.
     fn parse_oracle_size(&self) -> Result<OracleSize, ParserError> {
-        let value = self.parse_expr()?;
-        let unit = if matches!(self.peek_token().token, BorrowedToken::Word(_)) {
-            Some(self.parse_verbatim_word_ident()?)
-        } else {
-            None
+        let value = self.parse_literal_uint()?;
+        let unit = match &self.peek_token_ref().token {
+            BorrowedToken::Word(Word {
+                value,
+                quote_style: None,
+                ..
+            }) => OracleSizeUnit::from_letter(value),
+            _ => None,
         };
+        if unit.is_some() {
+            self.advance_token();
+        }
         Ok(OracleSize { value, unit })
+    }
+
+    /// `IDENTIFIED BY password`. A password is case-sensitive as written, with
+    /// or without quotation marks, so it is not folded as a name is.
+    fn parse_oracle_identified_by(&self) -> Result<Ident, ParserError> {
+        self.expect_oracle_words(&["IDENTIFIED", "BY"])?;
+        let password = self.peek_token_ref();
+        if !matches!(password.token, BorrowedToken::Word(_)) {
+            return Err(oracle_rejection(
+                OracleErrorCode::Ora(988),
+                "missing or invalid password(s)",
+                password.span.start,
+            ));
+        }
+        self.parse_verbatim_word_ident()
+    }
+
+    /// `NOT IDENTIFIED` or `IDENTIFIED BY password` of `CREATE ROLE` and
+    /// `ALTER ROLE`, if either is written.
+    fn parse_oracle_role_identification(
+        &self,
+    ) -> Result<Option<OracleRoleIdentification>, ParserError> {
+        if self.consume_oracle_words(&["NOT", "IDENTIFIED"]) {
+            Ok(Some(OracleRoleIdentification::NotIdentified))
+        } else if self.peek_oracle_words(&["IDENTIFIED"]) {
+            Ok(Some(OracleRoleIdentification::IdentifiedBy(
+                self.parse_oracle_identified_by()?,
+            )))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// The clauses of Oracle's `CREATE USER` and `ALTER USER` up to the first
+    /// word that starts none, in any order. A second clause of a kind is
+    /// refused, as is a second `QUOTA` on one tablespace.
+    fn parse_oracle_user_clauses(&self) -> Result<Vec<OracleUserClause>, ParserError> {
+        let mut clauses: Vec<OracleUserClause> = vec![];
+        loop {
+            let start = self.peek_token_ref().span.start;
+            let clause = if self.peek_oracle_words(&["IDENTIFIED"]) {
+                OracleUserClause::IdentifiedBy(self.parse_oracle_identified_by()?)
+            } else if self.consume_oracle_words(&["DEFAULT", "TABLESPACE"]) {
+                OracleUserClause::DefaultTablespace(self.parse_object_name(false)?)
+            } else if self.consume_oracle_words(&["TEMPORARY", "TABLESPACE"]) {
+                OracleUserClause::TemporaryTablespace(self.parse_object_name(false)?)
+            } else if self.consume_oracle_words(&["QUOTA"]) {
+                let quota = if self.consume_oracle_words(&["UNLIMITED"]) {
+                    OracleQuota::Unlimited
+                } else {
+                    OracleQuota::Size(self.parse_oracle_size()?)
+                };
+                self.expect_keyword(Keyword::ON)?;
+                OracleUserClause::Quota {
+                    quota,
+                    tablespace: self.parse_object_name(false)?,
+                }
+            } else if self.consume_oracle_words(&["PROFILE"]) {
+                OracleUserClause::Profile(self.parse_identifier()?)
+            } else if self.consume_oracle_words(&["PASSWORD", "EXPIRE"]) {
+                OracleUserClause::PasswordExpire
+            } else if self.consume_oracle_words(&["ACCOUNT", "LOCK"]) {
+                OracleUserClause::Account { locked: true }
+            } else if self.consume_oracle_words(&["ACCOUNT", "UNLOCK"]) {
+                OracleUserClause::Account { locked: false }
+            } else {
+                return Ok(clauses);
+            };
+            let repeated = clauses.iter().any(|written| match (written, &clause) {
+                (
+                    OracleUserClause::Quota {
+                        tablespace: written,
+                        ..
+                    },
+                    OracleUserClause::Quota { tablespace, .. },
+                ) => written == tablespace,
+                (written, clause) => {
+                    core::mem::discriminant(written) == core::mem::discriminant(clause)
+                }
+            });
+            if repeated {
+                let resource = match &clause {
+                    OracleUserClause::IdentifiedBy(_) => "IDENTIFIED BY".to_string(),
+                    OracleUserClause::DefaultTablespace(_) => "DEFAULT TABLESPACE".to_string(),
+                    OracleUserClause::TemporaryTablespace(_) => "TEMPORARY TABLESPACE".to_string(),
+                    OracleUserClause::Quota { tablespace, .. } => format!("QUOTA ON {tablespace}"),
+                    OracleUserClause::Profile(_) => "PROFILE".to_string(),
+                    OracleUserClause::PasswordExpire => "PASSWORD EXPIRE".to_string(),
+                    OracleUserClause::Account { .. } => "ACCOUNT".to_string(),
+                };
+                return Err(oracle_rejection(
+                    OracleErrorCode::Ora(2378),
+                    format_args!("duplicate resource name {resource}"),
+                    start,
+                ));
+            }
+            clauses.push(clause);
+        }
     }
 
     fn parse_oracle_typed_names(&self) -> Result<Vec<OracleTypedName>, ParserError> {
@@ -2896,10 +3017,10 @@ impl<'a> Parser<'a> {
                         options: Vec::new(),
                     });
                 }
-                self.expect_oracle_words(&["USER", "SYS", "IDENTIFIED", "BY"])?;
-                let sys_password = self.parse_identifier()?;
-                self.expect_oracle_words(&["USER", "SYSTEM", "IDENTIFIED", "BY"])?;
-                let system_password = self.parse_identifier()?;
+                self.expect_oracle_words(&["USER", "SYS"])?;
+                let sys_password = self.parse_oracle_identified_by()?;
+                self.expect_oracle_words(&["USER", "SYSTEM"])?;
+                let system_password = self.parse_oracle_identified_by()?;
                 self.expect_oracle_words(&["CHARACTER", "SET"])?;
                 OracleCreateDefinition::Database {
                     name,
@@ -2913,8 +3034,7 @@ impl<'a> Parser<'a> {
                 let name = self.parse_object_name(false)?;
                 self.expect_oracle_words(&["CONNECT", "TO"])?;
                 let user = self.parse_object_name(false)?;
-                self.expect_oracle_words(&["IDENTIFIED", "BY"])?;
-                let password = self.parse_identifier()?;
+                let password = self.parse_oracle_identified_by()?;
                 self.expect_keyword(Keyword::USING)?;
                 OracleCreateDefinition::DatabaseLink {
                     public,
@@ -3036,8 +3156,7 @@ impl<'a> Parser<'a> {
             }
             "END USER" => {
                 let name = self.parse_object_name(false)?;
-                self.expect_oracle_words(&["IDENTIFIED", "BY"])?;
-                let password = self.parse_identifier()?;
+                let password = self.parse_oracle_identified_by()?;
                 let account_unlock = self.consume_oracle_words(&["ACCOUNT", "UNLOCK"]);
                 OracleCreateDefinition::EndUser {
                     name,
@@ -3398,11 +3517,10 @@ impl<'a> Parser<'a> {
                 let name = self.parse_object_name(false)?;
                 self.expect_oracle_words(&["ADMIN", "USER"])?;
                 let admin_user = self.parse_object_name(false)?;
-                self.expect_oracle_words(&["IDENTIFIED", "BY"])?;
                 OracleCreateDefinition::PluggableDatabase {
                     name,
                     admin_user,
-                    password: self.parse_identifier()?,
+                    password: self.parse_oracle_identified_by()?,
                 }
             }
             "PMEM FILESTORE" => {
@@ -3493,12 +3611,10 @@ impl<'a> Parser<'a> {
             "ROLE" => {
                 let if_not_exists =
                     self.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
-                let name = self.parse_object_name(false)?;
-                let not_identified = self.consume_oracle_words(&["NOT", "IDENTIFIED"]);
                 OracleCreateDefinition::Role {
                     if_not_exists,
-                    name,
-                    not_identified,
+                    name: self.parse_object_name(false)?,
+                    identification: self.parse_oracle_role_identification()?,
                 }
             }
             "ROLLBACK SEGMENT" => {
@@ -3590,29 +3706,17 @@ impl<'a> Parser<'a> {
                 let if_not_exists =
                     self.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
                 let name = self.parse_object_name(false)?;
-                self.expect_oracle_words(&["IDENTIFIED", "BY"])?;
-                let password = self.parse_identifier()?;
-                // Oracle requires only IDENTIFIED BY; DEFAULT TABLESPACE and
-                // QUOTA are independent optional clauses.
-                let default_tablespace = if self.consume_oracle_words(&["DEFAULT", "TABLESPACE"]) {
-                    Some(self.parse_object_name(false)?)
-                } else {
-                    None
-                };
-                let (quota, quota_tablespace) = if self.consume_oracle_words(&["QUOTA"]) {
-                    let quota = self.parse_oracle_size()?;
-                    self.expect_keyword(Keyword::ON)?;
-                    (Some(quota), Some(self.parse_object_name(false)?))
-                } else {
-                    (None, None)
-                };
+                let clauses = self.parse_oracle_user_clauses()?;
+                if !clauses
+                    .iter()
+                    .any(|clause| matches!(clause, OracleUserClause::IdentifiedBy(_)))
+                {
+                    return self.expected("IDENTIFIED BY", self.peek_token());
+                }
                 OracleCreateDefinition::User {
                     if_not_exists,
                     name,
-                    password,
-                    default_tablespace,
-                    quota,
-                    quota_tablespace,
+                    clauses,
                 }
             }
             _ => {
@@ -4002,10 +4106,9 @@ impl<'a> Parser<'a> {
             OracleAlterObjectType::DatabaseLink | OracleAlterObjectType::PublicDatabaseLink => {
                 self.expect_oracle_words(&["CONNECT", "TO"])?;
                 let user = self.parse_object_name(false)?;
-                self.expect_oracle_words(&["IDENTIFIED", "BY"])?;
                 OracleAlterOperation::ConnectTo {
                     user,
-                    password: self.parse_identifier()?,
+                    password: self.parse_oracle_identified_by()?,
                 }
             }
             OracleAlterObjectType::DatabaseDictionary => {
@@ -4082,13 +4185,7 @@ impl<'a> Parser<'a> {
             }
             OracleAlterObjectType::PmemFilestore => {
                 self.expect_oracle_words(&["RESIZE"])?;
-                let value = self.parse_expr()?;
-                let unit = if matches!(self.peek_token().token, BorrowedToken::Word(_)) {
-                    Some(self.parse_identifier()?)
-                } else {
-                    None
-                };
-                OracleAlterOperation::Resize { value, unit }
+                OracleAlterOperation::Resize(self.parse_oracle_size()?)
             }
             OracleAlterObjectType::Profile => {
                 self.expect_keyword(Keyword::LIMIT)?;
@@ -4124,8 +4221,10 @@ impl<'a> Parser<'a> {
                 OracleAlterOperation::ResourceValues(values)
             }
             OracleAlterObjectType::Role => {
-                self.expect_oracle_words(&["NOT", "IDENTIFIED"])?;
-                OracleAlterOperation::NotIdentified
+                let Some(identification) = self.parse_oracle_role_identification()? else {
+                    return self.expected("NOT IDENTIFIED or IDENTIFIED BY", self.peek_token());
+                };
+                OracleAlterOperation::RoleIdentification(identification)
             }
             OracleAlterObjectType::RollbackSegment => {
                 self.expect_oracle_words(&["ONLINE"])?;
@@ -4178,21 +4277,15 @@ impl<'a> Parser<'a> {
                 OracleAlterOperation::EnableEditions { object_types, force }
             }
             OracleAlterObjectType::User => {
-                self.expect_oracle_words(&["QUOTA"])?;
-                let amount = self.parse_expr()?;
-                self.expect_keyword(Keyword::ON)?;
-                let tablespace = self.parse_object_name(false)?;
-                let account_unlock = if self.parse_keyword(Keyword::ACCOUNT) {
-                    self.expect_keyword(Keyword::UNLOCK)?;
-                    true
-                } else {
-                    false
-                };
-                OracleAlterOperation::UserQuota {
-                    amount,
-                    tablespace,
-                    account_unlock,
+                let clauses = self.parse_oracle_user_clauses()?;
+                if clauses.is_empty() {
+                    return Err(oracle_rejection(
+                        OracleErrorCode::Ora(2157),
+                        "no options specified for ALTER USER",
+                        self.peek_token_ref().span.start,
+                    ));
                 }
+                OracleAlterOperation::UserClauses(clauses)
             }
         };
 
@@ -4280,13 +4373,32 @@ impl<'a> Parser<'a> {
         command_token: AttachedToken,
     ) -> Result<Statement, ParserError> {
         self.expect_keyword(Keyword::ROLE)?;
-        let role = self.parse_object_name(false)?;
-        self.expect_oracle_words(&["IDENTIFIED", "BY"])?;
-        let password = self.parse_identifier()?;
+        let roles = if self.parse_keyword(Keyword::ALL) {
+            OracleSetRole::All {
+                except: if self.parse_keyword(Keyword::EXCEPT) {
+                    self.parse_comma_separated(Parser::parse_identifier)?
+                } else {
+                    vec![]
+                },
+            }
+        } else if self.parse_keyword(Keyword::NONE) {
+            OracleSetRole::None
+        } else {
+            OracleSetRole::Roles(self.parse_comma_separated(|parser| {
+                Ok(OracleSetRoleItem {
+                    role: parser.parse_identifier()?,
+                    password: if parser.peek_oracle_words(&["IDENTIFIED"]) {
+                        Some(parser.parse_oracle_identified_by()?)
+                    } else {
+                        None
+                    },
+                })
+            })?)
+        };
         self.ensure_oracle_command_end("end of SET ROLE statement")?;
         Ok(Statement::OracleCommand(OracleCommandStatement {
             command_token,
-            command: OracleCommand::SetRole { role, password },
+            command: OracleCommand::SetRole(roles),
         }))
     }
 
@@ -4365,10 +4477,9 @@ impl<'a> Parser<'a> {
             OracleAdministrativeAction::Administer if object_type == "KEY MANAGEMENT" => {
                 self.expect_oracle_words(&["KEY", "MANAGEMENT", "CREATE", "KEYSTORE"])?;
                 let path = self.parse_expr()?;
-                self.expect_oracle_words(&["IDENTIFIED", "BY"])?;
                 OracleCommand::AdministerKeyManagementCreateKeystore {
                     path,
-                    password: self.parse_identifier()?,
+                    password: self.parse_oracle_identified_by()?,
                 }
             }
             OracleAdministrativeAction::Analyze if object_type == "TABLE" => {
@@ -5615,9 +5726,8 @@ impl<'a> Parser<'a> {
     /// Parse a `DO` statement (anonymous code block).
     ///
     /// Supports syntax variants:
-    /// - `DO $$ ... $$` - anonymous SQL/PSM block (default language)
+    /// - `DO $$ ... $$` - anonymous PL/pgSQL block (the default language)
     /// - `DO LANGUAGE plpgsql $$ ... $$` - explicit language before body
-    /// - `DO LANGUAGE pgsql $$ ... $$` - PL/pgSQL variant
     /// - `DO $$ ... $$ LANGUAGE plpgsql` - explicit language after body
     /// - `DO LANGUAGE sql $$ ... $$` - other languages (stored as raw body)
     ///
@@ -5634,7 +5744,9 @@ impl<'a> Parser<'a> {
         };
 
         // Parse the body (typically a dollar-quoted string)
+        let body_start = self.peek_token_ref().span;
         let body_expr = self.parse_expr()?;
+        let body_token = AttachedToken(body_start.union(&self.last_consumed_span()), None);
 
         // Check for LANGUAGE after body
         let language_after = if language_before.is_none() && self.parse_keyword(Keyword::LANGUAGE) {
@@ -5645,19 +5757,19 @@ impl<'a> Parser<'a> {
 
         let language = language_before.or(language_after);
 
-        // Re-parse as SQL/PSM block if language is plpgsql/pgsql or not specified
-        let should_reparse = match &language {
-            Some(lang) => Self::is_sql_psm_language(lang),
-            None => true,
-        };
+        // `DO` is the one form whose language defaults to PL/pgSQL.
+        let is_plpgsql = language
+            .as_ref()
+            .is_none_or(|language| Self::names_language(language, "plpgsql"));
         let body = match Self::extract_string_body(&body_expr) {
-            Some(source) if should_reparse => DoBody::Block(self.parse_pl_block(source)?),
+            Some(source) if is_plpgsql => DoBody::Block(self.parse_pl_block(source)?),
             _ => DoBody::RawBody(body_expr),
         };
 
         Ok(Statement::Do(DoStatement {
             token,
             language,
+            body_token,
             body,
         }))
     }
@@ -6115,28 +6227,21 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parses `WAIT FOR LSN '<lsn>' [ WITH ( TIMEOUT '<ms>' ) ]`
+    /// Parses `WAIT FOR LSN '<lsn>' [ WITH ( option [, ...] ) ]`
     pub fn parse_wait_for_lsn(&self) -> Result<Statement, ParserError> {
         let wait_token = self.attached_token_from_current();
         self.expect_keyword(Keyword::FOR)?;
         self.expect_keyword(Keyword::LSN)?;
-        let lsn = self.parse_literal_string()?;
-        let timeout_ms = if self.parse_keyword(Keyword::WITH) {
-            self.expect_token(&BorrowedToken::LParen)?;
-            let ident = self.parse_identifier()?;
-            if ident.value.to_uppercase() != "TIMEOUT" {
-                return self.expected("TIMEOUT", self.peek_token());
-            }
-            let value = self.parse_literal_string()?;
-            self.expect_token(&BorrowedToken::RParen)?;
-            Some(value)
+        let lsn = self.parse_string_constant()?;
+        let options = if self.parse_keyword(Keyword::WITH) {
+            self.parse_utility_options()?
         } else {
-            None
+            vec![]
         };
         Ok(Statement::WaitForLsn {
             wait_token,
             lsn,
-            timeout_ms,
+            options,
         })
     }
 
@@ -7654,29 +7759,6 @@ impl<'a> Parser<'a> {
             ])
     }
 
-    pub fn parse_utility_options(&self) -> Result<Vec<UtilityOption>, ParserError> {
-        self.expect_token(&BorrowedToken::LParen)?;
-        let options = self.parse_comma_separated(Self::parse_utility_option)?;
-        self.expect_token(&BorrowedToken::RParen)?;
-
-        Ok(options)
-    }
-
-    fn parse_utility_option(&self) -> Result<UtilityOption, ParserError> {
-        let name = self.parse_identifier()?;
-
-        let next_token = self.peek_token();
-        if next_token == BorrowedToken::Comma || next_token == BorrowedToken::RParen {
-            return Ok(UtilityOption { name, arg: None });
-        }
-        let arg = self.parse_expr()?;
-
-        Ok(UtilityOption {
-            name,
-            arg: Some(arg),
-        })
-    }
-
     fn try_parse_expr_sub_query(&self) -> Result<Option<Box<Query>>, ParserError> {
         if !self.peek_sub_query() {
             return Ok(None);
@@ -8435,7 +8517,7 @@ impl<'a> Parser<'a> {
         let match_keyword_present = self.parse_keyword(Keyword::MATCH);
 
         // Parse graph patterns
-        let patterns = self.parse_graph_patterns()?;
+        let patterns = GraphPatternParser::new(self).parse_graph_patterns()?;
 
         // Parse optional WHERE clause
         let where_clause = if self.parse_keyword(Keyword::WHERE) {
@@ -9342,13 +9424,21 @@ impl<'a> Parser<'a> {
     /// PostgreSQL's own refusal of `token`: `syntax error at or near "…"`, or
     /// `syntax error at end of input` when the statement ended.
     fn postgres_syntax_error(token: &TokenWithSpan<'_>) -> ParserError {
-        ParserError::GrammarRejection(GrammarRejection {
-            message: match token.token {
+        Self::postgres_rejection(
+            match token.token {
                 BorrowedToken::EOF => "syntax error at end of input".to_string(),
                 _ => format!("syntax error at or near \"{token}\""),
             },
+            token.span.start,
+        )
+    }
+
+    /// A refusal PostgreSQL's grammar raises in its own words at `location`.
+    fn postgres_rejection(message: impl Into<String>, location: Location) -> ParserError {
+        ParserError::GrammarRejection(GrammarRejection {
+            message: message.into(),
             hint: None,
-            location: token.span.start,
+            location,
             oracle_code: None,
         })
     }
@@ -11351,10 +11441,10 @@ impl<'a> Parser<'a> {
         )
     }
 
-    pub fn parse_actions_list(&self) -> Result<Vec<Action>, ParserError> {
+    pub fn parse_actions_list(&self) -> Result<Vec<AccessPrivilege>, ParserError> {
         let mut values = Vec::with_capacity(4);
         loop {
-            values.push(self.parse_grant_permission()?);
+            values.push(self.parse_access_privilege()?);
             if !self.consume_token(&BorrowedToken::Comma) {
                 break;
             } else if self.options.trailing_commas {
@@ -12347,12 +12437,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Returns true if the given language identifier is a SQL/PSM variant
-    /// that should be parsed as a structured block.
-    ///
-    /// Accepts both PL/pgSQL (`plpgsql`, `pgsql`) and standard SQL/PSM identifiers.
-    fn is_sql_psm_language(lang: &Ident) -> bool {
-        lang.value.eq_ignore_ascii_case("plpgsql") || lang.value.eq_ignore_ascii_case("pgsql")
+    /// Whether a `LANGUAGE` clause names `language`, whose name is lower case.
+    /// A quoted name is the name itself.
+    fn names_language(clause: &Ident, language: &str) -> bool {
+        match clause.quote_style {
+            None => clause.value.eq_ignore_ascii_case(language),
+            Some(_) => clause.value == language,
+        }
     }
 
     fn extract_string_body(expr: &Expr) -> Option<String> {
@@ -13568,7 +13659,7 @@ impl<'a> Parser<'a> {
     /// block, keeping the value itself as the body's source text. The body is
     /// read with the options the statement is read with: a client grammar
     /// the statement is written in is the grammar of the SQL its body runs.
-    fn parse_pl_block(&self, source: String) -> Result<PlBlock, ParserError> {
+    pub fn parse_pl_block(&self, source: String) -> Result<PlBlock, ParserError> {
         let dialect = self.dialect;
         let (options, block) = {
             let tokens = Tokenizer::new(dialect, &source)
@@ -13579,7 +13670,14 @@ impl<'a> Parser<'a> {
                 .with_tokens_with_locations(tokens);
             let _procedural = parser.enter_procedural_body();
             let options = parser.parse_pl_compile_options()?;
-            (options, parser.parse_sql_psm_block()?)
+            let block = parser.parse_sql_psm_block()?;
+            // One optional semicolon ends the body.
+            let _ = parser.consume_token(&BorrowedToken::SemiColon);
+            let rest = parser.peek_token_ref();
+            if rest.token != BorrowedToken::EOF {
+                return Err(Self::postgres_syntax_error(rest));
+            }
+            (options, block)
         };
         Ok(PlBlock {
             source,
@@ -13933,16 +14031,16 @@ impl<'a> Parser<'a> {
             }
         }
 
-        // Parse a string body as a PL/pgSQL block when the language is plpgsql
-        // or is absent: PostgreSQL defaults an unspecified language for a
-        // quoted body to PL/pgSQL, as the CREATE PROCEDURE and DO paths do. A
-        // body in any other language (e.g. LANGUAGE sql/c) stays an
-        // AsBeforeOptions string for the caller to interpret or reject.
-        let should_reparse = match &body.language {
-            Some(lang) => Self::is_sql_psm_language(lang),
-            None => true,
-        };
-        if should_reparse {
+        // Only `LANGUAGE plpgsql` makes a string body a PL/pgSQL block. A body
+        // in any other language, or without a LANGUAGE clause, which has no
+        // default for a string body, stays an AsBeforeOptions string for the
+        // caller to interpret or reject.
+        let reads_block = !self.options.string_routine_bodies
+            && body
+                .language
+                .as_ref()
+                .is_some_and(|language| Self::names_language(language, "plpgsql"));
+        if reads_block {
             for function_body in body.function_bodies.iter_mut() {
                 let body_str = match function_body {
                     CreateFunctionBody::AsBeforeOptions(ref expr) => {
@@ -14277,7 +14375,7 @@ impl<'a> Parser<'a> {
             None
         };
 
-        let characteristics = self.parse_constraint_characteristics()?;
+        let characteristics = self.parse_table_constraint_attributes()?;
 
         let mut referencing = vec![];
         if self.parse_keyword(Keyword::REFERENCING) {
@@ -14684,6 +14782,14 @@ impl<'a> Parser<'a> {
         if !with_options.is_empty() {
             options = CreateTableOptions::With(with_options);
         }
+        let tablespace = if materialized
+            && dialect_of!(self is PostgreSqlDialect)
+            && self.parse_keyword(Keyword::TABLESPACE)
+        {
+            Some(self.parse_identifier()?)
+        } else {
+            None
+        };
 
         // Oracle `DEFAULT COLLATION <name>`, the collation of a view column
         // whose expression derives none.
@@ -14911,6 +15017,7 @@ impl<'a> Parser<'a> {
             or_replace,
             if_not_exists,
             options,
+            tablespace,
             params: create_view_params,
             with_data,
             schemabinding,
@@ -15003,6 +15110,7 @@ impl<'a> Parser<'a> {
             or_replace,
             if_not_exists: false,
             options: CreateTableOptions::None,
+            tablespace: None,
             params: None,
             with_data: None,
             schemabinding: None,
@@ -15408,12 +15516,7 @@ impl<'a> Parser<'a> {
                 ColumnOption::Check(check) => {
                     constraints.push(TableConstraint::Check(CheckConstraint {
                         name: constraint.name.clone(),
-                        expr: check.expr.clone(),
-                        enforced: check.enforced,
-                        no_inherit: check.no_inherit || constraint.no_inherit,
-                        not_valid: check.not_valid,
-                        open_paren: check.open_paren.clone(),
-                        close_paren: check.close_paren.clone(),
+                        ..check.clone()
                     }))
                 }
                 _ => {}
@@ -17460,8 +17563,19 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// The cursor `OPEN`, `CLOSE` and Oracle's `FETCH` name. A PL/SQL cursor
+    /// may be a package's, whose name the package qualifies; every other
+    /// cursor has a simple name.
+    fn parse_cursor_name(&self) -> Result<ObjectName, ParserError> {
+        if self.dialect.is::<OracleDialect>() {
+            self.parse_object_name(false)
+        } else {
+            Ok(ObjectName::from(vec![self.parse_identifier()?]))
+        }
+    }
+
     fn parse_plsql_fetch(&self) -> Result<Statement, ParserError> {
-        let cursor = self.parse_identifier()?;
+        let cursor = self.parse_cursor_name()?;
         let bulk_collect = self.parse_keywords(&[Keyword::BULK, Keyword::COLLECT]);
         self.expect_keyword(Keyword::INTO)?;
         let targets = self.parse_comma_separated(Parser::parse_pl_into_target)?;
@@ -18783,7 +18897,7 @@ impl<'a> Parser<'a> {
                 self.parse_object_name(false)?,
             )))
         } else if self.parse_keywords(&[Keyword::NOT, Keyword::NULL]) {
-            if self.parse_keywords(&[Keyword::NO, Keyword::INHERIT]) {
+            if self.parse_no_inherit() {
                 Ok(Some(ColumnOption::NotNullNoInherit))
             } else {
                 Ok(Some(ColumnOption::NotNull))
@@ -18832,7 +18946,7 @@ impl<'a> Parser<'a> {
                 },
             )))
         } else if self.parse_keywords(&[Keyword::PRIMARY, Keyword::KEY]) {
-            let index_details = self.parse_index_constraint_details()?.into_option();
+            let index_details = self.parse_column_key_details()?.into_option();
             let characteristics = self.parse_constraint_characteristics()?;
             Ok(Some(
                 PrimaryKeyConstraint {
@@ -18849,7 +18963,7 @@ impl<'a> Parser<'a> {
             ))
         } else if self.parse_keyword(Keyword::UNIQUE) {
             let nulls_distinct = self.parse_optional_nulls_distinct()?;
-            let index_details = self.parse_index_constraint_details()?.into_option();
+            let index_details = self.parse_column_key_details()?.into_option();
             let characteristics = self.parse_constraint_characteristics()?;
             Ok(Some(
                 UniqueConstraint {
@@ -18918,14 +19032,17 @@ impl<'a> Parser<'a> {
             // since `CHECK` requires parentheses, we can parse the inner expression in ParserState::Normal
             let expr: Expr = self.with_state(ParserState::Normal, |p| p.parse_expr())?;
             let close_paren = AttachedToken::from(self.expect_token(&BorrowedToken::RParen)?);
-            let no_inherit = self.parse_keywords(&[Keyword::NO, Keyword::INHERIT]);
+            // Any other attribute is a column qualifier of its own.
+            let characteristics = ConstraintCharacteristics {
+                no_inherit: self.parse_no_inherit(),
+                ..ConstraintCharacteristics::default()
+            }
+            .into_option();
             Ok(Some(
                 CheckConstraint {
                     name: None, // Column-level check constraints don't have names
                     expr: Box::new(expr),
-                    enforced: None, // Could be extended later to support MySQL ENFORCED/NOT ENFORCED
-                    no_inherit,
-                    not_valid: false,
+                    characteristics,
                     open_paren,
                     close_paren,
                 }
@@ -18992,6 +19109,8 @@ impl<'a> Parser<'a> {
             )))
         } else if self.parse_keyword(Keyword::INVISIBLE) {
             Ok(Some(ColumnOption::Invisible))
+        } else if self.dialect.is::<OracleDialect>() {
+            self.parse_column_constraint_attribute()
         } else {
             self.parse_pg_column_option()
         }
@@ -19030,7 +19149,7 @@ impl<'a> Parser<'a> {
         if self.parse_keywords(&[Keyword::ALWAYS, Keyword::AS, Keyword::IDENTITY]) {
             let mut sequence_options = vec![];
             if self.expect_token(&BorrowedToken::LParen).is_ok() {
-                sequence_options = self.parse_create_sequence_options()?;
+                sequence_options = self.parse_sequence_options()?;
                 self.expect_token(&BorrowedToken::RParen)?;
             }
             Ok(Some(ColumnOption::Generated {
@@ -19052,7 +19171,7 @@ impl<'a> Parser<'a> {
         {
             let mut sequence_options = vec![];
             if self.expect_token(&BorrowedToken::LParen).is_ok() {
-                sequence_options = self.parse_create_sequence_options()?;
+                sequence_options = self.parse_sequence_options()?;
                 self.expect_token(&BorrowedToken::RParen)?;
             }
             Ok(Some(ColumnOption::Generated {
@@ -19070,7 +19189,7 @@ impl<'a> Parser<'a> {
         ]) {
             let mut sequence_options = vec![];
             if self.expect_token(&BorrowedToken::LParen).is_ok() {
-                sequence_options = self.parse_create_sequence_options()?;
+                sequence_options = self.parse_sequence_options()?;
                 self.expect_token(&BorrowedToken::RParen)?;
             }
             Ok(Some(ColumnOption::Generated {
@@ -19188,57 +19307,21 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parse the attributes that follow a key or foreign key written on a
+    /// column. Each is read at most once: a repeated one is left for the
+    /// column's own list of qualifiers, where PostgreSQL reports it.
     pub fn parse_constraint_characteristics(
         &self,
     ) -> Result<Option<ConstraintCharacteristics>, ParserError> {
-        self.parse_constraint_attributes(false, false)
-    }
-
-    /// Parse the attributes after a PRIMARY KEY, UNIQUE or EXCLUDE
-    /// constraint. PostgreSQL's grammar takes `NOT VALID` and `NO INHERIT`
-    /// among them, in any order, and refuses them only afterwards, so they
-    /// are kept for that refusal.
-    fn parse_index_constraint_characteristics(
-        &self,
-    ) -> Result<Option<ConstraintCharacteristics>, ParserError> {
-        let postgres = dialect_of!(self is PostgreSqlDialect);
-        self.parse_constraint_attributes(postgres, postgres)
-    }
-
-    /// Parse constraint attributes in any order. `NOT VALID` and `NO
-    /// INHERIT` are read only when `not_valid` and `no_inherit` allow them.
-    fn parse_constraint_attributes(
-        &self,
-        not_valid: bool,
-        no_inherit: bool,
-    ) -> Result<Option<ConstraintCharacteristics>, ParserError> {
         let mut cc = ConstraintCharacteristics::default();
-
         loop {
-            if not_valid && !cc.not_valid && self.parse_keywords(&[Keyword::NOT, Keyword::VALID]) {
-                cc.not_valid = true;
-                continue;
-            }
-            if no_inherit
-                && !cc.no_inherit
-                && self.parse_keywords(&[Keyword::NO, Keyword::INHERIT])
-            {
-                cc.no_inherit = true;
-                continue;
-            }
             if cc.deferrable.is_none() && self.parse_keywords(&[Keyword::NOT, Keyword::DEFERRABLE])
             {
                 cc.deferrable = Some(false);
             } else if cc.deferrable.is_none() && self.parse_keyword(Keyword::DEFERRABLE) {
                 cc.deferrable = Some(true);
             } else if cc.initially.is_none() && self.parse_keyword(Keyword::INITIALLY) {
-                if self.parse_keyword(Keyword::DEFERRED) {
-                    cc.initially = Some(DeferrableInitial::Deferred);
-                } else if self.parse_keyword(Keyword::IMMEDIATE) {
-                    cc.initially = Some(DeferrableInitial::Immediate);
-                } else {
-                    self.expected("one of DEFERRED or IMMEDIATE", self.peek_token())?;
-                }
+                cc.initially = Some(self.parse_initial_deferral()?);
             } else if cc.enforced.is_none() && self.parse_keyword(Keyword::ENFORCED) {
                 cc.enforced = Some(true);
             } else if cc.enforced.is_none()
@@ -19246,37 +19329,95 @@ impl<'a> Parser<'a> {
             {
                 cc.enforced = Some(false);
             } else {
-                break;
+                return Ok(cc.into_option());
             }
         }
+    }
 
-        if cc != ConstraintCharacteristics::default() {
-            Ok(Some(cc))
-        } else {
-            Ok(None)
+    /// Parse the attributes that follow a table constraint, a constraint
+    /// trigger's event or `ALTER CONSTRAINT`'s name: PostgreSQL's
+    /// `ConstraintAttributeSpec`. They come in any order and may repeat, but
+    /// not contradict each other. Oracle has neither `NOT VALID` nor `NO
+    /// INHERIT`.
+    fn parse_table_constraint_attributes(
+        &self,
+    ) -> Result<Option<ConstraintCharacteristics>, ParserError> {
+        let mut cc = ConstraintCharacteristics::default();
+        loop {
+            let location = self.peek_token_ref().span.start;
+            let agrees = if self.parse_keywords(&[Keyword::NOT, Keyword::DEFERRABLE]) {
+                !cc.deferrable.replace(false).unwrap_or(false)
+            } else if self.parse_keyword(Keyword::DEFERRABLE) {
+                cc.deferrable.replace(true).unwrap_or(true)
+            } else if self.parse_keyword(Keyword::INITIALLY) {
+                let initially = self.parse_initial_deferral()?;
+                cc.initially.replace(initially).unwrap_or(initially) == initially
+            } else if self.parse_keywords(&[Keyword::NOT, Keyword::ENFORCED]) {
+                !cc.enforced.replace(false).unwrap_or(false)
+            } else if self.parse_keyword(Keyword::ENFORCED) {
+                cc.enforced.replace(true).unwrap_or(true)
+            } else if !self.dialect.is::<OracleDialect>()
+                && self.parse_keywords(&[Keyword::NOT, Keyword::VALID])
+            {
+                cc.not_valid = true;
+                true
+            } else if self.parse_no_inherit() {
+                cc.no_inherit = true;
+                true
+            } else {
+                return Ok(cc.into_option());
+            };
+            if !agrees {
+                return Err(Self::postgres_rejection(
+                    "conflicting constraint properties",
+                    location,
+                ));
+            }
         }
     }
 
-    /// Parse a table constraint in a `CREATE [FOREIGN] TABLE` element list. In
-    /// PostgreSQL a CHECK or FOREIGN KEY constraint there takes a trailing
-    /// `NOT VALID` and records it on itself.
-    pub fn parse_optional_table_constraint(&self) -> Result<Option<TableConstraint>, ParserError> {
-        self.parse_optional_constraint(dialect_of!(self is PostgreSqlDialect))
+    /// Parse `NO INHERIT` after a constraint. Oracle has no table inheritance.
+    fn parse_no_inherit(&self) -> bool {
+        !self.dialect.is::<OracleDialect>() && self.parse_keywords(&[Keyword::NO, Keyword::INHERIT])
     }
 
-    /// Parse the constraint of `ALTER TABLE ... ADD` or `ALTER DOMAIN ...
-    /// ADD`. Those operations record a trailing `NOT VALID` themselves, so a
-    /// CHECK or FOREIGN KEY constraint here leaves it unread.
-    fn parse_optional_added_constraint(&self) -> Result<Option<TableConstraint>, ParserError> {
-        self.parse_optional_constraint(false)
+    /// Parse the `DEFERRED` or `IMMEDIATE` after `INITIALLY`.
+    fn parse_initial_deferral(&self) -> Result<DeferrableInitial, ParserError> {
+        Ok(
+            match self.expect_one_of_keywords(&[Keyword::DEFERRED, Keyword::IMMEDIATE])? {
+                Keyword::DEFERRED => DeferrableInitial::Deferred,
+                _ => DeferrableInitial::Immediate,
+            },
+        )
     }
 
-    /// Parse a table constraint; `not_valid` says whether a CHECK or FOREIGN
-    /// KEY constraint reads a trailing `NOT VALID` as its own.
-    fn parse_optional_constraint(
+    /// Parse the constraint of `ALTER TABLE ... ADD` or `ALTER DOMAIN ... ADD`
+    /// and whether that operation declares it `NOT VALID`. A CHECK, NOT NULL or
+    /// FOREIGN KEY constraint gives its own `NOT VALID` to the operation; an
+    /// index constraint, which cannot have it, keeps it for the refusal.
+    fn parse_optional_added_constraint(
         &self,
-        not_valid: bool,
-    ) -> Result<Option<TableConstraint>, ParserError> {
+    ) -> Result<Option<(TableConstraint, bool)>, ParserError> {
+        let Some(mut constraint) = self.parse_optional_table_constraint()? else {
+            return Ok(None);
+        };
+        let characteristics = match &mut constraint {
+            TableConstraint::Check(check) => Some(&mut check.characteristics),
+            TableConstraint::NotNull(not_null) => Some(&mut not_null.characteristics),
+            TableConstraint::ForeignKey(foreign_key) => Some(&mut foreign_key.characteristics),
+            _ => None,
+        };
+        let mut not_valid = false;
+        if let Some(characteristics) = characteristics {
+            let mut written = characteristics.unwrap_or_default();
+            not_valid = core::mem::take(&mut written.not_valid);
+            *characteristics = written.into_option();
+        }
+        Ok(Some((constraint, not_valid)))
+    }
+
+    /// Parse a table constraint with every attribute written after it.
+    pub fn parse_optional_table_constraint(&self) -> Result<Option<TableConstraint>, ParserError> {
         let name = if self.parse_keyword(Keyword::CONSTRAINT) {
             Some(self.parse_identifier()?)
         } else {
@@ -19302,7 +19443,7 @@ impl<'a> Parser<'a> {
                 let nulls_distinct_before = self.parse_optional_nulls_distinct()?;
 
                 if let Some(using_index) = self.parse_constraint_existing_index()? {
-                    let characteristics = self.parse_index_constraint_characteristics()?;
+                    let characteristics = self.parse_table_constraint_attributes()?;
                     return Ok(Some(
                         UniqueConstraint {
                             name,
@@ -19342,7 +19483,7 @@ impl<'a> Parser<'a> {
 
                 let index_details = self.parse_index_constraint_details()?.into_option();
                 let index_options = self.parse_index_options()?;
-                let characteristics = self.parse_index_constraint_characteristics()?;
+                let characteristics = self.parse_table_constraint_attributes()?;
                 Ok(Some(
                     UniqueConstraint {
                         name,
@@ -19364,7 +19505,7 @@ impl<'a> Parser<'a> {
                 self.expect_keyword_is(Keyword::KEY)?;
 
                 if let Some(using_index) = self.parse_constraint_existing_index()? {
-                    let characteristics = self.parse_index_constraint_characteristics()?;
+                    let characteristics = self.parse_table_constraint_attributes()?;
                     return Ok(Some(
                         PrimaryKeyConstraint {
                             name,
@@ -19392,7 +19533,7 @@ impl<'a> Parser<'a> {
                     self.parse_primary_key_columns_with_overlaps()?;
                 let index_details = self.parse_index_constraint_details()?.into_option();
                 let index_options = self.parse_index_options()?;
-                let characteristics = self.parse_index_constraint_characteristics()?;
+                let characteristics = self.parse_table_constraint_attributes()?;
                 Ok(Some(
                     PrimaryKeyConstraint {
                         name,
@@ -19436,7 +19577,7 @@ impl<'a> Parser<'a> {
                     }
                 }
 
-                let characteristics = self.parse_constraint_attributes(not_valid, false)?;
+                let characteristics = self.parse_table_constraint_attributes()?;
 
                 Ok(Some(
                     ForeignKeyConstraint {
@@ -19482,36 +19623,13 @@ impl<'a> Parser<'a> {
                 let expr = Box::new(self.parse_expr()?);
                 let close_paren = AttachedToken::from(self.expect_token(&BorrowedToken::RParen)?);
 
-                // The attributes may come in any order, each at most once.
-                let mut no_inherit = false;
-                let mut enforced = None;
-                let mut check_not_valid = false;
-                loop {
-                    if !no_inherit && self.parse_keywords(&[Keyword::NO, Keyword::INHERIT]) {
-                        no_inherit = true;
-                    } else if enforced.is_none() && self.parse_keyword(Keyword::ENFORCED) {
-                        enforced = Some(true);
-                    } else if enforced.is_none()
-                        && self.parse_keywords(&[Keyword::NOT, Keyword::ENFORCED])
-                    {
-                        enforced = Some(false);
-                    } else if not_valid
-                        && !check_not_valid
-                        && self.parse_keywords(&[Keyword::NOT, Keyword::VALID])
-                    {
-                        check_not_valid = true;
-                    } else {
-                        break;
-                    }
-                }
+                let characteristics = self.parse_table_constraint_attributes()?;
 
                 Ok(Some(
                     CheckConstraint {
                         name,
                         expr,
-                        enforced,
-                        no_inherit,
-                        not_valid: check_not_valid,
+                        characteristics,
                         open_paren,
                         close_paren,
                     }
@@ -19552,7 +19670,7 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
-                let characteristics = self.parse_index_constraint_characteristics()?;
+                let characteristics = self.parse_table_constraint_attributes()?;
                 Ok(Some(
                     ExcludeConstraint {
                         name,
@@ -20116,8 +20234,7 @@ impl<'a> Parser<'a> {
                 let columns = self.parse_comma_separated(Parser::parse_column_def)?;
                 self.expect_token(&BorrowedToken::RParen)?;
                 AlterTableOperation::OracleAddColumns { columns }
-            } else if let Some(constraint) = self.parse_optional_added_constraint()? {
-                let not_valid = self.parse_keywords(&[Keyword::NOT, Keyword::VALID]);
+            } else if let Some((constraint, not_valid)) = self.parse_optional_added_constraint()? {
                 AlterTableOperation::AddConstraint {
                     constraint,
                     not_valid,
@@ -20499,7 +20616,7 @@ impl<'a> Parser<'a> {
 
                 if self.peek_token().token == BorrowedToken::LParen {
                     self.expect_token(&BorrowedToken::LParen)?;
-                    sequence_options = Some(self.parse_create_sequence_options()?);
+                    sequence_options = Some(self.parse_sequence_options()?);
                     self.expect_token(&BorrowedToken::RParen)?;
                 }
 
@@ -20998,65 +21115,14 @@ impl<'a> Parser<'a> {
                 name,
                 if_exists,
                 sequence_options: vec![],
-                owned_by: None,
                 operation: Some(operation),
             });
         }
-        let mut sequence_options = Vec::new();
-        if self.parse_keyword(Keyword::AS) {
-            sequence_options.push(SequenceOptions::As(self.parse_data_type()?));
-        }
-        let mut owned_by: Option<ObjectName> = None;
-
-        // Parse sequence options (RESTART, OWNED BY, plus the standard
-        // CREATE SEQUENCE options: INCREMENT, MINVALUE, MAXVALUE, START,
-        // CACHE, CYCLE).
-        loop {
-            if self.parse_keyword(Keyword::RESTART) {
-                let with = self.parse_keyword(Keyword::WITH);
-                let value = if with
-                    || self.peek_token() != BorrowedToken::SemiColon
-                        && self.peek_token() != BorrowedToken::EOF
-                        && !self.peek_keyword(Keyword::OWNED)
-                        && !self.peek_keyword(Keyword::INCREMENT)
-                        && !self.peek_keyword(Keyword::MINVALUE)
-                        && !self.peek_keyword(Keyword::MAXVALUE)
-                        && !self.peek_keyword(Keyword::START)
-                        && !self.peek_keyword(Keyword::CACHE)
-                        && !self.peek_keyword(Keyword::NO)
-                        && !self.peek_keyword(Keyword::CYCLE)
-                {
-                    if with {
-                        Some(self.parse_expr()?)
-                    } else {
-                        self.maybe_parse(|p| p.parse_expr())?
-                    }
-                } else {
-                    None
-                };
-                sequence_options.push(SequenceOptions::Restart { with, value });
-                continue;
-            }
-
-            if self.parse_keyword(Keyword::OWNED) {
-                self.expect_keyword(Keyword::BY)?;
-                owned_by = Some(self.parse_object_name(false)?);
-                continue;
-            }
-
-            let extra_options = self.parse_create_sequence_options()?;
-            if extra_options.is_empty() {
-                break;
-            }
-            sequence_options.extend(extra_options);
-        }
-
         Ok(Statement::AlterSequence {
             token,
             name,
             if_exists,
-            sequence_options,
-            owned_by,
+            sequence_options: self.parse_sequence_options()?,
             operation: None,
         })
     }
@@ -21513,7 +21579,7 @@ impl<'a> Parser<'a> {
         } else {
             // PostgreSQL's pre-9.0 `COPY BINARY table`, `FORMAT binary`.
             if self.parse_keyword(Keyword::BINARY) {
-                options.push(CopyOption::Format(Ident::new("binary")));
+                options.push(Self::copy_format_option("binary"));
             }
             let table_name = self.parse_object_name(false)?;
             let columns = self.parse_parenthesized_column_list(Optional, false)?;
@@ -21542,11 +21608,11 @@ impl<'a> Parser<'a> {
             CopyTarget::Stdout
         } else if self.parse_keyword(Keyword::PROGRAM) {
             CopyTarget::Program {
-                command: self.parse_literal_string()?,
+                command: self.parse_string_constant()?,
             }
         } else {
             CopyTarget::File {
-                filename: self.parse_literal_string()?,
+                filename: self.parse_string_constant()?,
             }
         };
         // `[USING] DELIMITERS 'c'`, PostgreSQL's oldest spelling of the
@@ -21559,17 +21625,16 @@ impl<'a> Parser<'a> {
                 self.parse_keyword(Keyword::DELIMITERS)
             };
             if delimiters {
-                options.push(CopyOption::Delimiter(self.parse_literal_char()?));
+                options.push(self.parse_copy_legacy_string("delimiter")?);
             }
         }
         let _ = self.parse_keyword(Keyword::WITH); // [ WITH ]
-        // Either the parenthesized option list or PostgreSQL's pre-9.0 list
-        // of option words, read into the same options. A word that is no
-        // option of either (`GZIP`, `FORMAT csv` unparenthesized, `OIDS`)
-        // is left for the end of the statement to refuse where it stands.
-        if self.consume_token(&BorrowedToken::LParen) {
-            options.extend(self.parse_comma_separated(Parser::parse_copy_option)?);
-            self.expect_token(&BorrowedToken::RParen)?;
+                                                   // Either the parenthesized option list or PostgreSQL's pre-9.0 list
+                                                   // of option words, read into the same options. A word that is no
+                                                   // option of either (`GZIP`, `FORMAT csv` unparenthesized, `OIDS`)
+                                                   // is left for the end of the statement to refuse where it stands.
+        if self.peek_token_ref().token == BorrowedToken::LParen {
+            options.extend(self.parse_copy_options()?);
         } else {
             while let Some(option) = self.parse_copy_legacy_item()? {
                 options.push(option);
@@ -21620,7 +21685,7 @@ impl<'a> Parser<'a> {
     /// word is no such item.
     ///
     /// <https://www.postgresql.org/docs/current/sql-copy.html#id-1.9.3.55.11>
-    fn parse_copy_legacy_item(&self) -> Result<Option<CopyOption>, ParserError> {
+    fn parse_copy_legacy_item(&self) -> Result<Option<UtilityOption>, ParserError> {
         let Some(keyword) = self.parse_one_of_keywords(&[
             Keyword::BINARY,
             Keyword::CSV,
@@ -21635,58 +21700,80 @@ impl<'a> Parser<'a> {
         ]) else {
             return Ok(None);
         };
+        let flag = |name: &str| UtilityOption {
+            name: Ident::new(name),
+            arg: None,
+        };
         let option = match keyword {
-            Keyword::BINARY => CopyOption::Format(Ident::new("binary")),
-            Keyword::CSV => CopyOption::Format(Ident::new("csv")),
-            Keyword::FREEZE => CopyOption::Freeze(true),
-            Keyword::HEADER => CopyOption::Header(true),
+            Keyword::BINARY => Self::copy_format_option("binary"),
+            Keyword::CSV => Self::copy_format_option("csv"),
+            Keyword::FREEZE => flag("freeze"),
+            Keyword::HEADER => flag("header"),
+            Keyword::ENCODING => self.parse_copy_legacy_string("encoding")?,
             Keyword::DELIMITER => {
                 let _ = self.parse_keyword(Keyword::AS);
-                CopyOption::Delimiter(self.parse_literal_char()?)
+                self.parse_copy_legacy_string("delimiter")?
             }
             Keyword::NULL => {
                 let _ = self.parse_keyword(Keyword::AS);
-                CopyOption::Null(self.parse_literal_string()?)
+                self.parse_copy_legacy_string("null")?
             }
             Keyword::QUOTE => {
                 let _ = self.parse_keyword(Keyword::AS);
-                CopyOption::Quote(self.parse_literal_char()?)
+                self.parse_copy_legacy_string("quote")?
             }
             Keyword::ESCAPE => {
                 let _ = self.parse_keyword(Keyword::AS);
-                CopyOption::Escape(self.parse_literal_char()?)
+                self.parse_copy_legacy_string("escape")?
             }
-            Keyword::ENCODING => CopyOption::Encoding(self.parse_literal_string()?),
             // FORCE, the one keyword left.
             _ => {
-                if self.parse_keyword(Keyword::QUOTE) {
-                    CopyOption::ForceQuote(self.parse_copy_legacy_force_columns()?)
+                let name = if self.parse_keyword(Keyword::QUOTE) {
+                    "force_quote"
                 } else if self.parse_keywords(&[Keyword::NOT, Keyword::NULL]) {
-                    CopyOption::ForceNotNull(self.parse_copy_legacy_force_columns()?)
+                    "force_not_null"
                 } else {
                     self.expect_keyword_is(Keyword::NULL)?;
-                    CopyOption::ForceNull(self.parse_copy_legacy_force_columns()?)
+                    "force_null"
+                };
+                // `*` or an unparenthesized list: `FORCE QUOTE (a)` is a
+                // syntax error at the parenthesis.
+                let columns = if self.consume_token(&BorrowedToken::Mul) {
+                    UtilityOptionArg::Star
+                } else {
+                    UtilityOptionArg::List(self.parse_comma_separated(|parser| {
+                        Ok(UtilityOptionArg::Word(parser.parse_identifier()?))
+                    })?)
+                };
+                UtilityOption {
+                    name: Ident::new(name),
+                    arg: Some(columns),
                 }
             }
         };
         Ok(Some(option))
     }
 
-    /// The columns of a pre-9.0 `FORCE` item: `*` or an unparenthesized
-    /// list (`FORCE QUOTE (a)` is a syntax error at the parenthesis).
-    fn parse_copy_legacy_force_columns(&self) -> Result<CopyForceColumns, ParserError> {
-        if self.consume_token(&BorrowedToken::Mul) {
-            return Ok(CopyForceColumns::All);
+    /// The string constant of a pre-9.0 COPY item, as the option `name`.
+    fn parse_copy_legacy_string(&self, name: &str) -> Result<UtilityOption, ParserError> {
+        Ok(UtilityOption {
+            name: Ident::new(name),
+            arg: Some(UtilityOptionArg::String(self.parse_string_constant()?)),
+        })
+    }
+
+    /// The option `FORMAT name` that a pre-9.0 COPY writes as `name` alone.
+    fn copy_format_option(name: &str) -> UtilityOption {
+        UtilityOption {
+            name: Ident::new("format"),
+            arg: Some(UtilityOptionArg::Word(Ident::new(name))),
         }
-        Ok(CopyForceColumns::Columns(
-            self.parse_comma_separated(|parser| parser.parse_identifier())?,
-        ))
     }
 
     /// Parse [Statement::Open]
     fn parse_open(&self) -> Result<Statement, ParserError> {
         self.expect_keyword(Keyword::OPEN)?;
-        let cursor_name = self.parse_identifier()?;
+        let cursor_name = self.parse_cursor_name()?;
 
         // PL/pgSQL: OPEN unbound_cursorvar [ [ NO ] SCROLL ] FOR ...
         let scroll = if self.parse_keywords(&[Keyword::NO, Keyword::SCROLL]) {
@@ -21773,90 +21860,12 @@ impl<'a> Parser<'a> {
         let cursor = if self.parse_keyword(Keyword::ALL) {
             CloseCursor::All
         } else {
-            let name = self.parse_identifier()?;
-
-            CloseCursor::Specific { name }
+            CloseCursor::Specific {
+                name: self.parse_cursor_name()?,
+            }
         };
 
         Ok(Statement::Close { cursor })
-    }
-
-    fn parse_copy_option(&self) -> Result<CopyOption, ParserError> {
-        let ret = match self.parse_one_of_keywords(&[
-            Keyword::FORMAT,
-            Keyword::FREEZE,
-            Keyword::DELIMITER,
-            Keyword::NULL,
-            Keyword::HEADER,
-            Keyword::QUOTE,
-            Keyword::ESCAPE,
-            Keyword::FORCE_QUOTE,
-            Keyword::FORCE_NOT_NULL,
-            Keyword::FORCE_NULL,
-            Keyword::ENCODING,
-            Keyword::ON_ERROR,
-            Keyword::REJECT_LIMIT,
-            Keyword::MAX_REJECT_ROWS,
-            Keyword::LOG_VERBOSITY,
-            Keyword::DEFAULT,
-        ]) {
-            Some(Keyword::FORMAT) => CopyOption::Format(self.parse_identifier()?),
-            Some(Keyword::FREEZE) => {
-                CopyOption::Freeze(self.parse_optional_copy_boolean().unwrap_or(true))
-            }
-            Some(Keyword::DELIMITER) => CopyOption::Delimiter(self.parse_literal_char()?),
-            Some(Keyword::NULL) => CopyOption::Null(self.parse_literal_string()?),
-            Some(Keyword::HEADER) => {
-                if self.parse_keyword(Keyword::MATCH) {
-                    CopyOption::HeaderMatch
-                } else {
-                    CopyOption::Header(self.parse_optional_copy_boolean().unwrap_or(true))
-                }
-            }
-            Some(Keyword::QUOTE) => CopyOption::Quote(self.parse_literal_char()?),
-            Some(Keyword::ESCAPE) => CopyOption::Escape(self.parse_literal_char()?),
-            Some(Keyword::FORCE_QUOTE) => CopyOption::ForceQuote(self.parse_copy_force_columns()?),
-            Some(Keyword::FORCE_NOT_NULL) => {
-                CopyOption::ForceNotNull(self.parse_copy_force_columns()?)
-            }
-            Some(Keyword::FORCE_NULL) => CopyOption::ForceNull(self.parse_copy_force_columns()?),
-            Some(Keyword::ENCODING) => CopyOption::Encoding(self.parse_literal_string()?),
-            Some(Keyword::ON_ERROR) => CopyOption::OnError(self.parse_identifier()?),
-            Some(Keyword::REJECT_LIMIT) => CopyOption::RejectLimit(self.parse_literal_uint()?),
-            Some(Keyword::MAX_REJECT_ROWS) => CopyOption::MaxRejectRows(self.parse_literal_uint()?),
-            Some(Keyword::LOG_VERBOSITY) => CopyOption::LogVerbosity(self.parse_identifier()?),
-            Some(Keyword::DEFAULT) => CopyOption::Default(self.parse_literal_string()?),
-            _ => self.expected("option", self.peek_token())?,
-        };
-        Ok(ret)
-    }
-
-    /// The columns of a parenthesized `FORCE_QUOTE`, `FORCE_NOT_NULL` or
-    /// `FORCE_NULL` option: `*` or a parenthesized list.
-    fn parse_copy_force_columns(&self) -> Result<CopyForceColumns, ParserError> {
-        if self.consume_token(&BorrowedToken::Mul) {
-            return Ok(CopyForceColumns::All);
-        }
-        Ok(CopyForceColumns::Columns(
-            self.parse_parenthesized_column_list(Mandatory, false)?,
-        ))
-    }
-
-    /// Parse PostgreSQL's canonical boolean option spellings without
-    /// consuming a token when the option omits its optional value.
-    fn parse_optional_copy_boolean(&self) -> Option<bool> {
-        let value = match &self.peek_token_ref().token {
-            BorrowedToken::Word(word) => match word.value.to_ascii_lowercase().as_str() {
-                "true" | "on" | "yes" => true,
-                "false" | "off" | "no" => false,
-                _ => return None,
-            },
-            BorrowedToken::Number(value, false) if value == "1" => true,
-            BorrowedToken::Number(value, false) if value == "0" => false,
-            _ => return None,
-        };
-        self.next_token();
-        Some(value)
     }
 
     fn parse_copy_legacy_option(&self) -> Result<CopyLegacyOption, ParserError> {
@@ -25917,17 +25926,20 @@ impl<'a> Parser<'a> {
                 snapshot: None,
                 session: false,
             }));
-        } else if self.parse_keyword(Keyword::AUTHORIZATION) {
-            let auth_value = if self.parse_keyword(Keyword::DEFAULT) {
+        } else if scope != Some(ContextModifier::Global)
+            && (self.parse_keywords(&[Keyword::SESSION, Keyword::AUTHORIZATION])
+                || scope == Some(ContextModifier::Session)
+                    && self.parse_keyword(Keyword::AUTHORIZATION))
+        {
+            let kind = if self.parse_keyword(Keyword::DEFAULT) {
                 SetSessionAuthorizationParamKind::Default
             } else {
-                let value = self.parse_identifier()?;
-                SetSessionAuthorizationParamKind::User(value)
+                SetSessionAuthorizationParamKind::User(self.parse_identifier()?)
             };
             return Ok(wrap_set(Set::SetSessionAuthorization(
                 SetSessionAuthorizationParam {
-                    scope: scope.expect("SET ... AUTHORIZATION must have a scope"),
-                    kind: auth_value,
+                    scope: scope.unwrap_or(ContextModifier::Session),
+                    kind,
                 },
             )));
         }
@@ -27336,7 +27348,7 @@ impl<'a> Parser<'a> {
 
     /// Parse `MATCH <path patterns> [WHERE expr] [ONE ROW PER ...] [COLUMNS (...)]`.
     fn parse_graph_match_clause(&self) -> Result<GraphMatchClause, ParserError> {
-        let patterns = self.parse_graph_patterns()?;
+        let patterns = GraphPatternParser::new(self).parse_graph_patterns()?;
 
         let where_clause = if self.parse_keyword(Keyword::WHERE) {
             Some(self.parse_expr()?)
@@ -27483,508 +27495,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse one or more graph patterns (node/edge chains)
-    fn parse_graph_patterns(&self) -> Result<Vec<GraphPattern>, ParserError> {
-        let mut patterns = vec![];
-
-        loop {
-            let pattern = self.parse_single_graph_pattern()?;
-            patterns.push(pattern);
-
-            if !self.consume_token(&BorrowedToken::Comma) {
-                break;
-            }
-        }
-
-        Ok(patterns)
-    }
-
-    /// Parse a single graph pattern (chain of nodes and edges)
-    fn parse_single_graph_pattern(&self) -> Result<GraphPattern, ParserError> {
-        // Check for path variable binding: `p = pattern`
-        let path_variable = if self.peek_token().token != BorrowedToken::LParen {
-            // Could be a path variable
-            let checkpoint = self.index.get();
-            if let Ok(ident) = self.parse_identifier() {
-                if self.consume_token(&BorrowedToken::Eq) {
-                    // It's a path variable binding
-                    Some(ident)
-                } else {
-                    // Not a path variable, backtrack
-                    self.index.set(checkpoint);
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let (path_finding, path_mode) = self.parse_path_pattern_prefix()?;
-        let expr = self.parse_graph_pattern_chain()?;
-        Ok(GraphPattern {
-            path_variable,
-            path_finding,
-            path_mode,
-            expr,
-        })
-    }
-
-    /// Parse a graph pattern expression (chain, alternation, or group)
-    fn parse_graph_pattern_chain(&self) -> Result<GraphPatternExpr, ParserError> {
-        // Check if this starts with `(` - could be a node or a grouped/alternation pattern
-        if self.peek_token().token == BorrowedToken::LParen {
-            // Look ahead to distinguish between node pattern (a) and grouped pattern ((pattern) or (-[...]->))
-            let checkpoint = self.index.get();
-            self.next_token(); // consume (
-            let next = self.peek_token().token.clone();
-            self.index.set(checkpoint); // backtrack
-
-            // If next token is '(' or '-' or '<', it's a grouped pattern, not a node
-            if next == BorrowedToken::LParen
-                || next == BorrowedToken::Minus
-                || next == BorrowedToken::Lt
-            {
-                // Grouped or alternation pattern at the start: ((pattern)) or (-[]->)
-                return self.parse_graph_pattern_grouped();
-            }
-        }
-
-        // Parse a chain using the primary parser (which handles subpatterns)
-        self.parse_graph_pattern_primary()
-    }
-
-    /// Parse grouped/alternation pattern: ((a)-[]->(b) | (a)-[]->(c)){n,m}
-    fn parse_graph_pattern_grouped(&self) -> Result<GraphPatternExpr, ParserError> {
-        self.expect_token(&BorrowedToken::LParen)?;
-
-        // Parse first pattern - use parse_graph_pattern_primary to handle chains and subpatterns
-        let first_pattern = self.parse_graph_pattern_primary()?;
-
-        // Check for alternation (|)
-        if self.peek_token().token == BorrowedToken::Pipe {
-            let mut patterns = vec![first_pattern];
-            while self.consume_token(&BorrowedToken::Pipe) {
-                patterns.push(self.parse_graph_pattern_primary()?);
-            }
-            self.expect_token(&BorrowedToken::RParen)?;
-
-            // Check for quantifier after the alternation group
-            let quantifier = if matches!(
-                self.peek_token().token,
-                BorrowedToken::Mul | BorrowedToken::Plus | BorrowedToken::LBrace
-            ) || matches!(self.peek_token().token, BorrowedToken::Placeholder(s) if s == "?")
-            {
-                Some(self.parse_edge_repetition_quantifier()?)
-            } else {
-                None
-            };
-
-            if quantifier.is_some() {
-                Ok(GraphPatternExpr::Group {
-                    pattern: Box::new(GraphPatternExpr::Alternation(patterns)),
-                    quantifier,
-                })
-            } else {
-                Ok(GraphPatternExpr::Alternation(patterns))
-            }
-        } else {
-            // Just a grouped pattern
-            self.expect_token(&BorrowedToken::RParen)?;
-
-            // Check for quantifier after the group
-            let quantifier = if matches!(
-                self.peek_token().token,
-                BorrowedToken::Mul | BorrowedToken::Plus | BorrowedToken::LBrace
-            ) || matches!(self.peek_token().token, BorrowedToken::Placeholder(s) if s == "?")
-            {
-                Some(self.parse_edge_repetition_quantifier()?)
-            } else {
-                None
-            };
-
-            Ok(GraphPatternExpr::Group {
-                pattern: Box::new(first_pattern),
-                quantifier,
-            })
-        }
-    }
-
-    /// Parse a primary graph pattern (a chain without grouping)
-    fn parse_graph_pattern_primary(&self) -> Result<GraphPatternExpr, ParserError> {
-        let mut elements = vec![];
-
-        // Check if we start with a node or an edge
-        let starts_with_node = self.peek_token().token == BorrowedToken::LParen && {
-            let checkpoint = self.index.get();
-            self.next_token(); // consume (
-            let next = self.peek_token().token.clone();
-            self.index.set(checkpoint); // backtrack
-                                        // It's a node if next token is not '(', '-', or '<' (which indicate grouped patterns or edges)
-            next != BorrowedToken::LParen
-                && next != BorrowedToken::Minus
-                && next != BorrowedToken::Lt
-        };
-
-        // Optionally start with a node
-        if starts_with_node {
-            let node = self.parse_node_pattern()?;
-            elements.push(GraphPatternElement::Node(node));
-        }
-
-        // Parse edges/subpatterns and nodes
-        loop {
-            // Check for edge or subpattern
-            if self.peek_token().token == BorrowedToken::Minus
-                || self.peek_token().token == BorrowedToken::Lt
-            {
-                // Regular edge pattern
-                let edge = self.parse_edge_pattern()?;
-                elements.push(GraphPatternElement::Edge(edge));
-            } else if self.peek_token().token == BorrowedToken::LParen {
-                // Could be a subpattern or a node
-                let checkpoint = self.index.get();
-                self.next_token(); // consume (
-                let next = self.peek_token().token.clone();
-                self.index.set(checkpoint); // backtrack
-
-                // Check if it's a grouped pattern (starting with '(', '-', or '<')
-                if next == BorrowedToken::LParen
-                    || next == BorrowedToken::Minus
-                    || next == BorrowedToken::Lt
-                {
-                    // Subpattern: ((pattern)) or (-[]->)
-                    let subpattern = self.parse_graph_pattern_grouped()?;
-                    elements.push(GraphPatternElement::Subpattern(subpattern));
-                } else {
-                    // Node pattern
-                    let node = self.parse_node_pattern()?;
-                    elements.push(GraphPatternElement::Node(node));
-                    // Continue to look for more edges/nodes
-                    continue;
-                }
-            } else {
-                // No more edges/subpatterns
-                break;
-            }
-
-            // After edge/subpattern, optionally parse a trailing node
-            if self.peek_token().token == BorrowedToken::LParen {
-                let checkpoint = self.index.get();
-                self.next_token(); // consume (
-                let next = self.peek_token().token.clone();
-                self.index.set(checkpoint); // backtrack
-
-                // Check if it's a node (not a grouped pattern)
-                if next != BorrowedToken::LParen
-                    && next != BorrowedToken::Minus
-                    && next != BorrowedToken::Lt
-                {
-                    // It's a node, not a subpattern
-                    let node = self.parse_node_pattern()?;
-                    elements.push(GraphPatternElement::Node(node));
-                }
-                // If it's a subpattern, it will be handled in the next iteration
-            }
-            // Continue the loop to check for more edges/subpatterns
-        }
-
-        Ok(GraphPatternExpr::Chain(elements))
-    }
-
-    /// Parse a node pattern: (var:Label {prop: val} WHERE expr)
-    fn parse_node_pattern(&self) -> Result<NodePattern, ParserError> {
-        self.expect_token(&BorrowedToken::LParen)?;
-
-        // Parse optional variable
-        let variable = if self.peek_token().token != BorrowedToken::Colon
-            && self.peek_token().token != BorrowedToken::LBrace
-            && self.peek_token().token != BorrowedToken::RParen
-            && !self.peek_keyword(Keyword::IS)
-            && !matches!(self.peek_token().token, BorrowedToken::Word(w) if w.keyword == Keyword::WHERE)
-        {
-            Some(self.parse_identifier()?)
-        } else {
-            None
-        };
-
-        // Parse labels (can be multiple, separated by :)
-        let mut labels = vec![];
-        let is_label_syntax = self.parse_keyword(Keyword::IS);
-        if is_label_syntax {
-            labels.push(self.parse_label_expression()?);
-        } else {
-            while self.consume_token(&BorrowedToken::Colon) {
-                labels.push(self.parse_label_expression()?);
-            }
-        }
-
-        // Parse optional properties
-        let properties = if self.consume_token(&BorrowedToken::LBrace) {
-            let props = self.parse_property_key_values()?;
-            self.expect_token(&BorrowedToken::RBrace)?;
-            props
-        } else {
-            vec![]
-        };
-
-        // Parse optional WHERE clause
-        let where_clause = if self.parse_keyword(Keyword::WHERE) {
-            Some(self.parse_expr()?)
-        } else {
-            None
-        };
-
-        self.expect_token(&BorrowedToken::RParen)?;
-
-        Ok(NodePattern {
-            variable,
-            labels,
-            is_label_syntax,
-            properties,
-            where_clause,
-        })
-    }
-
-    /// Parse an edge pattern: -[var:Label {prop: val} WHERE expr]-> or anonymous edge -->
-    fn parse_edge_pattern(&self) -> Result<EdgePattern, ParserError> {
-        // Determine direction from leading tokens
-        let has_left = self.consume_token(&BorrowedToken::Lt);
-
-        self.expect_token(&BorrowedToken::Minus)?;
-
-        // Check if this is an anonymous edge (no brackets)
-        let is_anonymous = !self.peek_token().token.eq(&BorrowedToken::LBracket);
-
-        if is_anonymous {
-            // Anonymous edge: just --> or <- or - or <->
-            // Check for arrow patterns
-            // Arrow might be tokenized as -> (single token) or as - > (two tokens)
-            let (has_right, arrow_quantifier) =
-                if let Some(quantifier) = self.consume_graph_edge_right_arrow_quantifier_suffix() {
-                    (true, Some(quantifier))
-                } else if self.consume_token(&BorrowedToken::Arrow) {
-                    // Consumed -> as a single Arrow token
-                    (true, None)
-                } else if self.consume_token(&BorrowedToken::Minus) {
-                    // Consumed second - in -->, now check for >
-                    (self.consume_token(&BorrowedToken::Gt), None)
-                } else {
-                    // Just a single - (undirected or left-directed)
-                    (false, None)
-                };
-
-            let direction = match (has_left, has_right) {
-                (true, true) => EdgeDirection::Any,
-                (true, false) => EdgeDirection::Left,
-                (false, true) => EdgeDirection::Right,
-                (false, false) => EdgeDirection::Undirected,
-            };
-
-            let quantifier = if let Some(quantifier) = arrow_quantifier {
-                Some(quantifier)
-            } else if self.peek_is_edge_repetition_quantifier_start() {
-                Some(self.parse_edge_repetition_quantifier()?)
-            } else {
-                None
-            };
-
-            return Ok(EdgePattern {
-                variable: None,
-                labels: vec![],
-                is_label_syntax: false,
-                properties: vec![],
-                where_clause: None,
-                direction,
-                quantifier,
-                anonymous: true,
-            });
-        }
-
-        self.expect_token(&BorrowedToken::LBracket)?;
-
-        // Check for quantifier right after [ (anonymous edge with quantifier like -[*1..3]->)
-        let is_quantifier_first = matches!(
-            self.peek_token().token,
-            BorrowedToken::Mul | BorrowedToken::Plus
-        ) || matches!(self.peek_token().token, BorrowedToken::Placeholder(s) if s == "?");
-
-        // Parse optional variable (unless quantifier comes first)
-        let variable = if !is_quantifier_first
-            && self.peek_token().token != BorrowedToken::Colon
-            && self.peek_token().token != BorrowedToken::LBrace
-            && self.peek_token().token != BorrowedToken::RBracket
-            && !self.peek_keyword(Keyword::IS)
-            && !matches!(self.peek_token().token, BorrowedToken::Word(w) if w.keyword == Keyword::WHERE)
-        {
-            Some(self.parse_identifier()?)
-        } else {
-            None
-        };
-
-        // Parse labels (can be multiple, separated by :)
-        let mut labels = vec![];
-        let is_label_syntax = self.parse_keyword(Keyword::IS);
-        if is_label_syntax {
-            labels.push(self.parse_label_expression()?);
-        } else {
-            while self.consume_token(&BorrowedToken::Colon) {
-                labels.push(self.parse_label_expression()?);
-            }
-        }
-
-        // Check if next token is quantifier or properties
-        // Quantifier: {n} or {n,} or {,n} or {n,m} starts with { followed by number or comma
-        // Properties: {prop: val} starts with { followed by identifier
-        let is_quantifier = self.peek_is_braced_edge_repetition_quantifier();
-
-        // Parse optional quantifier (if it's detected as quantifier)
-        let quantifier = if is_quantifier
-            || matches!(
-                self.peek_token().token,
-                BorrowedToken::Mul | BorrowedToken::Plus
-            )
-            || matches!(self.peek_token().token, BorrowedToken::Placeholder(s) if s == "?")
-        {
-            Some(self.parse_edge_repetition_quantifier()?)
-        } else {
-            None
-        };
-
-        // Parse optional properties (only if not already consumed as quantifier)
-        let properties = if self.consume_token(&BorrowedToken::LBrace) {
-            let props = self.parse_property_key_values()?;
-            self.expect_token(&BorrowedToken::RBrace)?;
-            props
-        } else {
-            vec![]
-        };
-
-        // Parse optional WHERE clause
-        let where_clause = if self.parse_keyword(Keyword::WHERE) {
-            Some(self.parse_expr()?)
-        } else {
-            None
-        };
-
-        self.expect_token(&BorrowedToken::RBracket)?;
-
-        // Check for arrow patterns: -> or <- or - or <->
-        // The tokenizer may parse -> as a single Arrow token
-        let (has_right, arrow_quantifier) =
-            if let Some(quantifier) = self.consume_graph_edge_right_arrow_quantifier_suffix() {
-                (true, Some(quantifier))
-            } else if self.consume_token(&BorrowedToken::Arrow) {
-                // Consumed -> as a single token
-                (true, None)
-            } else {
-                // Try to parse - and then >
-                self.expect_token(&BorrowedToken::Minus)?;
-                (self.consume_token(&BorrowedToken::Gt), None)
-            };
-
-        let direction = match (has_left, has_right) {
-            (true, true) => EdgeDirection::Any,
-            (true, false) => EdgeDirection::Left,
-            (false, true) => EdgeDirection::Right,
-            (false, false) => EdgeDirection::Undirected,
-        };
-
-        let quantifier = if let Some(arrow_quantifier) = arrow_quantifier {
-            if quantifier.is_some() {
-                return self.expected("at most one edge repetition quantifier", self.peek_token());
-            }
-            Some(arrow_quantifier)
-        } else if self.peek_is_edge_repetition_quantifier_start() {
-            if quantifier.is_some() {
-                return self.expected("at most one edge repetition quantifier", self.peek_token());
-            }
-            Some(self.parse_edge_repetition_quantifier()?)
-        } else {
-            quantifier
-        };
-
-        Ok(EdgePattern {
-            variable,
-            labels,
-            is_label_syntax,
-            properties,
-            where_clause,
-            direction,
-            quantifier,
-            anonymous: false,
-        })
-    }
-
-    /// Parse label expression with precedence: Or (|) > And (&) > Not (!) > Primary
-    fn parse_label_expression(&self) -> Result<LabelExpression, ParserError> {
-        self.parse_label_or()
-    }
-
-    fn parse_label_or(&self) -> Result<LabelExpression, ParserError> {
-        let mut left = self.parse_label_and()?;
-
-        while self.consume_token(&BorrowedToken::Pipe) {
-            let right = self.parse_label_and()?;
-            left = LabelExpression::Or(Box::new(left), Box::new(right));
-        }
-
-        Ok(left)
-    }
-
-    fn parse_label_and(&self) -> Result<LabelExpression, ParserError> {
-        let mut left = self.parse_label_not()?;
-
-        while self.consume_token(&BorrowedToken::Ampersand) {
-            let right = self.parse_label_not()?;
-            left = LabelExpression::And(Box::new(left), Box::new(right));
-        }
-
-        Ok(left)
-    }
-
-    fn parse_label_not(&self) -> Result<LabelExpression, ParserError> {
-        if self.consume_token(&BorrowedToken::ExclamationMark) {
-            let expr = self.parse_label_primary()?;
-            Ok(LabelExpression::Not(Box::new(expr)))
-        } else {
-            self.parse_label_primary()
-        }
-    }
-
-    fn parse_label_primary(&self) -> Result<LabelExpression, ParserError> {
-        if self.consume_token(&BorrowedToken::Mod) {
-            // % is wildcard
-            Ok(LabelExpression::Wildcard)
-        } else if self.consume_token(&BorrowedToken::LParen) {
-            let expr = self.parse_label_expression()?;
-            self.expect_token(&BorrowedToken::RParen)?;
-            Ok(LabelExpression::Group(Box::new(expr)))
-        } else {
-            let ident = self.parse_identifier()?;
-            Ok(LabelExpression::Label(ident))
-        }
-    }
-
-    /// Parse property key-value pairs: key: value, key2: value2
-    fn parse_property_key_values(&self) -> Result<Vec<PropertyKeyValue>, ParserError> {
-        let mut properties = vec![];
-
-        loop {
-            let key = self.parse_identifier()?;
-            self.expect_token(&BorrowedToken::Colon)?;
-            let value = self.parse_expr()?;
-            properties.push(PropertyKeyValue { key, value });
-
-            if !self.consume_token(&BorrowedToken::Comma) {
-                break;
-            }
-        }
-
-        Ok(properties)
-    }
-
     fn parse_graph_columns_clause_inner(&self) -> Result<GraphColumnsClause, ParserError> {
         self.expect_token(&BorrowedToken::LParen)?;
 
@@ -28006,126 +27516,6 @@ impl<'a> Parser<'a> {
         self.expect_token(&BorrowedToken::RParen)?;
 
         Ok(GraphColumnsClause { columns })
-    }
-
-    fn peek_is_edge_repetition_quantifier_start(&self) -> bool {
-        matches!(
-            self.peek_token().token,
-            BorrowedToken::Mul | BorrowedToken::Plus
-        ) || matches!(self.peek_token().token, BorrowedToken::Placeholder(s) if s == "?")
-            || self.peek_is_braced_edge_repetition_quantifier()
-    }
-
-    fn consume_graph_edge_right_arrow_quantifier_suffix(&self) -> Option<RepetitionQuantifier> {
-        let token = self.peek_token();
-        let BorrowedToken::CustomBinaryOperator(operator) = &token.token else {
-            return None;
-        };
-        let quantifier = match operator.strip_prefix("->")? {
-            "*" => RepetitionQuantifier::ZeroOrMore,
-            "+" => RepetitionQuantifier::OneOrMore,
-            "?" => RepetitionQuantifier::AtMostOne,
-            _ => return None,
-        };
-        self.next_token();
-        Some(quantifier)
-    }
-
-    fn peek_is_braced_edge_repetition_quantifier(&self) -> bool {
-        if self.peek_token().token != BorrowedToken::LBrace {
-            return false;
-        }
-
-        let next_idx = self.index.get() + 1;
-        next_idx < self.tokens.len()
-            && matches!(
-                self.tokens[next_idx].token,
-                BorrowedToken::Number(_, _) | BorrowedToken::Comma
-            )
-    }
-
-    /// Parse edge quantifier like *, +, ?, {n}, {n,m}, *n..m etc.
-    fn parse_edge_repetition_quantifier(&self) -> Result<RepetitionQuantifier, ParserError> {
-        let token = self.next_token();
-        let quantifier = match token.token {
-            BorrowedToken::Mul => {
-                if matches!(self.peek_token().token, BorrowedToken::DoubleDot) {
-                    // *..m syntax (implicit 0 start)
-                    self.expect_token(&BorrowedToken::DoubleDot)?;
-                    let num_token = self.next_token();
-                    let BorrowedToken::Number(m, _) = num_token.token else {
-                        return self.expected("number", num_token);
-                    };
-                    let m_str: &str = &m;
-                    RepetitionQuantifier::Range(
-                        0,
-                        Self::parse(m_str.to_string(), num_token.span.start)?,
-                    )
-                } else if matches!(self.peek_token().token, BorrowedToken::Number(_, _)) {
-                    // *n..m syntax
-                    let num_token = self.next_token();
-                    let BorrowedToken::Number(n, _) = num_token.token else {
-                        return self.expected("number", num_token);
-                    };
-                    self.expect_token(&BorrowedToken::DoubleDot)?;
-                    let end_token = self.next_token();
-                    let BorrowedToken::Number(m, _) = end_token.token else {
-                        return self.expected("number", end_token);
-                    };
-                    let n_str: &str = &n;
-                    let m_str: &str = &m;
-                    RepetitionQuantifier::Range(
-                        Self::parse(n_str.to_string(), num_token.span.start)?,
-                        Self::parse(m_str.to_string(), end_token.span.start)?,
-                    )
-                } else {
-                    RepetitionQuantifier::ZeroOrMore
-                }
-            }
-            BorrowedToken::Plus => RepetitionQuantifier::OneOrMore,
-            BorrowedToken::Placeholder(s) if s == "?" => RepetitionQuantifier::AtMostOne,
-            BorrowedToken::LBrace => {
-                // quantifier is a range like {n} or {n,} or {,m} or {n,m}
-                let token = self.next_token();
-                match token.token {
-                    BorrowedToken::Comma => {
-                        let next_token = self.next_token();
-                        let BorrowedToken::Number(n, _) = next_token.token else {
-                            return self.expected("literal number", next_token);
-                        };
-                        self.expect_token(&BorrowedToken::RBrace)?;
-                        RepetitionQuantifier::AtMost(Self::parse(n, token.span.start)?)
-                    }
-                    BorrowedToken::Number(n, _) if self.consume_token(&BorrowedToken::Comma) => {
-                        let next_token = self.next_token();
-                        match next_token.token {
-                            BorrowedToken::Number(m, _) => {
-                                self.expect_token(&BorrowedToken::RBrace)?;
-                                RepetitionQuantifier::Range(
-                                    Self::parse(n, token.span.start)?,
-                                    Self::parse(m, token.span.start)?,
-                                )
-                            }
-                            BorrowedToken::RBrace => {
-                                RepetitionQuantifier::AtLeast(Self::parse(n, token.span.start)?)
-                            }
-                            _ => {
-                                return self.expected("} or upper bound", next_token);
-                            }
-                        }
-                    }
-                    BorrowedToken::Number(n, _) => {
-                        self.expect_token(&BorrowedToken::RBrace)?;
-                        RepetitionQuantifier::Exactly(Self::parse(n, token.span.start)?)
-                    }
-                    _ => return self.expected("quantifier range", token),
-                }
-            }
-            _ => {
-                return self.expected("quantifier", token);
-            }
-        };
-        Ok(quantifier)
     }
 
     fn parse_match_recognize(&self, table: TableFactor) -> Result<TableFactor, ParserError> {
@@ -28918,43 +28308,55 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// The comma-separated principals of GRANT, DENY, REVOKE and ALTER DEFAULT
+    /// PRIVILEGES. A written prefix holds for the names after it
+    /// (`ROLE a, b`); PUBLIC is a principal of its own and holds for none.
     fn parse_grantees(&self) -> Result<Vec<Grantee>, ParserError> {
         let mut values = vec![];
-        let mut grantee_type = GranteesType::None;
+        let mut prefix = GranteesType::None;
         loop {
-            let new_grantee_type = if self.parse_keyword(Keyword::ROLE) {
-                GranteesType::Role
+            let written = if self.parse_keyword(Keyword::ROLE) {
+                Some(GranteesType::Role)
             } else if self.parse_keyword(Keyword::USER) {
-                GranteesType::User
+                Some(GranteesType::User)
             } else if self.parse_keyword(Keyword::SHARE) {
-                GranteesType::Share
+                Some(GranteesType::Share)
             } else if self.parse_keyword(Keyword::GROUP) {
-                GranteesType::Group
+                Some(GranteesType::Group)
             } else if self.parse_keyword(Keyword::PUBLIC) {
-                GranteesType::Public
+                Some(GranteesType::Public)
             } else if self.parse_keywords(&[Keyword::DATABASE, Keyword::ROLE]) {
-                GranteesType::DatabaseRole
+                Some(GranteesType::DatabaseRole)
             } else if self.parse_keywords(&[Keyword::APPLICATION, Keyword::ROLE]) {
-                GranteesType::ApplicationRole
+                Some(GranteesType::ApplicationRole)
             } else if self.parse_keyword(Keyword::APPLICATION) {
-                GranteesType::Application
+                Some(GranteesType::Application)
             } else {
-                grantee_type.clone() // keep from previous iteraton, if not specified
+                None
             };
 
-            if self
-                .dialect
-                .get_reserved_grantees_types()
-                .contains(&new_grantee_type)
-            {
-                self.prev_token();
-            } else {
-                grantee_type = new_grantee_type;
-            }
+            let grantee_type = match written {
+                // The dialect reads this word as the principal's name.
+                Some(reserved)
+                    if self
+                        .dialect
+                        .get_reserved_grantees_types()
+                        .contains(&reserved) =>
+                {
+                    self.prev_token();
+                    prefix.clone()
+                }
+                Some(GranteesType::Public) => GranteesType::Public,
+                Some(written) => {
+                    prefix = written.clone();
+                    written
+                }
+                None => prefix.clone(),
+            };
 
             let grantee = if grantee_type == GranteesType::Public {
                 Grantee {
-                    grantee_type: grantee_type.clone(),
+                    grantee_type,
                     name: None,
                 }
             } else {
@@ -28970,7 +28372,7 @@ impl<'a> Parser<'a> {
                     };
                 }
                 Grantee {
-                    grantee_type: grantee_type.clone(),
+                    grantee_type,
                     name: Some(name),
                 }
             };
@@ -29247,8 +28649,36 @@ impl<'a> Parser<'a> {
         )))
     }
 
-    /// The optional parenthesized column list that follows a column-level
-    /// privilege (`SELECT (a, b)`) or `ALL [PRIVILEGES]` in GRANT and REVOKE.
+    /// One privilege word of a GRANT or REVOKE with its optional column list.
+    /// PostgreSQL's grammar reads a column list after every word, and the
+    /// server refuses the ones that have none. Oracle's has one after
+    /// INSERT, REFERENCES and UPDATE only, and another dialect after these
+    /// and SELECT: elsewhere the parenthesis is the syntax error.
+    fn parse_access_privilege(&self) -> Result<AccessPrivilege, ParserError> {
+        let action = self.parse_grant_permission()?;
+        let takes_columns = match action {
+            Action::Insert | Action::References | Action::Update => true,
+            Action::Select => !self.dialect.is::<OracleDialect>(),
+            _ => self.dialect.is::<PostgreSqlDialect>(),
+        };
+        let columns = if takes_columns {
+            self.parse_privilege_columns()?
+        } else {
+            let next = self.peek_token_ref();
+            if self.dialect.is::<OracleDialect>() && next.token == BorrowedToken::LParen {
+                return Err(oracle_rejection(
+                    OracleErrorCode::Ora(969),
+                    "missing ON keyword",
+                    next.span.start,
+                ));
+            }
+            None
+        };
+        Ok(AccessPrivilege { action, columns })
+    }
+
+    /// The optional parenthesized column list that follows a privilege
+    /// (`SELECT (a, b)`) or `ALL [PRIVILEGES]` in GRANT and REVOKE.
     fn parse_privilege_columns(&self) -> Result<Option<Vec<Ident>>, ParserError> {
         let columns = self.parse_parenthesized_column_list(Optional, false)?;
         if columns.is_empty() {
@@ -29326,9 +28756,7 @@ impl<'a> Parser<'a> {
         } else if self.parse_keyword(Keyword::FAILOVER) {
             Ok(Action::Failover)
         } else if self.parse_keyword(Keyword::INSERT) {
-            Ok(Action::Insert {
-                columns: self.parse_privilege_columns()?,
-            })
+            Ok(Action::Insert)
         } else if self.parse_keyword(Keyword::MANAGE) {
             Ok(Action::Manage)
         } else if self.parse_keyword(Keyword::MODIFY) {
@@ -29338,9 +28766,7 @@ impl<'a> Parser<'a> {
         } else if self.parse_keyword(Keyword::OPERATE) {
             Ok(Action::Operate)
         } else if self.parse_keyword(Keyword::REFERENCES) {
-            Ok(Action::References {
-                columns: self.parse_privilege_columns()?,
-            })
+            Ok(Action::References)
         } else if self.parse_keyword(Keyword::READ) {
             Ok(Action::Read)
         } else if self.dialect.is::<OracleDialect>() && self.parse_keyword(Keyword::WRITE) {
@@ -29353,12 +28779,12 @@ impl<'a> Parser<'a> {
             let role = self.parse_object_name(false)?;
             Ok(Action::Role { role })
         } else if self.parse_keyword(Keyword::SELECT) {
-            Ok(Action::Select {
-                columns: self.parse_privilege_columns()?,
-            })
+            Ok(Action::Select)
         } else if self.parse_keyword(Keyword::SET) {
             Ok(Action::Set)
-        } else if self.parse_keyword(Keyword::TEMPORARY) {
+        } else if self.parse_keyword(Keyword::TEMPORARY)
+            || (self.dialect.is::<PostgreSqlDialect>() && self.parse_keyword(Keyword::TEMP))
+        {
             Ok(Action::Temporary)
         } else if self.parse_keyword(Keyword::TRIGGER) {
             Ok(Action::Trigger)
@@ -29367,9 +28793,7 @@ impl<'a> Parser<'a> {
         } else if self.parse_keyword(Keyword::TRUNCATE) {
             Ok(Action::Truncate)
         } else if self.parse_keyword(Keyword::UPDATE) {
-            Ok(Action::Update {
-                columns: self.parse_privilege_columns()?,
-            })
+            Ok(Action::Update)
         } else if self.parse_keyword(Keyword::USE) {
             if self.dialect.is::<OracleDialect>() && !self.peek_keyword(Keyword::FOR) {
                 Ok(Action::Use)
@@ -29383,6 +28807,12 @@ impl<'a> Parser<'a> {
             Ok(Action::Ownership)
         } else if self.parse_keyword(Keyword::DROP) {
             Ok(Action::Drop)
+        } else if self.dialect.is::<OracleDialect>() {
+            Err(oracle_rejection(
+                OracleErrorCode::Ora(990),
+                "missing or invalid privilege",
+                self.peek_token_ref().span.start,
+            ))
         } else {
             self.expected("a privilege keyword", self.peek_token())?
         }
@@ -31470,6 +30900,7 @@ impl<'a> Parser<'a> {
         // The distinguishing factor:
         // - If we see transaction keywords (TRANSACTION, WORK, or modifiers), it's a transaction
         // - If we see EOF or semicolon immediately after BEGIN, it's a transaction
+        // - Inside a PL/pgSQL block it is always a nested block
         // - Otherwise, it's a procedural block
 
         if !self.begin_starts_transaction() {
@@ -31509,6 +30940,10 @@ impl<'a> Parser<'a> {
     }
 
     fn begin_starts_transaction(&self) -> bool {
+        // A PL/pgSQL BEGIN opens a block, whatever follows it.
+        if self.in_plpgsql_block() {
+            return false;
+        }
         let has_transaction_syntax = if self.features.supports_start_transaction_modifier {
             self.peek_keyword(Keyword::DEFERRED)
                 || self.peek_keyword(Keyword::IMMEDIATE)
@@ -31754,7 +31189,7 @@ impl<'a> Parser<'a> {
                 }),
             });
         }
-        if self.parse_keyword(Keyword::PREPARED) {
+        if !self.in_plpgsql_block() && self.parse_keyword(Keyword::PREPARED) {
             return self
                 .parse_prepared_transaction(commit_token, PreparedTransactionAction::Commit);
         }
@@ -32025,12 +31460,16 @@ impl<'a> Parser<'a> {
 
     pub fn parse_rollback(&self) -> Result<Statement, ParserError> {
         let rollback_token = self.attached_token_from_current();
-        if self.parse_keyword(Keyword::PREPARED) {
+        if !self.in_plpgsql_block() && self.parse_keyword(Keyword::PREPARED) {
             return self
                 .parse_prepared_transaction(rollback_token, PreparedTransactionAction::Rollback);
         }
         let chain = self.parse_commit_rollback_chain()?;
-        let savepoint = self.parse_rollback_savepoint()?;
+        let savepoint = if chain {
+            None
+        } else {
+            self.parse_rollback_savepoint()?
+        };
 
         Ok(Statement::Rollback {
             rollback_token,
@@ -32039,8 +31478,12 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Parse `[ WORK | TRANSACTION ] [ AND [ NO ] CHAIN ]`. PL/pgSQL's own
+    /// COMMIT and ROLLBACK have no word before the chain.
     pub fn parse_commit_rollback_chain(&self) -> Result<bool, ParserError> {
-        let _ = self.parse_one_of_keywords(&[Keyword::TRANSACTION, Keyword::WORK]);
+        if !self.in_plpgsql_block() {
+            let _ = self.parse_one_of_keywords(&[Keyword::TRANSACTION, Keyword::WORK]);
+        }
         if self.parse_keyword(Keyword::AND) {
             let chain = !self.parse_keyword(Keyword::NO);
             self.expect_keyword_is(Keyword::CHAIN)?;
@@ -32673,46 +32116,6 @@ impl<'a> Parser<'a> {
         let name = self.parse_object_name(false)?;
         // ORA-02277.
         self.refuse_oracle_reserved_name_parts(&name, OracleNamePosition::Sequence)?;
-        //[ AS data_type ]
-        let mut data_type: Option<DataType> = None;
-        if self.parse_keywords(&[Keyword::AS]) {
-            data_type = Some(self.parse_data_type()?)
-        }
-        let sequence_options = self.parse_create_sequence_options()?;
-        if self.dialect.is::<OracleDialect>() {
-            let mut seen = [false; 7];
-            for option in &sequence_options {
-                let index = match option {
-                    SequenceOptions::IncrementBy(_, _) => 0,
-                    SequenceOptions::MinValue(_) => 1,
-                    SequenceOptions::MaxValue(_) => 2,
-                    SequenceOptions::StartWith(_, _) => 3,
-                    SequenceOptions::Cache(_) | SequenceOptions::NoCache => 4,
-                    SequenceOptions::Cycle(_) => 5,
-                    SequenceOptions::Order(_) => 6,
-                    SequenceOptions::Restart { .. }
-                    | SequenceOptions::As(_)
-                    | SequenceOptions::SequenceName(_) => continue,
-                };
-                if seen[index] {
-                    return parser_err!(
-                        "duplicate or conflicting Oracle sequence option",
-                        self.peek_token().span.start
-                    );
-                }
-                seen[index] = true;
-            }
-        }
-        // [ OWNED BY { table_name.column_name | NONE } ]
-        let owned_by = if self.parse_keywords(&[Keyword::OWNED, Keyword::BY]) {
-            if self.parse_keywords(&[Keyword::NONE]) {
-                Some(ObjectName::from(vec![Ident::new("NONE")]))
-            } else {
-                Some(self.parse_object_name(false)?)
-            }
-        } else {
-            None
-        };
         Ok(Statement::CreateSequence {
             create_token,
             temporary,
@@ -32720,111 +32123,106 @@ impl<'a> Parser<'a> {
             unlogged,
             if_not_exists,
             name,
-            data_type,
-            sequence_options,
-            owned_by,
+            sequence_options: self.parse_sequence_options()?,
         })
     }
 
-    fn parse_create_sequence_options(&self) -> Result<Vec<SequenceOptions>, ParserError> {
-        let mut sequence_options = vec![];
-        loop {
-            if self.dialect.is::<OracleDialect>() {
-                if self.consume_oracle_words(&["NOMINVALUE"]) {
-                    sequence_options.push(SequenceOptions::MinValue(None));
-                    continue;
-                }
-                if self.consume_oracle_words(&["NOMAXVALUE"]) {
-                    sequence_options.push(SequenceOptions::MaxValue(None));
-                    continue;
-                }
-                if self.consume_oracle_words(&["NOCACHE"]) {
-                    sequence_options.push(SequenceOptions::NoCache);
-                    continue;
-                }
-                if self.consume_oracle_words(&["NOORDER"]) {
-                    sequence_options.push(SequenceOptions::Order(true));
-                    continue;
-                }
-                if self.consume_oracle_words(&["ORDER"]) {
-                    sequence_options.push(SequenceOptions::Order(false));
-                    continue;
-                }
-                if self.consume_oracle_words(&["NOCYCLE"]) {
-                    sequence_options.push(SequenceOptions::Cycle(true));
-                    continue;
-                }
-            }
-
-            // PostgreSQL identity columns: [ SEQUENCE NAME name ]
-            if self.parse_keywords(&[Keyword::SEQUENCE, Keyword::NAME]) {
-                sequence_options.push(SequenceOptions::SequenceName(
-                    self.parse_object_name(false)?,
-                ));
-                continue;
-            }
-
-            //[ INCREMENT [ BY ] increment ]
-            if self.parse_keywords(&[Keyword::INCREMENT]) {
-                if self.parse_keywords(&[Keyword::BY]) {
-                    sequence_options.push(SequenceOptions::IncrementBy(self.parse_number()?, true));
-                } else {
-                    sequence_options
-                        .push(SequenceOptions::IncrementBy(self.parse_number()?, false));
-                }
-                continue;
-            }
-
-            //[ MINVALUE minvalue | NO MINVALUE ]
-            if self.parse_keywords(&[Keyword::NO, Keyword::MINVALUE]) {
-                sequence_options.push(SequenceOptions::MinValue(None));
-                continue;
-            }
-            if self.parse_keyword(Keyword::MINVALUE) {
-                sequence_options.push(SequenceOptions::MinValue(Some(self.parse_number()?)));
-                continue;
-            }
-
-            //[ MAXVALUE maxvalue | NO MAXVALUE ]
-            if self.parse_keywords(&[Keyword::NO, Keyword::MAXVALUE]) {
-                sequence_options.push(SequenceOptions::MaxValue(None));
-                continue;
-            }
-            if self.parse_keywords(&[Keyword::MAXVALUE]) {
-                sequence_options.push(SequenceOptions::MaxValue(Some(self.parse_number()?)));
-                continue;
-            }
-
-            //[ START [ WITH ] start ]
-            if self.parse_keywords(&[Keyword::START]) {
-                if self.parse_keywords(&[Keyword::WITH]) {
-                    sequence_options.push(SequenceOptions::StartWith(self.parse_number()?, true));
-                } else {
-                    sequence_options.push(SequenceOptions::StartWith(self.parse_number()?, false));
-                }
-                continue;
-            }
-
-            //[ CACHE cache ]
-            if self.parse_keywords(&[Keyword::CACHE]) {
-                sequence_options.push(SequenceOptions::Cache(self.parse_number()?));
-                continue;
-            }
-
-            // [ [ NO ] CYCLE ]
-            if self.parse_keywords(&[Keyword::NO, Keyword::CYCLE]) {
-                sequence_options.push(SequenceOptions::Cycle(true));
-                continue;
-            }
-            if self.parse_keywords(&[Keyword::CYCLE]) {
-                sequence_options.push(SequenceOptions::Cycle(false));
-                continue;
-            }
-
-            break;
+    /// Parse the options of `CREATE SEQUENCE`, `ALTER SEQUENCE` or an identity
+    /// column, in any order. One list serves the three: which options its
+    /// owner takes, and that none repeats, is the owner's rule.
+    fn parse_sequence_options(&self) -> Result<Vec<SequenceOptions>, ParserError> {
+        let mut options = vec![];
+        while let Some(option) = self.parse_sequence_option()? {
+            options.push(option);
         }
+        Ok(options)
+    }
 
-        Ok(sequence_options)
+    fn parse_sequence_option(&self) -> Result<Option<SequenceOptions>, ParserError> {
+        if self.dialect.is::<OracleDialect>() {
+            for (word, option) in [
+                ("NOMINVALUE", SequenceOptions::MinValue(None)),
+                ("NOMAXVALUE", SequenceOptions::MaxValue(None)),
+                ("NOCACHE", SequenceOptions::NoCache),
+                ("NOORDER", SequenceOptions::NoOrder),
+                ("ORDER", SequenceOptions::Order),
+                ("NOCYCLE", SequenceOptions::NoCycle),
+            ] {
+                if self.consume_oracle_words(&[word]) {
+                    return Ok(Some(option));
+                }
+            }
+        }
+        if dialect_of!(self is PostgreSqlDialect) {
+            if self.parse_keywords(&[Keyword::SEQUENCE, Keyword::NAME]) {
+                return Ok(Some(SequenceOptions::SequenceName(
+                    self.parse_object_name(false)?,
+                )));
+            }
+            if self.parse_keyword(Keyword::LOGGED) {
+                return Ok(Some(SequenceOptions::Logged));
+            }
+            if self.parse_keyword(Keyword::UNLOGGED) {
+                return Ok(Some(SequenceOptions::Unlogged));
+            }
+        }
+        let option = if self.parse_keyword(Keyword::AS) {
+            SequenceOptions::As(self.parse_data_type()?)
+        } else if self.parse_keyword(Keyword::INCREMENT) {
+            let by = self.parse_keyword(Keyword::BY);
+            SequenceOptions::IncrementBy(self.parse_number()?, by)
+        } else if self.parse_keywords(&[Keyword::NO, Keyword::MINVALUE]) {
+            SequenceOptions::MinValue(None)
+        } else if self.parse_keyword(Keyword::MINVALUE) {
+            SequenceOptions::MinValue(Some(self.parse_number()?))
+        } else if self.parse_keywords(&[Keyword::NO, Keyword::MAXVALUE]) {
+            SequenceOptions::MaxValue(None)
+        } else if self.parse_keyword(Keyword::MAXVALUE) {
+            SequenceOptions::MaxValue(Some(self.parse_number()?))
+        } else if self.parse_keyword(Keyword::START) {
+            let with = self.parse_keyword(Keyword::WITH);
+            SequenceOptions::StartWith(self.parse_number()?, with)
+        } else if self.parse_keyword(Keyword::RESTART) {
+            let with = self.parse_keyword(Keyword::WITH);
+            let has_value = with
+                || matches!(
+                    self.peek_token_ref().token,
+                    BorrowedToken::Number(..) | BorrowedToken::Plus | BorrowedToken::Minus
+                );
+            SequenceOptions::Restart {
+                with,
+                value: if has_value {
+                    Some(self.parse_number()?)
+                } else {
+                    None
+                },
+            }
+        } else if self.parse_keyword(Keyword::CACHE) {
+            SequenceOptions::Cache(self.parse_number()?)
+        } else if self.parse_keywords(&[Keyword::NO, Keyword::CYCLE]) {
+            SequenceOptions::NoCycle
+        } else if self.parse_keyword(Keyword::CYCLE) {
+            SequenceOptions::Cycle
+        } else if self.parse_keywords(&[Keyword::OWNED, Keyword::BY]) {
+            SequenceOptions::OwnedBy(self.parse_sequence_owner()?)
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(option))
+    }
+
+    /// Parse the column that owns a sequence. PostgreSQL reads `NONE`, quoted
+    /// in its own spelling or not, as no owner.
+    fn parse_sequence_owner(&self) -> Result<Option<ObjectName>, ParserError> {
+        let column = self.parse_object_name(false)?;
+        let none = match column.0.as_slice() {
+            [ObjectNamePart::Identifier(name)] => match name.quote_style {
+                None => name.value.eq_ignore_ascii_case("none"),
+                Some(_) => name.value == "none",
+            },
+            _ => false,
+        };
+        Ok((!none).then_some(column))
     }
 
     ///   Parse a `CREATE SERVER` statement.
@@ -33753,16 +33151,22 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let is_sql_language = language
-            .as_ref()
-            .is_some_and(|lang| lang.value.eq_ignore_ascii_case("sql"));
+        let reads_language = |name: &str| {
+            !self.options.string_routine_bodies
+                && language
+                    .as_ref()
+                    .is_some_and(|language| Self::names_language(language, name))
+        };
         let body = match (body, raw_body) {
             (Some(body), _) => ProcedureBody::Inline(body),
-            (None, Some(source)) if is_sql_language => ProcedureBody::SqlStatements {
+            (None, Some(source)) if reads_language("sql") => ProcedureBody::SqlStatements {
                 statements: Parser::parse_sql(self.dialect, &source)?,
                 source,
             },
-            (None, Some(source)) => ProcedureBody::PlBlock(self.parse_pl_block(source)?),
+            (None, Some(source)) if reads_language("plpgsql") => {
+                ProcedureBody::PlBlock(self.parse_pl_block(source)?)
+            }
+            (None, Some(source)) => ProcedureBody::Source(source),
             (None, None) => {
                 ProcedureBody::Inline(self.parse_conditional_statements(&[Keyword::END])?)
             }
@@ -34215,8 +33619,7 @@ impl<'a> Parser<'a> {
     /// Parse [Statement::Return]
     fn parse_return(&self) -> Result<Statement, ParserError> {
         let token = self.attached_token_from_current();
-        let plpgsql_expression =
-            self.features.supports_plpgsql && self.plpgsql_block_depth.get() != 0;
+        let plpgsql_expression = self.in_plpgsql_block();
 
         // Check for RETURN NEXT, RETURN QUERY, or RETURN QUERY EXECUTE
         let value = if self.parse_keyword(Keyword::NEXT) {
