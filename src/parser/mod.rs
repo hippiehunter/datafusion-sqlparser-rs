@@ -5624,15 +5624,8 @@ impl<'a> Parser<'a> {
         let message = if self.parse_keyword(Keyword::SQLSTATE) {
             let sqlstate = self.parse_literal_string()?;
             Some(RaiseMessage::Sqlstate(sqlstate))
-        } else if matches!(
-            self.peek_token().token,
-            BorrowedToken::SingleQuotedString(_)
-        ) {
-            if let BorrowedToken::SingleQuotedString(s) = self.next_token().token {
-                Some(RaiseMessage::FormatString(s.to_string()))
-            } else {
-                unreachable!()
-            }
+        } else if let Some(format) = self.maybe_parse_plpgsql_string_constant() {
+            Some(RaiseMessage::FormatString(format))
         } else if matches!(self.peek_token().token, BorrowedToken::Word(_))
             && !self.peek_keyword(Keyword::USING)
         {
@@ -5738,7 +5731,7 @@ impl<'a> Parser<'a> {
 
         // Check for LANGUAGE before body
         let language_before = if self.parse_keyword(Keyword::LANGUAGE) {
-            Some(self.parse_identifier()?)
+            Some(self.parse_word_or_string_constant()?)
         } else {
             None
         };
@@ -5750,7 +5743,7 @@ impl<'a> Parser<'a> {
 
         // Check for LANGUAGE after body
         let language_after = if language_before.is_none() && self.parse_keyword(Keyword::LANGUAGE) {
-            Some(self.parse_identifier()?)
+            Some(self.parse_word_or_string_constant()?)
         } else {
             None
         };
@@ -9243,9 +9236,14 @@ impl<'a> Parser<'a> {
                 }
                 _ => self.expected("date/time field", next_token),
             },
-            BorrowedToken::SingleQuotedString(_) if self.features.allow_extract_single_quotes => {
+            BorrowedToken::SingleQuotedString(_)
+            | BorrowedToken::EscapedStringLiteral(_)
+            | BorrowedToken::UnicodeStringLiteral(_)
+            | BorrowedToken::DollarQuotedString(_)
+                if self.features.allow_extract_single_quotes =>
+            {
                 self.prev_token();
-                let custom = self.parse_identifier()?;
+                let custom = self.parse_word_or_string_constant()?;
                 Ok(DateTimeField::Custom(custom))
             }
             _ => self.expected("date/time field", next_token),
@@ -12357,11 +12355,8 @@ impl<'a> Parser<'a> {
         if STRING_OPTIONS.contains(&option.as_str()) {
             self.advance_token();
             let _ = self.consume_token(&BorrowedToken::Eq);
-            // value may be a quoted string or an identifier (e.g. TEMPLATE template0)
-            let value = if matches!(
-                self.peek_token().token,
-                BorrowedToken::SingleQuotedString(_)
-            ) {
+            // value may be a string constant or an identifier (e.g. TEMPLATE template0)
+            let value = if self.peek_nth_is_string_constant(0) {
                 Expr::Value(self.parse_value()?)
             } else {
                 Expr::Identifier(self.parse_identifier()?)
@@ -12385,7 +12380,7 @@ impl<'a> Parser<'a> {
             self.advance_token();
             let _ = self.consume_token(&BorrowedToken::Eq);
             let value = match self.peek_token().token {
-                BorrowedToken::SingleQuotedString(_) => Expr::Value(self.parse_value()?),
+                _ if self.peek_nth_is_string_constant(0) => Expr::Value(self.parse_value()?),
                 BorrowedToken::Number(_, _) => self.parse_number()?,
                 _ => Expr::Identifier(self.parse_identifier()?),
             };
@@ -12447,17 +12442,7 @@ impl<'a> Parser<'a> {
     }
 
     fn extract_string_body(expr: &Expr) -> Option<String> {
-        match expr {
-            Expr::Value(ValueWithSpan {
-                value: Value::DollarQuotedString(ref dqs),
-                ..
-            }) => Some(dqs.value.clone()),
-            Expr::Value(ValueWithSpan {
-                value: Value::SingleQuotedString(ref s),
-                ..
-            }) => Some(s.clone()),
-            _ => None,
-        }
+        expr.string_constant().map(String::from)
     }
 
     /// Parse a SQL/PSM label: <<label_name>>
@@ -13898,7 +13883,7 @@ impl<'a> Parser<'a> {
                 }
             } else if self.parse_keyword(Keyword::LANGUAGE) {
                 ensure_not_set(self, &body.language, "LANGUAGE")?;
-                body.language = Some(self.parse_identifier()?);
+                body.language = Some(self.parse_word_or_string_constant()?);
             } else if self.parse_keyword(Keyword::IMMUTABLE) {
                 ensure_not_set(self, &body.behavior, "IMMUTABLE | STABLE | VOLATILE")?;
                 body.behavior = Some(FunctionBehavior::Immutable);
@@ -17898,7 +17883,7 @@ impl<'a> Parser<'a> {
         };
 
         let version = if self.parse_keyword(Keyword::VERSION) {
-            Some(self.parse_identifier()?)
+            Some(self.parse_word_or_string_constant()?)
         } else {
             None
         };
@@ -21422,11 +21407,7 @@ impl<'a> Parser<'a> {
 
     /// The string constant of a refresh schedule's `EVERY` or `START AT`.
     fn parse_mv_schedule_string(&self) -> Result<String, ParserError> {
-        let token = self.next_token();
-        match token.token {
-            BorrowedToken::SingleQuotedString(value) => Ok(value.into_owned()),
-            _ => self.expected("a string constant", token),
-        }
+        self.parse_string_constant()
     }
 
     /// Parse a [Statement::AlterType]
@@ -21456,11 +21437,15 @@ impl<'a> Parser<'a> {
             }))
         } else if self.parse_keywords(&[Keyword::ADD, Keyword::VALUE]) {
             let if_not_exists = self.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
-            let new_enum_value = self.parse_identifier()?;
+            let new_enum_value = self.parse_word_or_string_constant()?;
             let position = if self.parse_keyword(Keyword::BEFORE) {
-                Some(AlterTypeAddValuePosition::Before(self.parse_identifier()?))
+                Some(AlterTypeAddValuePosition::Before(
+                    self.parse_word_or_string_constant()?,
+                ))
             } else if self.parse_keyword(Keyword::AFTER) {
-                Some(AlterTypeAddValuePosition::After(self.parse_identifier()?))
+                Some(AlterTypeAddValuePosition::After(
+                    self.parse_word_or_string_constant()?,
+                ))
             } else {
                 None
             };
@@ -21475,9 +21460,9 @@ impl<'a> Parser<'a> {
                 }),
             }))
         } else if self.parse_keywords(&[Keyword::RENAME, Keyword::VALUE]) {
-            let existing_enum_value = self.parse_identifier()?;
+            let existing_enum_value = self.parse_word_or_string_constant()?;
             self.expect_keyword(Keyword::TO)?;
-            let new_enum_value = self.parse_identifier()?;
+            let new_enum_value = self.parse_word_or_string_constant()?;
 
             Ok(Statement::AlterType(AlterType {
                 token,
@@ -22436,7 +22421,9 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse a literal string
+    /// Parse a literal string: a word that is not a keyword, or a string in
+    /// any spelling the dialect has (in PostgreSQL `'a'`, `E'a'`, `U&'a'`
+    /// and `$$a$$`), as its text.
     pub fn parse_literal_string(&self) -> Result<String, ParserError> {
         let next_token = self.next_token();
         match next_token.token {
@@ -22451,6 +22438,9 @@ impl<'a> Parser<'a> {
                 Ok(s)
             }
             BorrowedToken::UnicodeStringLiteral(s) => Ok(s),
+            BorrowedToken::DollarQuotedString(s) if dialect_of!(self is PostgreSqlDialect) => {
+                Ok(s.value)
+            }
             _ => self.expected("literal string", next_token),
         }
     }
@@ -25646,7 +25636,7 @@ impl<'a> Parser<'a> {
         {
             None
         } else {
-            Some(self.parse_identifier()?)
+            Some(self.parse_word_or_string_constant()?)
         };
         Ok(Statement::Set(SetStatement {
             token,
@@ -25863,7 +25853,7 @@ impl<'a> Parser<'a> {
             if self.parse_keyword(Keyword::DEFAULT) {
                 return Ok(wrap_set(Set::SetNamesDefault { scope }));
             }
-            let charset_name = self.parse_identifier()?;
+            let charset_name = self.parse_word_or_string_constant()?;
             let collation_name = if self.parse_one_of_keywords(&[Keyword::COLLATE]).is_some() {
                 Some(self.parse_literal_string()?)
             } else {
@@ -25877,10 +25867,7 @@ impl<'a> Parser<'a> {
             }));
         } else if dialect_of!(self is PostgreSqlDialect)
             && self.peek_keyword(Keyword::SCHEMA)
-            && matches!(
-                self.peek_nth_token_ref(1).token,
-                BorrowedToken::SingleQuotedString(_)
-            )
+            && self.peek_nth_is_string_constant(1)
         {
             // PostgreSQL's `SET SCHEMA 'name'` is `SET search_path TO 'name'`.
             self.expect_keyword_is(Keyword::SCHEMA)?;
@@ -25934,7 +25921,7 @@ impl<'a> Parser<'a> {
             let kind = if self.parse_keyword(Keyword::DEFAULT) {
                 SetSessionAuthorizationParamKind::Default
             } else {
-                SetSessionAuthorizationParamKind::User(self.parse_identifier()?)
+                SetSessionAuthorizationParamKind::User(self.parse_word_or_string_constant()?)
             };
             return Ok(wrap_set(Set::SetSessionAuthorization(
                 SetSessionAuthorizationParam {
@@ -31345,11 +31332,8 @@ impl<'a> Parser<'a> {
                             self.error_at_last(format!("invalid HLC value: {e}"))
                         })?);
                 } else if self.parse_keyword(Keyword::LSN) {
-                    let value = if matches!(
-                        self.peek_token_ref().token,
-                        BorrowedToken::SingleQuotedString(_)
-                    ) {
-                        self.parse_literal_string()?
+                    let value = if self.peek_nth_is_string_constant(0) {
+                        self.parse_string_constant()?
                             .parse::<u64>()
                             .map_err(|e| self.error_at_last(format!("invalid LSN value: {e}")))?
                     } else {
@@ -32233,13 +32217,13 @@ impl<'a> Parser<'a> {
         let name = self.parse_object_name(false)?;
 
         let server_type = if self.parse_keyword(Keyword::TYPE) {
-            Some(self.parse_identifier()?)
+            Some(self.parse_word_or_string_constant()?)
         } else {
             None
         };
 
         let version = if self.parse_keyword(Keyword::VERSION) {
-            Some(self.parse_identifier()?)
+            Some(self.parse_word_or_string_constant()?)
         } else {
             None
         };
@@ -32252,7 +32236,7 @@ impl<'a> Parser<'a> {
             self.expect_token(&BorrowedToken::LParen)?;
             options = Some(self.parse_comma_separated(|p| {
                 let key = p.parse_identifier()?;
-                let value = p.parse_identifier()?;
+                let value = p.parse_word_or_string_constant()?;
                 Ok(CreateServerOption { key, value })
             })?);
             self.expect_token(&BorrowedToken::RParen)?;
@@ -32384,7 +32368,9 @@ impl<'a> Parser<'a> {
 
         loop {
             if self.parse_keyword(Keyword::VERSION) {
-                operations.push(AlterServerOperation::SetVersion(self.parse_identifier()?));
+                operations.push(AlterServerOperation::SetVersion(
+                    self.parse_word_or_string_constant()?,
+                ));
             } else if self.parse_keyword(Keyword::OPTIONS) {
                 let opts = self.parse_sql_med_option_action_list()?;
                 operations.push(AlterServerOperation::Options(opts));
@@ -32967,7 +32953,7 @@ impl<'a> Parser<'a> {
             self.expect_token(&BorrowedToken::LParen)?;
             let options = self.parse_comma_separated(|p| {
                 let key = p.parse_identifier()?;
-                let value = p.parse_identifier()?;
+                let value = p.parse_word_or_string_constant()?;
                 Ok(CreateServerOption { key, value })
             })?;
             self.expect_token(&BorrowedToken::RParen)?;
@@ -33078,7 +33064,7 @@ impl<'a> Parser<'a> {
         loop {
             if self.parse_keyword(Keyword::LANGUAGE) {
                 ensure_not_set(self, &language, "LANGUAGE")?;
-                language = Some(self.parse_identifier()?);
+                language = Some(self.parse_word_or_string_constant()?);
             } else if self.parse_keyword(Keyword::EXTERNAL) {
                 self.expect_keyword_is(Keyword::SECURITY)?;
                 ensure_not_set(self, &security, "SECURITY")?;
@@ -33112,26 +33098,8 @@ impl<'a> Parser<'a> {
                         "procedure body specified more than once".to_string(),
                     ));
                 }
-                if matches!(
-                    self.peek_token().token,
-                    BorrowedToken::DollarQuotedString(_) | BorrowedToken::SingleQuotedString(_)
-                ) {
-                    let body_string = self.parse_create_function_body_string()?;
-                    raw_body = Some(match body_string {
-                        Expr::Value(ValueWithSpan {
-                            value: Value::DollarQuotedString(dqs),
-                            ..
-                        }) => dqs.value,
-                        Expr::Value(ValueWithSpan {
-                            value: Value::SingleQuotedString(s),
-                            ..
-                        }) => s,
-                        _ => {
-                            return Err(self.error_at_last(
-                                "unsupported procedure body format".to_string(),
-                            ));
-                        }
-                    });
+                if self.peek_nth_is_string_constant(0) {
+                    raw_body = Some(self.parse_string_constant()?);
                 } else {
                     body = Some(self.parse_conditional_statements(&[Keyword::END])?);
                 }
@@ -33319,8 +33287,10 @@ impl<'a> Parser<'a> {
         name: ObjectName,
     ) -> Result<Statement, ParserError> {
         self.expect_token(&BorrowedToken::LParen)?;
-        let labels =
-            self.parse_comma_separated0(|p| p.parse_identifier(), BorrowedToken::RParen)?;
+        let labels = self.parse_comma_separated0(
+            |p| p.parse_word_or_string_constant(),
+            BorrowedToken::RParen,
+        )?;
         self.expect_token(&BorrowedToken::RParen)?;
 
         Ok(Statement::CreateType {
@@ -33738,14 +33708,7 @@ impl<'a> Parser<'a> {
         let token = self.attached_token_from_current();
         self.expect_keyword(Keyword::LABEL)?;
         let provider = if self.parse_keyword(Keyword::FOR) {
-            let next = self.next_token();
-            Some(match &next.token {
-                BorrowedToken::SingleQuotedString(value) => Ident::new(value.as_ref()),
-                _ => {
-                    self.prev_token();
-                    self.parse_identifier()?
-                }
-            })
+            Some(self.parse_word_or_string_constant()?)
         } else {
             None
         };

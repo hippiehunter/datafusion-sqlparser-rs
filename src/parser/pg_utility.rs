@@ -193,7 +193,7 @@ impl Parser<'_> {
             | BorrowedToken::EscapedStringLiteral(text)
             | BorrowedToken::UnicodeStringLiteral(text) => text.clone(),
             BorrowedToken::DollarQuotedString(text) => text.value.clone(),
-                _ => return None,
+            _ => return None,
         };
         self.advance_token();
         Some(text)
@@ -201,11 +201,47 @@ impl Parser<'_> {
 
     /// A string constant ([`Parser::maybe_parse_string_constant`]); anything
     /// else, a bare word included, is a syntax error.
-    pub(super) fn parse_string_constant(&self) -> Result<String, ParserError> {
+    pub fn parse_string_constant(&self) -> Result<String, ParserError> {
         match self.maybe_parse_string_constant() {
             Some(text) => Ok(text),
             None => self.expected("a string constant", self.peek_token()),
         }
+    }
+
+    /// Whether the token `n` places ahead is a string constant in one of
+    /// PostgreSQL's spellings: `'a'`, `E'a'`, `U&'a'` or `$$a$$`.
+    pub fn peek_nth_is_string_constant(&self, n: usize) -> bool {
+        matches!(
+            self.peek_nth_token_ref(n).token,
+            BorrowedToken::SingleQuotedString(_)
+                | BorrowedToken::EscapedStringLiteral(_)
+                | BorrowedToken::UnicodeStringLiteral(_)
+                | BorrowedToken::DollarQuotedString(_)
+        )
+    }
+
+    /// PostgreSQL's `NonReservedWord_or_Sconst`: a string constant in any of
+    /// its spellings, as an identifier quoted with `'` whose value is the
+    /// constant's text, or else an identifier.
+    pub fn parse_word_or_string_constant(&self) -> Result<Ident, ParserError> {
+        if self.peek_nth_is_string_constant(0) {
+            return Ok(Ident::with_quote('\'', self.parse_string_constant()?));
+        }
+        self.parse_identifier()
+    }
+
+    /// The string constant that is next in a PL/pgSQL statement: one of the
+    /// spellings of [`Parser::maybe_parse_string_constant`] except `U&'a'`,
+    /// which PL/pgSQL does not read as a string constant. `None`, consuming
+    /// nothing, when no such constant is next.
+    pub(super) fn maybe_parse_plpgsql_string_constant(&self) -> Option<String> {
+        if matches!(
+            self.peek_token_ref().token,
+            BorrowedToken::UnicodeStringLiteral(_)
+        ) {
+            return None;
+        }
+        self.maybe_parse_string_constant()
     }
 
     /// Parse a `VACUUM` statement in either the bare keyword spelling or the

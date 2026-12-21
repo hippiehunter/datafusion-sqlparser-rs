@@ -1857,6 +1857,16 @@ impl Expr {
     pub fn value(value: impl Into<ValueWithSpan>) -> Self {
         Expr::Value(value.into())
     }
+
+    /// The text of the string constant this expression is, in any of its
+    /// spellings ([`Value::string_constant`]); `None` for any other
+    /// expression.
+    pub fn string_constant(&self) -> Option<&str> {
+        match self {
+            Expr::Value(value) => value.value.string_constant(),
+            _ => None,
+        }
+    }
 }
 
 /// How an index subscript is written.
@@ -6197,9 +6207,13 @@ pub enum RaiseMessage {
 impl fmt::Display for RaiseMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            RaiseMessage::FormatString(s) => write!(f, "'{}'", s),
+            RaiseMessage::FormatString(s) => {
+                write!(f, "'{}'", value::escape_single_quote_string(s))
+            }
             RaiseMessage::ConditionName(ident) => write!(f, "{}", ident),
-            RaiseMessage::Sqlstate(s) => write!(f, "SQLSTATE '{}'", s),
+            RaiseMessage::Sqlstate(s) => {
+                write!(f, "SQLSTATE '{}'", value::escape_single_quote_string(s))
+            }
         }
     }
 }

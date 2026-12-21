@@ -194,6 +194,22 @@ impl Value {
         }
     }
 
+    /// The text of a PostgreSQL string constant (`Sconst`) in any of its
+    /// spellings: `'a'`, `E'a'`, `U&'a'` (with or without `UESCAPE`) and
+    /// `$$a$$`. The text is the constant's value, its escapes already
+    /// decoded. `None` for any other value: a number, a bit or hex string
+    /// (`B'1'`, `X'1F'`), and `N'a'`, which PostgreSQL reads as a `char`
+    /// constant rather than a string constant.
+    pub fn string_constant(&self) -> Option<&str> {
+        match self {
+            Value::SingleQuotedString(text)
+            | Value::EscapedStringLiteral(text)
+            | Value::UnicodeStringLiteral(text) => Some(text),
+            Value::DollarQuotedString(text) => Some(&text.value),
+            _ => None,
+        }
+    }
+
     pub fn with_span(self, span: Span) -> ValueWithSpan {
         ValueWithSpan { value: self, span }
     }

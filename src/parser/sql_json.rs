@@ -981,9 +981,9 @@ impl Parser<'_> {
             return false;
         }
         match &self.peek_nth_token_ref(1).token {
-            BorrowedToken::SingleQuotedString(_) | BorrowedToken::DoubleQuotedString(_) => true,
+            BorrowedToken::DoubleQuotedString(_) => true,
             BorrowedToken::Word(word) => word.keyword == Keyword::PATH,
-            _ => false,
+            _ => self.peek_nth_is_string_constant(1),
         }
     }
 

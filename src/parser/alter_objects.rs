@@ -1213,6 +1213,7 @@ impl Parser<'_> {
                 BorrowedToken::SingleQuotedString(_)
                 | BorrowedToken::DollarQuotedString(_)
                 | BorrowedToken::EscapedStringLiteral(_)
+                | BorrowedToken::UnicodeStringLiteral(_)
                 | BorrowedToken::NationalStringLiteral(_) => {
                     DefinitionValue::Literal(Expr::Value(self.parse_value()?))
                 }

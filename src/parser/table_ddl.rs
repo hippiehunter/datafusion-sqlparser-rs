@@ -411,18 +411,18 @@ impl Parser<'_> {
         let options = self.parse_comma_separated(|parser| {
             if parser.parse_keyword(Keyword::SET) {
                 let key = parser.parse_identifier()?;
-                let value = parser.parse_identifier()?;
+                let value = parser.parse_word_or_string_constant()?;
                 Ok(SqlMedOptionAction::Set { key, value })
             } else if parser.parse_keyword(Keyword::ADD) {
                 let key = parser.parse_identifier()?;
-                let value = parser.parse_identifier()?;
+                let value = parser.parse_word_or_string_constant()?;
                 Ok(SqlMedOptionAction::Add { key, value })
             } else if parser.parse_keyword(Keyword::DROP) {
                 let key = parser.parse_identifier()?;
                 Ok(SqlMedOptionAction::Drop { key })
             } else {
                 let key = parser.parse_identifier()?;
-                let value = parser.parse_identifier()?;
+                let value = parser.parse_word_or_string_constant()?;
                 Ok(SqlMedOptionAction::Implicit { key, value })
             }
         })?;
@@ -436,7 +436,7 @@ impl Parser<'_> {
         self.expect_token(&BorrowedToken::LParen)?;
         let options = self.parse_comma_separated(|parser| {
             let key = parser.parse_identifier()?;
-            let value = parser.parse_identifier()?;
+            let value = parser.parse_word_or_string_constant()?;
             Ok(SqlMedOptionAction::Implicit { key, value })
         })?;
         self.expect_token(&BorrowedToken::RParen)?;

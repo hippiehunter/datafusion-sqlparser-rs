@@ -1372,6 +1372,7 @@ impl<'a> Tokenizer<'a> {
                                     chars,
                                     '\'',
                                     self.features.supports_postgres_sql_ascii_literals,
+                                    self.features.supports_newline_string_literal_continuation,
                                 )?;
                                 return Ok(Some(Token::UnicodeStringLiteral(s)));
                             }
@@ -1381,6 +1382,7 @@ impl<'a> Tokenizer<'a> {
                                     chars,
                                     '"',
                                     self.features.supports_postgres_sql_ascii_literals,
+                                    false,
                                 )?;
                                 return Ok(Some(Token::make_word(&s, Some('"'))));
                             }
@@ -3490,13 +3492,49 @@ fn numeric_literal_underscores_are_valid(literal: &str) -> bool {
 
 /// Scan a `U&'...'` string literal or `U&"..."` delimited identifier, together
 /// with an optional trailing `UESCAPE 'c'` clause, and return the value with
-/// its unicode escapes resolved.
+/// its unicode escapes resolved. With `continuation`, a string literal goes
+/// on in each further quoted part that whitespace holding a newline
+/// separates from it, as PostgreSQL joins them: the escapes, and the
+/// `UESCAPE` clause after the last part, apply to the joined text.
 fn tokenize_unicode_escaped<'a>(
     chars: &mut State<'a>,
     quote: char,
     sql_ascii: bool,
+    continuation: bool,
 ) -> Result<String, TokenizerError> {
     let error_loc = chars.location();
+    let mut raw = Cow::Borrowed(unicode_escaped_part(chars, quote, error_loc)?);
+    if continuation && quote == '\'' {
+        while let Some(gap) = newline_string_continuation_len(chars) {
+            for _ in 0..gap {
+                chars.next();
+            }
+            raw.to_mut()
+                .push_str(unicode_escaped_part(chars, quote, error_loc)?);
+        }
+    }
+    let escape = match consume_uescape_clause(chars) {
+        // PostgreSQL: any single character except a hex digit, the plus
+        // sign, a quote, a double quote, or whitespace.
+        Some(c) if c.is_ascii_hexdigit() || matches!(c, '+' | '\'' | '"') || c.is_whitespace() => {
+            return Err(TokenizerError {
+                message: "invalid Unicode escape character".to_string(),
+                location: error_loc,
+            });
+        }
+        Some(c) => c,
+        None => '\\',
+    };
+    unescape_unicode_content(&raw, quote, escape, error_loc, sql_ascii)
+}
+
+/// The text between the quotes of one quoted part of a `U&` literal or
+/// identifier, its doubled quotes still doubled.
+fn unicode_escaped_part<'a>(
+    chars: &mut State<'a>,
+    quote: char,
+    error_loc: Location,
+) -> Result<&'a str, TokenizerError> {
     let source: &'a str = chars.source;
     if chars.peek() != Some(&quote) {
         return Err(TokenizerError {
@@ -3524,20 +3562,7 @@ fn tokenize_unicode_escaped<'a>(
             }
         }
     };
-    let raw = &source[content_start..content_end];
-    let escape = match consume_uescape_clause(chars) {
-        // PostgreSQL: any single character except a hex digit, the plus
-        // sign, a quote, a double quote, or whitespace.
-        Some(c) if c.is_ascii_hexdigit() || matches!(c, '+' | '\'' | '"') || c.is_whitespace() => {
-            return Err(TokenizerError {
-                message: "invalid Unicode escape character".to_string(),
-                location: error_loc,
-            });
-        }
-        Some(c) => c,
-        None => '\\',
-    };
-    unescape_unicode_content(raw, quote, escape, error_loc, sql_ascii)
+    Ok(&source[content_start..content_end])
 }
 
 /// Consume a `UESCAPE 'c'` clause if one immediately follows, returning the
