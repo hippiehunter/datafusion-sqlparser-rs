@@ -668,16 +668,16 @@ impl Spanned for Statement {
             Statement::Foreach(stmt) => stmt.token.0,
             Statement::Exit(stmt) => stmt.token.0,
             Statement::Continue(stmt) => stmt.token.0,
-            Statement::CreatePublication { .. } => Span::empty(),
-            Statement::AlterPublication { .. } => Span::empty(),
-            Statement::DropPublication { .. } => Span::empty(),
-            Statement::CreateSubscription { .. } => Span::empty(),
-            Statement::AlterSubscription { .. } => Span::empty(),
-            Statement::DropSubscription { .. } => Span::empty(),
-            Statement::CreateRule { .. } => Span::empty(),
-            Statement::DropRule { .. } => Span::empty(),
-            Statement::CreateTextSearch { .. } => Span::empty(),
-            Statement::DropTextSearch { .. } => Span::empty(),
+            Statement::CreatePublication { name, .. }
+            | Statement::AlterPublication { name, .. }
+            | Statement::DropPublication { name, .. }
+            | Statement::CreateSubscription { name, .. }
+            | Statement::AlterSubscription { name, .. }
+            | Statement::DropSubscription { name, .. }
+            | Statement::CreateRule { name, .. }
+            | Statement::DropRule { name, .. } => name.span,
+            Statement::CreateTextSearch { name, .. }
+            | Statement::DropTextSearch { name, .. } => name.span(),
         }
     }
 }
@@ -713,6 +713,7 @@ impl Spanned for CreateTable {
             constraints,
             location: _, // string, no span
             query,
+            select_into: _,   // bool
             without_rowid: _, // bool
             like: _,
             clone,
@@ -3200,9 +3201,12 @@ impl Spanned for NamedWindowDefinition {
 impl Spanned for SelectInto {
     fn span(&self) -> Span {
         let SelectInto {
-            temporary: _, // bool
-            unlogged: _,  // bool
-            table: _,     // bool
+            into_token: _,   // keyword token
+            temporary: _,    // bool
+            local: _,        // bool
+            noise_global: _, // keyword token
+            unlogged: _,     // bool
+            table: _,        // bool
             name,
         } = self;
 
@@ -3560,43 +3564,53 @@ impl Spanned for AlterTable {
 
 impl Spanned for CreateOperator {
     fn span(&self) -> Span {
-        Span::empty()
+        self.name.span()
     }
 }
 
 impl Spanned for CreateAggregate {
     fn span(&self) -> Span {
-        Span::empty()
+        union_spans(
+            core::iter::once(self.name.span())
+                .chain(self.options.iter().map(|option| option.name.span)),
+        )
     }
 }
 
 impl Spanned for CreateCast {
     fn span(&self) -> Span {
-        Span::empty()
+        self.cast_token.0
     }
 }
 
 impl Spanned for CreateStatistics {
     fn span(&self) -> Span {
-        Span::empty()
+        union_spans(
+            self.name
+                .iter()
+                .map(Spanned::span)
+                .chain(self.kinds.iter().map(|kind| kind.span))
+                .chain(self.expressions.iter().map(Spanned::span))
+                .chain(core::iter::once(self.table_name.span())),
+        )
     }
 }
 
 impl Spanned for CreateTypedTable {
     fn span(&self) -> Span {
-        Span::empty()
+        self.name.span().union(&self.of_type.span())
     }
 }
 
 impl Spanned for CreateOperatorFamily {
     fn span(&self) -> Span {
-        Span::empty()
+        self.name.span().union(&self.using.span)
     }
 }
 
 impl Spanned for CreateOperatorClass {
     fn span(&self) -> Span {
-        Span::empty()
+        self.name.span().union(&self.using.span)
     }
 }
 

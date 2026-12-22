@@ -30,8 +30,8 @@ use serde::{Deserialize, Serialize};
 use sqlparser_derive::{Visit, VisitMut};
 
 use crate::ast::{
-    display_comma_separated, DataType, DropBehavior, FunctionDesc, Ident, ObjectName,
-    OperateFunctionArg, Spanned, SqlOption, TriggerExecBody, ValueWithSpan,
+    display_comma_separated, AttachedToken, DataType, DropBehavior, FunctionDesc, Ident,
+    ObjectName, OperateFunctionArg, Spanned, SqlOption, TriggerExecBody, ValueWithSpan,
 };
 use crate::tokenizer::Span;
 
@@ -459,6 +459,10 @@ impl fmt::Display for DropOperatorClass {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub struct DropCast {
+    /// The `CAST` keyword, which says where the statement stands: a type name
+    /// may have no place of its own.
+    #[cfg_attr(feature = "visitor", visit(with = "visit_token"))]
+    pub cast_token: AttachedToken,
     pub if_exists: bool,
     pub signature: CastSignature,
     pub drop_behavior: Option<DropBehavior>,
@@ -606,48 +610,93 @@ impl fmt::Display for RoleGrantOptionValue {
     }
 }
 
-/// Whether a `CREATE ROLE` password was written with the `ENCRYPTED` or
-/// `UNENCRYPTED` noise word.
-#[derive(Debug, Copy, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
-pub enum PasswordEncryption {
-    Encrypted,
-    Unencrypted,
-}
-
-impl fmt::Display for PasswordEncryption {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(match self {
-            PasswordEncryption::Encrypted => "ENCRYPTED",
-            PasswordEncryption::Unencrypted => "UNENCRYPTED",
-        })
+impl Spanned for CreateCollation {
+    fn span(&self) -> Span {
+        let definition = match &self.definition {
+            CollationDefinition::Options(options) => {
+                Span::union_iter(options.iter().map(Spanned::span))
+            }
+            CollationDefinition::From(name) => name.span(),
+        };
+        self.name.span().union(&definition)
     }
 }
 
-macro_rules! empty_span {
-    ($($ty:ty),* $(,)?) => {
-        $(
-            impl Spanned for $ty {
-                fn span(&self) -> Span {
-                    Span::empty()
-                }
-            }
-        )*
-    };
+impl Spanned for CreateConversion {
+    fn span(&self) -> Span {
+        self.name.span().union(&self.function.span())
+    }
 }
 
-empty_span!(
-    CreateCollation,
-    CreateConversion,
-    CreateLanguage,
-    CreateEventTrigger,
-    DropAggregate,
-    DropOperator,
-    DropOperatorClass,
-    DropCast,
-    DropRoutine,
-    DropTransform,
-    DropOwned,
-    ReassignOwned,
-);
+impl Spanned for CreateLanguage {
+    fn span(&self) -> Span {
+        Span::union_iter(
+            core::iter::once(self.name.span).chain(
+                [&self.handler, &self.inline, &self.validator]
+                    .into_iter()
+                    .flatten()
+                    .map(Spanned::span),
+            ),
+        )
+    }
+}
+
+impl Spanned for CreateEventTrigger {
+    fn span(&self) -> Span {
+        self.name
+            .span
+            .union(&self.exec_body.func_desc.name.span())
+    }
+}
+
+impl Spanned for DropAggregate {
+    fn span(&self) -> Span {
+        Span::union_iter(
+            self.aggregates
+                .iter()
+                .map(|aggregate| aggregate.name.span()),
+        )
+    }
+}
+
+impl Spanned for DropOperator {
+    fn span(&self) -> Span {
+        Span::union_iter(self.operators.iter().map(|operator| operator.name.span()))
+    }
+}
+
+impl Spanned for DropOperatorClass {
+    fn span(&self) -> Span {
+        self.name.span().union(&self.using.span)
+    }
+}
+
+impl Spanned for DropCast {
+    fn span(&self) -> Span {
+        self.cast_token.0
+    }
+}
+
+impl Spanned for DropRoutine {
+    fn span(&self) -> Span {
+        Span::union_iter(self.routines.iter().map(|routine| routine.name.span()))
+    }
+}
+
+impl Spanned for DropTransform {
+    fn span(&self) -> Span {
+        self.language.span
+    }
+}
+
+impl Spanned for DropOwned {
+    fn span(&self) -> Span {
+        Span::union_iter(self.roles.iter().map(|role| role.span))
+    }
+}
+
+impl Spanned for ReassignOwned {
+    fn span(&self) -> Span {
+        Span::union_iter(self.roles.iter().map(|role| role.span)).union(&self.new_role.span)
+    }
+}

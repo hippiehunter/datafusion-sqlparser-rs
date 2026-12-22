@@ -51,7 +51,8 @@ use crate::ast::{
     CreateViewParams, DataType, Expr, FunctionBehavior, FunctionCalledOnNull, FunctionDesc,
     FunctionDeterminismSpecifier, FunctionParallel, Ident, MaterializedViewRefreshSchedule,
     MySQLColumnPosition, ObjectName, OnCommit, OperateFunctionArg, OrderByExpr, PartitionBoundSpec,
-    ProcedureSecurity, ProcedureSetConfig, Query, RoutineAttribute, SequenceOptions, Spanned,
+    ProcedureSecurity, ProcedureSetConfig, Query, RoutineAttribute, SelectInto, SequenceOptions,
+    Spanned,
     SqlDataAccess, SqlMedOptionAction, SqlOption, TableVersion, TablespaceOption, TriggerEvent,
     TriggerExecBody,
     TriggerObject, TriggerPeriod, TriggerReferencing, ValueWithSpan,
@@ -3268,6 +3269,9 @@ pub struct CreateTable {
     pub tablespace: Option<TablespaceOption>,
     pub location: Option<String>,
     pub query: Option<Box<Query>>,
+    /// The statement is written `SELECT ... INTO name ...`: it creates the
+    /// table [`Self::query`] fills, as `CREATE TABLE name AS` that query does.
+    pub select_into: bool,
     pub without_rowid: bool,
     pub like: Option<CreateTableLikeKind>,
     pub clone: Option<ObjectName>,
@@ -3340,6 +3344,18 @@ impl fmt::Display for TableDistribution {
 
 impl fmt::Display for CreateTable {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if let (true, Some(query)) = (self.select_into, &self.query) {
+            let into = SelectInto {
+                into_token: AttachedToken::empty(),
+                temporary: self.temporary,
+                local: self.global == Some(false),
+                noise_global: self.noise_global.clone(),
+                unlogged: self.unlogged,
+                table: false,
+                name: self.name.clone(),
+            };
+            return query.fmt_with_into(f, &into);
+        }
         // We want to allow the following options
         // Empty column list, allowed by PostgreSQL:
         //   `CREATE TABLE t ()`
@@ -4689,7 +4705,12 @@ impl fmt::Display for CreateExtension {
 
 impl Spanned for CreateExtension {
     fn span(&self) -> Span {
-        Span::empty()
+        Span::union_iter(
+            core::iter::once(&self.name)
+                .chain(&self.schema)
+                .chain(&self.version)
+                .map(|ident| ident.span),
+        )
     }
 }
 
@@ -4726,7 +4747,7 @@ impl fmt::Display for DropExtension {
 
 impl Spanned for DropExtension {
     fn span(&self) -> Span {
-        Span::empty()
+        Span::union_iter(self.names.iter().map(|name| name.span))
     }
 }
 
@@ -4796,7 +4817,7 @@ impl fmt::Display for DropFunction {
 
 impl Spanned for DropFunction {
     fn span(&self) -> Span {
-        Span::empty()
+        Span::union_iter(self.func_desc.iter().map(|function| function.name.span()))
     }
 }
 
@@ -4895,6 +4916,10 @@ pub enum CreateCastContext {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub struct CreateCast {
+    /// The `CAST` keyword, which says where the statement stands: a type name
+    /// may have no place of its own.
+    #[cfg_attr(feature = "visitor", visit(with = "visit_token"))]
+    pub cast_token: AttachedToken,
     pub source_type: DataType,
     pub target_type: DataType,
     pub method: CreateCastMethod,

@@ -754,6 +754,7 @@ impl Parser<'_> {
     /// created inside the new schema. Each element carries the exact source
     /// span consumed for it, as a top-level statement does.
     pub(super) fn parse_schema_elements(&self) -> Result<Vec<SchemaElement>, ParserError> {
+        let _nested = self.enter_nested()?;
         let mut elements = Vec::new();
         loop {
             let start = self.peek_token_ref().span.start;

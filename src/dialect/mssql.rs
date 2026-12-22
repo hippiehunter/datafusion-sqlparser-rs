@@ -18,7 +18,7 @@
 use crate::ast::helpers::attached_token::AttachedToken;
 use crate::ast::{
     BeginEndStatements, ConditionalStatementBlock, ConditionalStatements, CreateTrigger,
-    GranteesType, IfStatement, Statement,
+    GranteesType, IfStatement, Statement, StatementList,
 };
 use crate::dialect::Dialect;
 use crate::keywords::{self, Keyword};
@@ -195,14 +195,14 @@ impl MsSqlDialect {
                 }),
             }
         } else {
-            let stmt = parser.parse_statement()?;
+            let (statement, place) = parser.parse_placed_statement()?;
+            let mut statements = StatementList::default();
+            statements.push(statement, place);
             ConditionalStatementBlock {
                 start_token: AttachedToken::from(if_token),
                 condition: Some(condition),
                 then_token: None,
-                conditional_statements: ConditionalStatements::Sequence {
-                    statements: vec![stmt],
-                },
+                conditional_statements: ConditionalStatements::Sequence { statements },
             }
         };
 
@@ -235,14 +235,14 @@ impl MsSqlDialect {
                     }),
                 });
             } else {
-                let stmt = parser.parse_statement()?;
+                let (statement, place) = parser.parse_placed_statement()?;
+                let mut statements = StatementList::default();
+                statements.push(statement, place);
                 else_block = Some(ConditionalStatementBlock {
                     start_token: AttachedToken::from(else_token),
                     condition: None,
                     then_token: None,
-                    conditional_statements: ConditionalStatements::Sequence {
-                        statements: vec![stmt],
-                    },
+                    conditional_statements: ConditionalStatements::Sequence { statements },
                 });
             }
         } else if prior_statement_ended_with_semi_colon {
@@ -306,8 +306,8 @@ impl MsSqlDialect {
         &self,
         parser: &Parser,
         terminal_keyword: Option<Keyword>,
-    ) -> Result<Vec<Statement>, ParserError> {
-        let mut stmts = Vec::new();
+    ) -> Result<StatementList, ParserError> {
+        let mut statements = StatementList::default();
         loop {
             if let BorrowedToken::EOF = parser.peek_token_ref().token {
                 break;
@@ -317,11 +317,12 @@ impl MsSqlDialect {
                     break;
                 }
             }
-            stmts.push(parser.parse_statement()?);
+            let (statement, place) = parser.parse_placed_statement()?;
+            statements.push(statement, place);
             while let BorrowedToken::SemiColon = parser.peek_token_ref().token {
                 parser.advance_token();
             }
         }
-        Ok(stmts)
+        Ok(statements)
     }
 }

@@ -26,7 +26,7 @@ use crate::{
         TableFunctionColumnDef, TableFunctionItem, TrimWhereField, XmlRootStandalone,
         XmlRootVersion,
     },
-    dialect::{is_oracle_reserved_qualifier, Precedence},
+    dialect::is_oracle_reserved_qualifier,
     keywords::{get_keyword, Keyword, POSTGRES_RESERVED_KEYWORDS},
     tokenizer::{BorrowedToken, Span},
 };
@@ -96,6 +96,7 @@ impl Parser<'_> {
     /// produces [`Expr::GroupingSetsElements`].
     /// `start` is the span of the `GROUPING` keyword.
     pub(super) fn parse_grouping_sets_body(&self, start: Span) -> Result<Expr, ParserError> {
+        let _nested = self.enter_nested()?;
         self.expect_token(&BorrowedToken::LParen)?;
         let elements = self.parse_comma_separated(Parser::parse_group_by_expr)?;
         self.expect_token(&BorrowedToken::RParen)?;
@@ -225,30 +226,28 @@ impl Parser<'_> {
         }
     }
 
-    /// Parse the SQL-standard regular expression form of `SUBSTRING`,
-    /// positioned just after the opening parenthesis.
+    /// Parse the rest of the SQL-standard regular expression form of
+    /// `SUBSTRING`, positioned just after its operand `expr`.
     ///
     /// ```sql
     /// SUBSTRING(<expr> SIMILAR <pattern> ESCAPE <escape>)
     /// ```
     /// `keyword` is the span of the `SUBSTRING` keyword.
-    pub(super) fn maybe_parse_substring_similar(
+    pub(super) fn parse_substring_similar(
         &self,
+        expr: Expr,
         keyword: Span,
-    ) -> Result<Option<Expr>, ParserError> {
-        self.maybe_parse(|parser| {
-            let expr = parser.parse_subexpr(parser.dialect.prec_value(Precedence::Like))?;
-            parser.expect_keyword_is(Keyword::SIMILAR)?;
-            let pattern = parser.parse_expr()?;
-            parser.expect_keyword_is(Keyword::ESCAPE)?;
-            let escape = parser.parse_expr()?;
-            parser.expect_token(&BorrowedToken::RParen)?;
-            Ok(Expr::SubstringSimilar {
-                expr: Box::new(expr),
-                pattern: Box::new(pattern),
-                escape: Box::new(escape),
-                extent: parser.extent_from(keyword),
-            })
+    ) -> Result<Expr, ParserError> {
+        self.expect_keyword_is(Keyword::SIMILAR)?;
+        let pattern = self.parse_expr()?;
+        self.expect_keyword_is(Keyword::ESCAPE)?;
+        let escape = self.parse_expr()?;
+        self.expect_token(&BorrowedToken::RParen)?;
+        Ok(Expr::SubstringSimilar {
+            expr: Box::new(expr),
+            pattern: Box::new(pattern),
+            escape: Box::new(escape),
+            extent: self.extent_from(keyword),
         })
     }
 

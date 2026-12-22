@@ -954,7 +954,7 @@ impl fmt::Display for AlterDatabaseOption {
 pub enum DatabaseOptionValue {
     /// `DEFAULT`
     Default,
-    /// A numeric, string or boolean value.
+    /// A number, a string constant or a word.
     Value(Expr),
 }
 

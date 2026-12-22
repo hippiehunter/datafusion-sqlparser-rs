@@ -57,7 +57,7 @@ fn test_return_implicit_select_clauses() {
         else {
             unreachable!()
         };
-        let [Statement::Return(ret)] = block.statements.as_slice() else {
+        let [Statement::Return(ret)] = &*block.statements else {
             panic!("missing RETURN")
         };
         let Some(ReturnStatementValue::ExprQuery(query)) = &ret.value else {

@@ -140,8 +140,7 @@ pub use self::object_ddl::{
     AggregateArgs, AggregateSignature, CastSignature, CollationDefinition, CommentObjectDetail,
     CreateCollation, CreateConversion, CreateEventTrigger, CreateLanguage, DropAggregate, DropCast,
     DropOperator, DropOperatorClass, DropOwned, DropRoutine, DropTransform, EventTriggerCondition,
-    OperatorOperandTypes, OperatorSignature, PasswordEncryption, ReassignOwned, RoleGrantOption,
-    RoleGrantOptionValue,
+    OperatorOperandTypes, OperatorSignature, ReassignOwned, RoleGrantOption, RoleGrantOptionValue,
 };
 pub use self::pg_utility::{
     PgRelationExpr, PreparedTransactionAction, PreparedTransactionStatement, VacuumRelation,
@@ -202,6 +201,8 @@ pub use self::sql_json::{
     SqlJsonTable, SqlJsonTableColumn, SqlJsonTableExistsColumn, SqlJsonTableNestedColumn,
     SqlJsonTableRegularColumn,
 };
+mod statement_list;
+pub use self::statement_list::StatementList;
 
 mod pg_utility;
 mod trigger;
@@ -3721,7 +3722,7 @@ pub struct LabeledBlock {
     /// Optional label before the BEGIN keyword
     pub label: Option<Ident>,
     /// The statements within the block
-    pub statements: Vec<Statement>,
+    pub statements: StatementList,
     /// Optional exception handlers
     pub exception: Option<Vec<ExceptionWhen>>,
     /// Optional label after END (must match start label if present)
@@ -4327,7 +4328,7 @@ pub struct ConditionalStatementBlock {
 }
 
 impl ConditionalStatementBlock {
-    pub fn statements(&self) -> &Vec<Statement> {
+    pub fn statements(&self) -> &StatementList {
         self.conditional_statements.statements()
     }
 }
@@ -4365,7 +4366,7 @@ impl fmt::Display for ConditionalStatementBlock {
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub enum ConditionalStatements {
     /// SELECT 1; SELECT 2; SELECT 3; ...
-    Sequence { statements: Vec<Statement> },
+    Sequence { statements: StatementList },
     /// BEGIN SELECT 1; SELECT 2; SELECT 3; ... END
     BeginEnd(BeginEndStatements),
     /// BEGIN ATOMIC SELECT 1; SELECT 2; ... END
@@ -4373,7 +4374,7 @@ pub enum ConditionalStatements {
 }
 
 impl ConditionalStatements {
-    pub fn statements(&self) -> &Vec<Statement> {
+    pub fn statements(&self) -> &StatementList {
         match self {
             ConditionalStatements::Sequence { statements } => statements,
             ConditionalStatements::BeginEnd(bes) => &bes.statements,
@@ -4905,6 +4906,12 @@ pub struct OracleCreateType {
     /// `IF NOT EXISTS`: creating a type or type body that exists does nothing.
     pub if_not_exists: bool,
     pub name: ObjectName,
+    /// `FORCE`: a type replaces the one of its name although other types are
+    /// built on that. A type body has no such clause.
+    pub force: bool,
+    /// `AUTHID`: whose rights the methods of an object type run with. A type
+    /// body has no such clause.
+    pub authid: Option<OraclePlSqlAuthid>,
     pub definition: OracleTypeDefinition,
 }
 
@@ -5774,7 +5781,14 @@ impl fmt::Display for OracleCreateType {
         if self.if_not_exists {
             write!(f, " IF NOT EXISTS")?;
         }
-        write!(f, " {} {}", self.name, self.definition)
+        write!(f, " {}", self.name)?;
+        if self.force {
+            write!(f, " FORCE")?;
+        }
+        if let Some(authid) = &self.authid {
+            write!(f, " AUTHID {authid}")?;
+        }
+        write!(f, " {}", self.definition)
     }
 }
 
@@ -6068,7 +6082,7 @@ pub struct BeginEndStatements {
     pub begin_token: AttachedToken,
     pub label: Option<Ident>,
     pub declarations: Vec<PlSqlDeclaration>,
-    pub statements: Vec<Statement>,
+    pub statements: StatementList,
     pub exception_handlers: Option<Vec<ExceptionWhen>>,
     #[cfg_attr(feature = "visitor", visit(with = "visit_token"))]
     pub end_token: AttachedToken,
@@ -6614,7 +6628,7 @@ pub enum ProcedureBody {
     /// constant's value and `statements` is that value parsed.
     SqlStatements {
         source: String,
-        statements: Vec<Statement>,
+        statements: StatementList,
     },
     /// The value of a string-constant body in any other language, or of one
     /// whose statement has no LANGUAGE clause.
@@ -7559,7 +7573,7 @@ impl Display for Set {
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub struct ExceptionWhen {
     pub idents: Vec<ObjectName>,
-    pub statements: Vec<Statement>,
+    pub statements: StatementList,
 }
 
 impl Display for ExceptionWhen {
@@ -8733,7 +8747,7 @@ pub enum Statement {
         ///     SELECT 2;
         /// END;
         /// ```
-        statements: Vec<Statement>,
+        statements: StatementList,
         /// Exception handling with exception clauses.
         /// Example:
         /// ```sql

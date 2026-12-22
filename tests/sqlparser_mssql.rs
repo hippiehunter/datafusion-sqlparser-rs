@@ -119,7 +119,7 @@ fn parse_create_procedure() {
                 begin_token: AttachedToken::empty(),
                 label: None,
                 declarations: vec![],
-                statements: vec![Statement::Query(Box::new(Query {
+                statements: StatementList::from(vec![Statement::Query(Box::new(Query {
                     with: None,
                     limit_clause: None,
                     fetch: None,
@@ -144,7 +144,7 @@ fn parse_create_procedure() {
                         connect_by: None,
                         flavor: SelectFlavor::Standard,
                     })))
-                }))],
+                }))]),
                 exception_handlers: None,
                 end_token: AttachedToken::empty(),
                 end_label: None,
@@ -246,12 +246,12 @@ fn parse_create_function() {
                 begin_token: AttachedToken::empty(),
                 label: None,
                 declarations: vec![],
-                statements: vec![Statement::Return(ReturnStatement {
+                statements: StatementList::from(vec![Statement::Return(ReturnStatement {
                     token: AttachedToken::empty(),
                     value: Some(ReturnStatementValue::Expr(Expr::Value(
                         (number("1")).with_empty_span()
                     ))),
-                })],
+                })]),
                 exception_handlers: None,
                 end_token: AttachedToken::empty(),
                 end_label: None,
@@ -434,12 +434,12 @@ fn parse_create_function_parameter_default_values() {
                 begin_token: AttachedToken::empty(),
                 label: None,
                 declarations: vec![],
-                statements: vec![Statement::Return(ReturnStatement {
+                statements: StatementList::from(vec![Statement::Return(ReturnStatement {
                     token: AttachedToken::empty(),
                     value: Some(ReturnStatementValue::Expr(Expr::Identifier(Ident::new(
                         "@param1"
                     )))),
-                })],
+                })]),
                 exception_handlers: None,
                 end_token: AttachedToken::empty(),
                 end_label: None,
@@ -1628,7 +1628,9 @@ fn test_mssql_while_statement() {
         Statement::While(sqlparser::ast::WhileStatement {
             label: None,
             condition: None,
-            body: ConditionalStatements::Sequence { statements: vec![] },
+            body: ConditionalStatements::Sequence {
+                statements: StatementList::default()
+            },
             end_label: None,
             has_do_keyword: false,
             has_loop_keyword: false,
@@ -1653,13 +1655,13 @@ fn test_mssql_while_statement() {
                 }),
                 then_token: None,
                 conditional_statements: ConditionalStatements::Sequence {
-                    statements: vec![Statement::Print(PrintStatement {
+                    statements: StatementList::from(vec![Statement::Print(PrintStatement {
                         token: AttachedToken::empty(),
                         message: Box::new(Expr::Value(
                             (Value::SingleQuotedString("Hello World".to_string()))
                                 .with_empty_span()
                         )),
-                    })],
+                    })]),
                 }
             })
         })
@@ -1906,6 +1908,7 @@ fn parse_create_table_with_valid_options() {
         assert_eq!(
             ms_and_generic().verified_stmt(sql),
             Statement::CreateTable(CreateTable {
+                select_into: false,
                 unlogged: false,
                 without_oids: false,
                 column_aliases: vec![],
@@ -2077,6 +2080,7 @@ fn parse_create_table_with_identity_column() {
         assert_eq!(
             ms_and_generic().verified_stmt(sql),
             Statement::CreateTable(CreateTable {
+                select_into: false,
                 unlogged: false,
                 without_oids: false,
                 column_aliases: vec![],
@@ -2387,8 +2391,11 @@ fn tsql() -> TestedDialects {
             bracket_quoted_identifiers: false,
             user_call_parentheses: false,
             trifox_client_grammar: false,
+            string_routine_bodies: false,
+            single_role_creation: false,
             unescape: true,
             require_semicolon_stmt_delimiter: false,
+            ..ParserOptions::default()
         },
     )
 }
@@ -2442,7 +2449,7 @@ fn parse_create_trigger() {
             exec_body: None,
             statements_as: true,
             statements: Some(ConditionalStatements::Sequence {
-                statements: vec![Statement::RaisError {
+                statements: StatementList::from(vec![Statement::RaisError {
                     token: AttachedToken::empty(),
                     message: Box::new(Expr::Value(
                         (Value::SingleQuotedString("Notify Customer Relations".to_string()))
@@ -2456,7 +2463,7 @@ fn parse_create_trigger() {
                     )),
                     arguments: vec![],
                     options: vec![],
-                }],
+                }]),
             }),
             characteristics: None,
         })

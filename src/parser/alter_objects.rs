@@ -114,20 +114,23 @@ impl Parser<'_> {
     pub(super) fn parse_alter_group(&self) -> Result<Statement, ParserError> {
         let alter_token = self.get_alter_token();
         let name = self.parse_owner()?;
-        let action = if self.parse_keywords(&[Keyword::ADD, Keyword::USER]) {
+        let action = if self.parse_keyword(Keyword::ADD) {
+            self.expect_postgres_keyword(Keyword::USER)?;
             AlterGroupAction::AddUser {
                 members: self.parse_comma_separated(Parser::parse_owner)?,
             }
-        } else if self.parse_keywords(&[Keyword::DROP, Keyword::USER]) {
+        } else if self.parse_keyword(Keyword::DROP) {
+            self.expect_postgres_keyword(Keyword::USER)?;
             AlterGroupAction::DropUser {
                 members: self.parse_comma_separated(Parser::parse_owner)?,
             }
-        } else if self.parse_keywords(&[Keyword::RENAME, Keyword::TO]) {
+        } else if self.parse_keyword(Keyword::RENAME) {
+            self.expect_postgres_keyword(Keyword::TO)?;
             AlterGroupAction::RenameTo {
                 new_name: self.parse_identifier()?,
             }
         } else {
-            return self.expected("ADD USER, DROP USER, or RENAME TO", self.peek_token());
+            return Err(Self::postgres_syntax_error(&self.peek_token()));
         };
         self.build_alter_object(alter_token, AlterObjectTarget::Group { name, action })
     }
@@ -668,11 +671,21 @@ impl Parser<'_> {
         if self.parse_keyword(Keyword::DEFAULT) {
             return Ok(DatabaseOptionValue::Default);
         }
+        Ok(DatabaseOptionValue::Value(
+            self.parse_database_option_argument()?,
+        ))
+    }
+
+    /// The number, signed or not, the string constant or the word that CREATE
+    /// and ALTER DATABASE give an option. Which of them an option takes is
+    /// for whoever reads the option to say.
+    pub(super) fn parse_database_option_argument(&self) -> Result<Expr, ParserError> {
         match &self.peek_token_ref().token {
             BorrowedToken::Minus | BorrowedToken::Plus | BorrowedToken::Number(_, _) => {
-                Ok(DatabaseOptionValue::Value(self.parse_number()?))
+                self.parse_number()
             }
-            _ => Ok(DatabaseOptionValue::Value(Expr::Value(self.parse_value()?))),
+            _ if self.peek_nth_is_string_constant(0) => Ok(Expr::Value(self.parse_value()?)),
+            _ => Ok(Expr::Identifier(self.parse_identifier()?)),
         }
     }
 
@@ -1227,10 +1240,10 @@ impl Parser<'_> {
         })
     }
 
-    /// Move the token cursor back to `index`.
+    /// Move the token cursor back to `index`, which [`Parser::index`] gave.
+    /// Stepping back token by token would pass it where the tokens include
+    /// whitespace, as a routine's body does.
     fn rewind_to(&self, index: usize) {
-        while self.index() > index {
-            self.prev_token();
-        }
+        self.index.set(index);
     }
 }

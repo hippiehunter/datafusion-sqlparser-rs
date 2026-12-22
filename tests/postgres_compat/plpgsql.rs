@@ -29,11 +29,11 @@ use sqlparser::ast::{
     CursorScrollOption, DataType, DiagnosticsItem, Expr, ForLoopVariant, FunctionBehavior,
     FunctionCalledOnNull, FunctionParallel, GetDiagnosticsKind, Ident, OpenFor, PlBlock,
     PlCompileOption, PlSqlDeclaration, PlStatementInto, PlVariableConflict, ProcedureBody,
-    RoutineAttribute, SetExpr, SqlPsmDataType, Statement,
+    RoutineAttribute, SetExpr, SqlPsmDataType, Statement, StatementList,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::Location;
+use sqlparser::tokenizer::{Location, Span};
 
 // =============================================================================
 // Helpers
@@ -84,6 +84,139 @@ fn only_body_statement(sql: &str) -> Statement {
     let block = function_block(sql);
     assert_eq!(block.statements.len(), 1, "expected exactly one statement");
     block.statements[0].clone()
+}
+
+// =============================================================================
+// SQL statements in a body
+// =============================================================================
+
+/// The tokens of a body include its whitespace. A statement whose parser
+/// looks ahead and goes back reads there what it reads outside a body.
+#[test]
+fn test_statement_that_looks_ahead_parses_in_a_body() {
+    for sql in [
+        "ALTER DOMAIN d ADD CONSTRAINT c CHECK (value > 0)",
+        "ALTER DOMAIN d ADD CHECK (value > 0) NOT VALID",
+        "ALTER DOMAIN d ADD CONSTRAINT c NOT NULL",
+        "ALTER DOMAIN d ADD NOT NULL",
+        "ALTER FUNCTION f() NO DEPENDS ON EXTENSION e",
+        "ALTER FUNCTION f() COST 5",
+        "ALTER MATERIALIZED VIEW m NO DEPENDS ON EXTENSION e",
+        "ALTER MATERIALIZED VIEW m SET TABLESPACE t",
+    ] {
+        let block = do_block(&format!("DO $$BEGIN {sql}; END$$"));
+        assert_eq!(*block.statements, [verified_pg_stmt(sql)], "{sql}");
+    }
+}
+
+// =============================================================================
+// Where the statements of a body stand
+// =============================================================================
+
+/// The text at the place of each of `statements`, which were read from the
+/// one line `source`.
+fn written<'a>(statements: &StatementList, source: &'a str) -> Vec<&'a str> {
+    let offset = |location: Location| location.column as usize - 1;
+    statements
+        .places()
+        .iter()
+        .map(|place| &source[offset(place.start)..offset(place.end)])
+        .collect()
+}
+
+/// The place reaches from the statement's first token to the token after it,
+/// whatever its syntax knows of its own position.
+#[test]
+fn test_every_statement_of_a_body_has_its_place() {
+    let body = "/* a; */ BEGIN CREATE VIEW v AS SELECT 1 AS end; /* b; */ \
+                DROP CAST (int AS y) /* c; */ ; NULL; \
+                <<l>> WHILE true LOOP CREATE ROLE r; END LOOP l; \
+                IF a THEN BEGIN DROP FUNCTION f(); END; CREATE EXTENSION e; \
+                ELSE CREATE TABLE u OF y; END IF; \
+                CASE a WHEN 1 THEN COMMIT; END CASE; \
+                BEGIN DROP OWNED BY r; EXCEPTION WHEN others THEN \
+                CREATE STATISTICS ON (CASE WHEN a > 1 THEN 1 ELSE 2 END), b FROM t; END; END";
+    let block = do_block(&format!("DO $${body}$$"));
+    assert_eq!(
+        written(&block.statements, body),
+        [
+            "CREATE VIEW v AS SELECT 1 AS end",
+            "DROP CAST (int AS y) /* c; */ ",
+            "NULL",
+            "<<l>> WHILE true LOOP CREATE ROLE r; END LOOP l",
+            "IF a THEN BEGIN DROP FUNCTION f(); END; CREATE EXTENSION e; \
+             ELSE CREATE TABLE u OF y; END IF",
+            "CASE a WHEN 1 THEN COMMIT; END CASE",
+            "BEGIN DROP OWNED BY r; EXCEPTION WHEN others THEN \
+             CREATE STATISTICS ON (CASE WHEN a > 1 THEN 1 ELSE 2 END), b FROM t; END",
+        ]
+    );
+    let [_, _, _, Statement::PlSqlLabeled { statement, .. }, Statement::If(branches), Statement::Case(case), Statement::StartTransaction {
+        statements,
+        exception: Some(handlers),
+        ..
+    }] = &*block.statements
+    else {
+        panic!("unexpected statements: {:?}", block.statements);
+    };
+    let Statement::While(looped) = &**statement else {
+        panic!("expected a WHILE loop, got {statement:?}");
+    };
+    assert_eq!(written(looped.body.statements(), body), ["CREATE ROLE r"]);
+    let then = branches.if_block.statements();
+    assert_eq!(
+        written(then, body),
+        ["BEGIN DROP FUNCTION f(); END", "CREATE EXTENSION e"]
+    );
+    let Statement::LabeledBlock(nested) = &then[0] else {
+        panic!("expected a nested block, got {:?}", then[0]);
+    };
+    assert_eq!(written(&nested.statements, body), ["DROP FUNCTION f()"]);
+    let otherwise = branches.else_block.as_ref().unwrap();
+    assert_eq!(written(otherwise.statements(), body), ["CREATE TABLE u OF y"]);
+    assert_eq!(written(case.when_blocks[0].statements(), body), ["COMMIT"]);
+    assert_eq!(written(statements, body), ["DROP OWNED BY r"]);
+    assert_eq!(
+        written(&handlers[0].statements, body),
+        ["CREATE STATISTICS ON (CASE WHEN a > 1 THEN 1 ELSE 2 END), b FROM t"]
+    );
+}
+
+#[test]
+fn test_every_statement_of_a_sql_body_has_its_place() {
+    let sql = "CREATE FUNCTION f() RETURNS INT LANGUAGE sql \
+               BEGIN ATOMIC DELETE FROM t; SELECT 1 /* one */ ; END";
+    match extract_create_function(&round_trip(sql)).function_body.clone() {
+        Some(CreateFunctionBody::BeginAtomic(block)) => assert_eq!(
+            written(&block.statements, sql),
+            ["DELETE FROM t", "SELECT 1 /* one */ "]
+        ),
+        other => panic!("expected a BEGIN ATOMIC body, got {other:?}"),
+    }
+    let body = " DELETE FROM t ; SELECT 1 /* one */";
+    match round_trip(&format!("CREATE PROCEDURE p() LANGUAGE sql AS '{body}'")) {
+        Statement::CreateProcedure {
+            body: ProcedureBody::SqlStatements { statements, .. },
+            ..
+        } => assert_eq!(
+            written(&statements, body),
+            ["DELETE FROM t ", "SELECT 1 /* one */"]
+        ),
+        other => panic!("expected a procedure of SQL statements, got {other:?}"),
+    }
+}
+
+/// A place is no part of the syntax.
+#[test]
+fn test_statements_compare_and_print_without_their_places() {
+    let close = do_block("DO $$BEGIN CREATE ROLE r; NULL; END$$").statements;
+    let apart = do_block("DO $$BEGIN\n  CREATE  ROLE r ;\n  NULL ; END$$").statements;
+    assert_ne!(close.places(), apart.places());
+    assert_eq!(close, apart);
+    assert_eq!(format!("{close:?}"), format!("{:?}", close.to_vec()));
+    let unread = StatementList::from(close.to_vec());
+    assert_eq!(unread, close);
+    assert_eq!(unread.places()[1], Span::empty());
 }
 
 // =============================================================================
@@ -615,13 +748,10 @@ fn returning_into_is_the_statements() {
     }
     // SQL's INTO TEMP / UNLOGGED / TABLE creates a table, in a body too.
     let statement = pl_statement("x INT;", "SELECT 1 AS a INTO TEMPORARY TABLE scratch");
-    let Statement::Query(query) = statement else {
+    let Statement::CreateTable(create) = statement else {
         panic!("expected SELECT INTO TABLE");
     };
-    let SetExpr::Select(select) = query.body.as_ref() else {
-        panic!("expected SELECT body");
-    };
-    assert!(select.into.as_ref().is_some_and(|into| into.temporary && into.table));
+    assert!(create.select_into && create.temporary);
 }
 
 // =============================================================================
@@ -1231,6 +1361,31 @@ fn test_function_begin_atomic_body_with_several_statements() {
 }
 
 #[test]
+fn test_atomic_body_reads_the_into_of_sql() {
+    // The INTO of a SELECT names a table there, not a variable of the body.
+    for definition in [
+        "CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC SELECT 1 AS a INTO t; END",
+        "CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC SELECT 1 AS a INTO t; END",
+    ] {
+        let block = match round_trip_exact(definition) {
+            Statement::CreateFunction(create) => match create.function_body {
+                Some(CreateFunctionBody::BeginAtomic(block)) => block,
+                other => panic!("expected a BEGIN ATOMIC body, got {other:?}"),
+            },
+            Statement::CreateProcedure {
+                body: ProcedureBody::Inline(ConditionalStatements::BeginAtomic(block)),
+                ..
+            } => block,
+            other => panic!("expected a routine with a BEGIN ATOMIC body, got {other:?}"),
+        };
+        match &*block.statements {
+            [Statement::CreateTable(create)] => assert!(create.select_into),
+            other => panic!("expected SELECT INTO, got {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn test_function_begin_atomic_body_may_be_empty() {
     let statement =
         round_trip_exact("CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC END");
@@ -1538,10 +1693,7 @@ fn test_perform_query_forms_keep_structured_round_trips() {
         let block = function_block(&format!(
             "CREATE FUNCTION f(v INT) RETURNS VOID LANGUAGE plpgsql AS $$ BEGIN PERFORM {query}; END $$"
         ));
-        assert!(matches!(
-            block.statements.as_slice(),
-            [Statement::Perform(_)]
-        ));
+        assert!(matches!(&*block.statements, [Statement::Perform(_)]));
     }
 }
 

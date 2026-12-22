@@ -30,7 +30,9 @@
 //! - S301: Enhanced UNNEST
 //! - S404: TRIM_ARRAY
 
-use crate::standards::common::verified_standard_stmt;
+use crate::standards::common::{
+    one_statement_parses_to_std, standard_dialect, verified_standard_stmt,
+};
 
 // ==================== S090-S099: Array Support ====================
 
@@ -177,26 +179,37 @@ fn s098_08_array_agg_within_group() {
 
 #[test]
 fn s111_01_only_keyword() {
-    // SQL:2016 S111: ONLY in query expressions
-    // Note: Parser treats ONLY as an alias when not in parentheses
-    verified_standard_stmt("SELECT * FROM ONLY AS t");
-    verified_standard_stmt("SELECT * FROM parent_table AS ONLY");
+    // SQL:2016 S111: ONLY in query expressions. The standard writes the table
+    // in parentheses; PostgreSQL takes it without them too, and prints so.
+    verified_standard_stmt("SELECT * FROM ONLY t");
+    verified_standard_stmt("SELECT * FROM ONLY parent_table AS p");
+    // ONLY is a reserved word: it names neither a table nor an alias.
+    for sql in [
+        "SELECT * FROM ONLY AS t",
+        "SELECT * FROM parent_table AS ONLY",
+    ] {
+        assert!(standard_dialect().parse_sql_statements(sql).is_err(), "{sql}");
+    }
 }
 
 #[test]
 fn s111_02_only_with_parentheses() {
     // SQL:2016 S111: ONLY with parentheses
-    // Note: Parser normalizes to remove space before parentheses
-    verified_standard_stmt("SELECT * FROM ONLY(t)");
-    verified_standard_stmt("SELECT * FROM ONLY(parent_table)");
+    one_statement_parses_to_std("SELECT * FROM ONLY (t)", "SELECT * FROM ONLY t");
+    one_statement_parses_to_std(
+        "SELECT * FROM ONLY(parent_table)",
+        "SELECT * FROM ONLY parent_table",
+    );
 }
 
 #[test]
 fn s111_03_only_with_joins() {
     // SQL:2016 S111: ONLY in joins
-    // Note: Parser treats ONLY as an alias
-    verified_standard_stmt("SELECT * FROM ONLY AS t1 JOIN t2 ON t1.id = t2.id");
-    verified_standard_stmt("SELECT * FROM ONLY(parent) AS p JOIN child AS c ON p.id = c.parent_id");
+    verified_standard_stmt("SELECT * FROM ONLY t1 AS a JOIN t2 ON a.id = t2.id");
+    one_statement_parses_to_std(
+        "SELECT * FROM ONLY (parent) AS p JOIN ONLY (child) AS c ON p.id = c.parent_id",
+        "SELECT * FROM ONLY parent AS p JOIN ONLY child AS c ON p.id = c.parent_id",
+    );
 }
 
 // ==================== S201-S204: SQL-Invoked Routines on Arrays ====================

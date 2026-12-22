@@ -576,16 +576,41 @@ fn check_expressions<V: Visit>(
     Ok(())
 }
 
-fn check_expression_text(dialect: &dyn Dialect, source: &str) -> Result<(), TestCaseError> {
-    let expr = parse_whole_expression(dialect, source).map_err(TestCaseError::fail)?;
-    check_expressions(dialect, source, &expr)
+/// Runs `check` on a stack an unoptimised build reads every generated text on:
+/// the deepest takes 1.7 MiB, and a test thread has 2.
+fn on_a_large_stack(
+    check: impl FnOnce() -> Result<(), TestCaseError> + Send,
+) -> Result<(), TestCaseError> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn_scoped(scope, check)
+            .unwrap()
+            .join()
+            .unwrap()
+    })
 }
 
-fn check_statement_text(dialect: &dyn Dialect, source: &str) -> Result<(), TestCaseError> {
-    let statements = Parser::parse_sql(dialect, source)
-        .map_err(|error| TestCaseError::fail(format!("{source:?}: {error}")))?;
-    prop_assert_eq!(statements.len(), 1, "{:?}", source);
-    check_expressions(dialect, source, &statements[0])
+fn check_expression_text(
+    dialect: &(dyn Dialect + Sync),
+    source: &str,
+) -> Result<(), TestCaseError> {
+    on_a_large_stack(|| {
+        let expr = parse_whole_expression(dialect, source).map_err(TestCaseError::fail)?;
+        check_expressions(dialect, source, &expr)
+    })
+}
+
+fn check_statement_text(
+    dialect: &(dyn Dialect + Sync),
+    source: &str,
+) -> Result<(), TestCaseError> {
+    on_a_large_stack(|| {
+        let statements = Parser::parse_sql(dialect, source)
+            .map_err(|error| TestCaseError::fail(format!("{source:?}: {error}")))?;
+        prop_assert_eq!(statements.len(), 1, "{:?}", source);
+        check_expressions(dialect, source, &statements[0])
+    })
 }
 
 proptest! {

@@ -34,8 +34,8 @@ use crate::{
         ForLoopVariant, FunctionArguments, FunctionBehavior, FunctionCalledOnNull,
         FunctionParallel, Ident, ObjectName, PlIntoTargets, PlpgsqlAssert, Query,
         ReturnStatementValue, RoutineAttribute, SelectInto, SetExpr, SqlPsmAssignment,
-        SqlPsmDataType, SqlPsmQueryAssignment, Statement, Subscript, SubscriptDelimiter, Value,
-        ValueWithSpan,
+        SqlPsmDataType, SqlPsmQueryAssignment, Statement, StatementList, Subscript,
+        SubscriptDelimiter, Value, ValueWithSpan,
     },
     dialect::Precedence,
     keywords::Keyword,
@@ -311,26 +311,23 @@ impl Parser<'_> {
     ///
     /// <https://www.postgresql.org/docs/current/plpgsql-statements.html#PLPGSQL-STATEMENTS-ASSIGNMENT>
     pub(super) fn parse_plpgsql_assignment(&self) -> Result<Option<Statement>, ParserError> {
-        let start = self.index.get();
+        let start = self.bookmark();
         // A target is an identifier, a record field or an array element, all of
         // which bind tighter than the `=` that can spell the assignment.
         let target = match self
             .maybe_parse(|parser| parser.parse_subexpr(parser.dialect.prec_value(Precedence::Eq)))?
         {
             Some(target) => target,
-            None => {
-                self.index.set(start);
-                return Ok(None);
-            }
+            None => return Ok(None),
         };
         if !self.consume_token(&BorrowedToken::Assignment)
             && !self.consume_token(&BorrowedToken::Eq)
         {
-            self.index.set(start);
+            self.go_back_to(&start);
             return Ok(None);
         }
 
-        let value_start = self.index.get();
+        let value_start = self.bookmark();
         if let Some(value) = self.maybe_parse(|parser| parser.parse_expr())? {
             if self.peek_ends_plpgsql_statement() {
                 return Ok(Some(Statement::SqlPsmAssignment(SqlPsmAssignment {
@@ -340,7 +337,7 @@ impl Parser<'_> {
             }
         }
 
-        self.index.set(value_start);
+        self.go_back_to(&value_start);
         let query = self.parse_plpgsql_expression_query()?;
         Ok(Some(Statement::SqlPsmQueryAssignment(
             SqlPsmQueryAssignment { target, query },
@@ -367,7 +364,7 @@ impl Parser<'_> {
         if self.peek_ends_plpgsql_statement() {
             return Ok(None);
         }
-        let start = self.index.get();
+        let start = self.bookmark();
         if let Some(expression) = self.maybe_parse(|parser| parser.parse_expr())? {
             if self.peek_ends_plpgsql_statement() {
                 return Ok(Some(if next {
@@ -377,7 +374,7 @@ impl Parser<'_> {
                 }));
             }
         }
-        self.index.set(start);
+        self.go_back_to(&start);
         self.parse_plpgsql_expression_query().map(|query| {
             Some(if next {
                 ReturnStatementValue::NextExprQuery(query)
@@ -402,7 +399,7 @@ impl Parser<'_> {
         }
     }
 
-    /// Preserve the original query tokens and recursion budget when a
+    /// Preserve the original query tokens and the depth they stand at when a
     /// procedural construct supplies SELECT implicitly. PERFORM can use its
     /// keyword's span for the prefix and permits full query set operations;
     /// scalar RETURN/assignment callers validate their narrower shape above.
@@ -608,6 +605,7 @@ impl Parser<'_> {
         let mut data_type = data_type;
         let mut is_array = self.parse_keyword(Keyword::ARRAY);
         while self.consume_token(&BorrowedToken::LBracket) {
+            self.deepen_chain()?;
             if matches!(self.peek_token_ref().token, BorrowedToken::Number(_, _)) {
                 self.advance_token();
             }
@@ -713,12 +711,14 @@ impl Parser<'_> {
     /// <https://www.postgresql.org/docs/current/sql-createfunction.html>
     pub(super) fn parse_atomic_block(&self) -> Result<AtomicBlock, ParserError> {
         self.expect_keywords(&[Keyword::BEGIN, Keyword::ATOMIC])?;
-        let mut statements = vec![];
+        let _sql = self.enter_sql_body();
+        let mut statements = StatementList::default();
         while !self.parse_keyword(Keyword::END) {
             if self.peek_token_ref().token == BorrowedToken::EOF {
                 return self.expected("END after BEGIN ATOMIC", self.peek_token());
             }
-            statements.push(self.parse_statement()?);
+            let (statement, place) = self.parse_placed_statement()?;
+            statements.push(statement, place);
             self.expect_token(&BorrowedToken::SemiColon)?;
         }
         Ok(AtomicBlock { statements })

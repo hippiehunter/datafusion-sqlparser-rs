@@ -1511,8 +1511,11 @@ fn parse_escaped_quote_identifiers_with_no_escape() {
             bracket_quoted_identifiers: false,
             user_call_parentheses: false,
             trifox_client_grammar: false,
+            string_routine_bodies: false,
+            single_role_creation: false,
             unescape: false,
             require_semicolon_stmt_delimiter: true,
+            ..ParserOptions::default()
         },
     )
     .parse_sql_statements(sql)

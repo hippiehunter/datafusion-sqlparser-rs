@@ -35,8 +35,9 @@ use crate::postgres_compat::common::*;
 use sqlparser::ast::{
     AggregateArgs, CollationDefinition, CommentObject, CommentObjectDetail,
     CreateAggregateOptionValue, CreateRoleKind, DataType, DropBehavior, GrantObjects, ObjectType,
-    RoleGrantOptionValue, SqlOption, Statement, TriggerExecBodyType,
+    RoleGrantOptionValue, RoleOption, Spanned, SqlOption, Statement, TriggerExecBodyType,
 };
+use sqlparser::tokenizer::Span;
 
 /// Parse `sql`, assert it renders back to exactly `sql`, and assert that the
 /// rendered text parses to an equal AST.
@@ -777,27 +778,27 @@ fn create_statistics_name_is_optional() {
 
 #[test]
 fn create_role_accepts_the_obsolete_sysid_clause() {
-    let statement = roundtrip("CREATE ROLE my_role SYSID 12345");
+    // It has no effect, so PostgreSQL does not mind it being repeated.
+    let statement = roundtrip("CREATE ROLE my_role SYSID 12345 SYSID 6");
     match statement {
-        Statement::CreateRole(role) => assert!(role.sysid.is_some()),
+        Statement::CreateRole(role) => assert_eq!(
+            role.options,
+            vec![RoleOption::SysId(12345), RoleOption::SysId(6)]
+        ),
         other => panic!("Expected CreateRole, got {other:?}"),
     }
 }
 
 #[test]
-fn create_role_records_the_password_encryption_spelling() {
-    let encrypted = roundtrip("CREATE ROLE my_role ENCRYPTED PASSWORD 'secret'");
-    match encrypted {
-        Statement::CreateRole(role) => assert!(role.password_encryption.is_some()),
-        other => panic!("Expected CreateRole, got {other:?}"),
-    }
-
-    // PostgreSQL parses UNENCRYPTED and rejects it when the statement runs.
-    let unencrypted = roundtrip("CREATE ROLE my_role UNENCRYPTED PASSWORD 'secret'");
-    match unencrypted {
-        Statement::CreateRole(role) => assert!(role.password_encryption.is_some()),
-        other => panic!("Expected CreateRole, got {other:?}"),
-    }
+fn an_encrypted_password_is_a_password() {
+    one_statement_parses_to_pg(
+        "CREATE ROLE my_role ENCRYPTED PASSWORD 'secret'",
+        "CREATE ROLE my_role PASSWORD 'secret'",
+    );
+    one_statement_parses_to_pg(
+        "ALTER ROLE my_role ENCRYPTED PASSWORD 'secret'",
+        "ALTER ROLE my_role WITH PASSWORD 'secret'",
+    );
 }
 
 #[test]
@@ -809,7 +810,7 @@ fn create_group_is_a_spelling_of_create_role() {
     match statement {
         Statement::CreateRole(role) => {
             assert_eq!(role.kind, CreateRoleKind::Group);
-            assert_eq!(role.login, Some(false));
+            assert_eq!(role.options, vec![RoleOption::Login(false)]);
         }
         other => panic!("Expected CreateRole, got {other:?}"),
     }
@@ -1036,6 +1037,55 @@ fn reassign_owned_by() {
             assert_eq!(reassign.new_role.value, "c");
         }
         other => panic!("Expected ReassignOwned, got {other:?}"),
+    }
+}
+
+// =============================================================================
+// Spans
+// =============================================================================
+
+/// A definition spans the names it is made of. A cast has none of its own and
+/// spans its keyword.
+#[test]
+fn object_definitions_say_where_they_stand() {
+    for (sql, spanned) in [
+        ("CREATE ROLE r LOGIN", "r"),
+        ("CREATE EXTENSION e WITH SCHEMA s", "e WITH SCHEMA s"),
+        ("DROP EXTENSION e, x CASCADE", "e, x"),
+        ("DROP FUNCTION f(int), s.g", "f(int), s.g"),
+        ("DROP ROUTINE f, g(int)", "f, g"),
+        ("CREATE TABLE t OF s.y", "t OF s.y"),
+        ("CREATE STATISTICS x ON a, b FROM t", "x ON a, b FROM t"),
+        ("CREATE STATISTICS (ndistinct) ON a, b FROM t", "ndistinct) ON a, b FROM t"),
+        ("CREATE AGGREGATE g (int) (SFUNC = f, STYPE = int)", "g (int) (SFUNC = f, STYPE"),
+        ("DROP AGGREGATE g (int), s.h (*)", "g (int), s.h"),
+        ("CREATE CAST (int AS y) WITHOUT FUNCTION", "CAST"),
+        ("DROP CAST IF EXISTS (int AS y)", "CAST"),
+        ("CREATE OPERATOR s.=== (LEFTARG = int, RIGHTARG = int, FUNCTION = f)", "s.==="),
+        ("CREATE OPERATOR +@+ (LEFTARG = int, RIGHTARG = int, FUNCTION = f)", "+@+"),
+        ("DROP OPERATOR @@@ (int, int), s.- (NONE, int)", "@@@ (int, int), s.-"),
+        ("CREATE OPERATOR FAMILY f USING btree", "f USING btree"),
+        (
+            "CREATE OPERATOR CLASS c FOR TYPE int USING btree AS OPERATOR 1 <",
+            "c FOR TYPE int USING btree",
+        ),
+        ("DROP OPERATOR CLASS c USING btree", "c USING btree"),
+        ("DROP OPERATOR FAMILY f USING btree", "f USING btree"),
+        ("CREATE COLLATION c FROM d", "c FROM d"),
+        ("CREATE CONVERSION c FOR 'UTF8' TO 'LATIN1' FROM f", "c FOR 'UTF8' TO 'LATIN1' FROM f"),
+        ("CREATE LANGUAGE l HANDLER h VALIDATOR v", "l HANDLER h VALIDATOR v"),
+        (
+            "CREATE EVENT TRIGGER e ON ddl_command_end EXECUTE FUNCTION f()",
+            "e ON ddl_command_end EXECUTE FUNCTION f",
+        ),
+        ("DROP TRANSFORM FOR int LANGUAGE l", "l"),
+        ("DROP OWNED BY r, CURRENT_USER", "r, CURRENT_USER"),
+        ("REASSIGN OWNED BY r TO q", "r TO q"),
+    ] {
+        let span = verified_pg_stmt(sql).span();
+        assert_ne!(span, Span::empty(), "{sql}");
+        let written = &sql[span.start.column as usize - 1..span.end.column as usize - 1];
+        assert_eq!(written, spanned, "{sql}");
     }
 }
 

@@ -15,12 +15,12 @@
 #[cfg(not(feature = "std"))]
 use alloc::{string::ToString, vec};
 
-use super::{Parser, ParserError};
+use super::{role_options::RoleStatement, Parser, ParserError};
 use crate::{
     ast::{
         helpers::key_value_options::{KeyValueOptions, KeyValueOptionsDelimiter},
-        AlterConfigurationOperation, AlterPolicyOperation, AlterRoleOperation, AlterUser, Expr,
-        ObjectName, Password, ResetConfig, RoleOption, SetConfigValue, Statement,
+        AlterConfigurationOperation, AlterPolicyOperation, AlterRoleOperation, AlterUser,
+        ObjectName, ResetConfig, SetConfigValue, Statement,
     },
     dialect::{MsSqlDialect, OracleDialect, PostgreSqlDialect},
     keywords::Keyword,
@@ -274,39 +274,37 @@ impl Parser<'_> {
             t
         };
 
+        let names_every_role = self.peek_keyword(Keyword::ALL);
         let role_name = self.parse_identifier()?;
 
         // [ IN DATABASE _`database_name`_ ]
-        let in_database = if self.parse_keywords(&[Keyword::IN, Keyword::DATABASE]) {
+        let in_database = if self.parse_keyword(Keyword::IN) {
+            self.expect_postgres_keyword(Keyword::DATABASE)?;
             Some(self.parse_object_name(false)?)
         } else {
             None
         };
 
-        let operation = if self.parse_keyword(Keyword::RENAME) {
-            if self.parse_keyword(Keyword::TO) {
-                let role_name = self.parse_identifier()?;
-                AlterRoleOperation::RenameRole { role_name }
-            } else {
-                return self.expected("TO after RENAME", self.peek_token());
-            }
-        } else if self.peek_keyword(Keyword::SET) || self.peek_keyword(Keyword::RESET) {
-            self.parse_pg_alter_set_reset_operation(in_database)?
-        // option
-        } else {
-            // [ WITH ]
-            let _ = self.parse_keyword(Keyword::WITH);
-            // option
-            let mut options = vec![];
-            while let Some(opt) = self.maybe_parse(|parser| parser.parse_pg_role_option())? {
-                options.push(opt);
-            }
-            // check option
-            if options.is_empty() {
-                return self.expected("option", self.peek_token())?;
-            }
+        let sets_configuration =
+            self.peek_keyword(Keyword::SET) || self.peek_keyword(Keyword::RESET);
+        // `ALL` and `IN DATABASE` belong to the settings alone.
+        if (names_every_role || in_database.is_some()) && !sets_configuration {
+            return Err(Self::postgres_syntax_error(&self.peek_token()));
+        }
 
-            AlterRoleOperation::WithOptions { options }
+        let operation = if self.parse_keyword(Keyword::RENAME) {
+            self.expect_postgres_keyword(Keyword::TO)?;
+            AlterRoleOperation::RenameRole {
+                role_name: self.parse_identifier()?,
+            }
+        } else if sets_configuration {
+            self.parse_pg_alter_set_reset_operation(in_database)?
+        } else {
+            // [ WITH ] [ option ... ]
+            let _ = self.parse_keyword(Keyword::WITH);
+            AlterRoleOperation::WithOptions {
+                options: self.parse_role_options(RoleStatement::Alter)?,
+            }
         };
 
         Ok(Statement::AlterRole {
@@ -372,61 +370,5 @@ impl Parser<'_> {
         } else {
             self.expected("'SET' or 'RESET'", self.peek_token())
         }
-    }
-
-    fn parse_pg_role_option(&self) -> Result<RoleOption, ParserError> {
-        let option = match self.parse_one_of_keywords(&[
-            Keyword::BYPASSRLS,
-            Keyword::NOBYPASSRLS,
-            Keyword::CONNECTION,
-            Keyword::CREATEDB,
-            Keyword::NOCREATEDB,
-            Keyword::CREATEROLE,
-            Keyword::NOCREATEROLE,
-            Keyword::INHERIT,
-            Keyword::NOINHERIT,
-            Keyword::LOGIN,
-            Keyword::NOLOGIN,
-            Keyword::PASSWORD,
-            Keyword::REPLICATION,
-            Keyword::NOREPLICATION,
-            Keyword::SUPERUSER,
-            Keyword::NOSUPERUSER,
-            Keyword::VALID,
-        ]) {
-            Some(Keyword::BYPASSRLS) => RoleOption::BypassRLS(true),
-            Some(Keyword::NOBYPASSRLS) => RoleOption::BypassRLS(false),
-            Some(Keyword::CONNECTION) => {
-                self.expect_keyword_is(Keyword::LIMIT)?;
-                RoleOption::ConnectionLimit(self.parse_number()?)
-            }
-            Some(Keyword::CREATEDB) => RoleOption::CreateDB(true),
-            Some(Keyword::NOCREATEDB) => RoleOption::CreateDB(false),
-            Some(Keyword::CREATEROLE) => RoleOption::CreateRole(true),
-            Some(Keyword::NOCREATEROLE) => RoleOption::CreateRole(false),
-            Some(Keyword::INHERIT) => RoleOption::Inherit(true),
-            Some(Keyword::NOINHERIT) => RoleOption::Inherit(false),
-            Some(Keyword::LOGIN) => RoleOption::Login(true),
-            Some(Keyword::NOLOGIN) => RoleOption::Login(false),
-            Some(Keyword::PASSWORD) => {
-                let password = if self.parse_keyword(Keyword::NULL) {
-                    Password::NullPassword
-                } else {
-                    Password::Password(Expr::Value(self.parse_value()?))
-                };
-                RoleOption::Password(password)
-            }
-            Some(Keyword::REPLICATION) => RoleOption::Replication(true),
-            Some(Keyword::NOREPLICATION) => RoleOption::Replication(false),
-            Some(Keyword::SUPERUSER) => RoleOption::SuperUser(true),
-            Some(Keyword::NOSUPERUSER) => RoleOption::SuperUser(false),
-            Some(Keyword::VALID) => {
-                self.expect_keyword_is(Keyword::UNTIL)?;
-                RoleOption::ValidUntil(Expr::Value(self.parse_value()?))
-            }
-            _ => self.expected("option", self.peek_token())?,
-        };
-
-        Ok(option)
     }
 }

@@ -82,6 +82,24 @@ fn json_table_column_path_is_optional() {
     }
 }
 
+/// A table function reads the FROM items before it, so that LATERAL before it
+/// adds nothing.
+#[test]
+fn json_table_takes_a_lateral_that_adds_nothing() {
+    for (sql, canonical) in [
+        (
+            "SELECT * FROM t, LATERAL JSON_TABLE(t.j, '$' COLUMNS (foo INT)) AS jt",
+            "SELECT * FROM t, JSON_TABLE(t.j, '$' COLUMNS (foo INT)) AS jt",
+        ),
+        (
+            "SELECT * FROM t LEFT JOIN LATERAL JSON_TABLE(t.j, '$' COLUMNS (foo INT)) AS jt ON true",
+            "SELECT * FROM t LEFT JOIN JSON_TABLE(t.j, '$' COLUMNS (foo INT)) AS jt ON true",
+        ),
+    ] {
+        pg().one_statement_parses_to(sql, canonical);
+    }
+}
+
 #[test]
 fn json_table_mixes_columns_with_and_without_a_path() {
     let table = json_table(

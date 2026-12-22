@@ -50,7 +50,7 @@
 //!   - T881: JSON in GROUP BY
 //!   - T882: JSON distinctness (DISTINCT, ORDER BY)
 
-use crate::standards::common::{one_statement_parses_to_std, verified_standard_stmt};
+use crate::standards::common::{one_statement_parses_to_std, try_parse, verified_standard_stmt};
 use sqlparser::ast::{AccessExpr, Expr, SelectItem, Statement, Subscript};
 
 // ==================== T860-T864: JSON Simplified Accessor ====================
@@ -438,11 +438,12 @@ fn t878_01_json_method_chaining() {
 }
 
 #[test]
-fn json_method_with_array_integration() {
-    // Integration test: JSON item methods with array access
+fn json_method_after_a_subscript_is_refused() {
+    // After a subscript PostgreSQL's grammar has attribute names only.
+    assert!(try_parse("SELECT t.data.items[0].price.decimal(10, 2) FROM orders t").is_err());
     one_statement_parses_to_std(
-        "SELECT t.data.items[0].price.decimal(10, 2) FROM orders t",
-        "SELECT t.data.items[0].price.decimal(10, 2) FROM orders AS t",
+        "SELECT t.data.items[0].price FROM orders t",
+        "SELECT t.data.items[0].price FROM orders AS t",
     );
 }
 

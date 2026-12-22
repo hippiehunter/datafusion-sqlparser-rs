@@ -33,7 +33,8 @@ use crate::ast::table_ddl::{
 use crate::ast::{
     AttachedToken, ColumnDef, CommentDef, CreateTable, CreateTableLikeKind, CreateTableOptions,
     CreateTableSystemVersioning, Ident, ObjectName, OnCommit, OrderByExpr, PartitionBoundSpec,
-    Query, Statement, TableConstraint, TableDistribution, TableVersion, TablespaceOption,
+    Query, SelectInto, Statement, TableConstraint, TableDistribution, TableVersion,
+    TablespaceOption,
 };
 
 use crate::parser::ParserError;
@@ -83,6 +84,7 @@ pub struct CreateTableBuilder {
     pub tablespace: Option<TablespaceOption>,
     pub location: Option<String>,
     pub query: Option<Box<Query>>,
+    pub select_into: bool,
     pub without_rowid: bool,
     pub like: Option<CreateTableLikeKind>,
     pub clone: Option<ObjectName>,
@@ -125,6 +127,7 @@ impl CreateTableBuilder {
             tablespace: None,
             location: None,
             query: None,
+            select_into: false,
             without_rowid: false,
             like: None,
             clone: None,
@@ -214,6 +217,21 @@ impl CreateTableBuilder {
         self.query = query;
         self
     }
+
+    /// The statement `query` is with the `INTO` of its first SELECT block
+    /// taken out of it.
+    pub(crate) fn from_select_into(into: SelectInto, query: Box<Query>) -> Self {
+        Self {
+            temporary: into.temporary,
+            global: into.local.then_some(false),
+            noise_global: into.noise_global,
+            unlogged: into.unlogged,
+            query: Some(query),
+            select_into: true,
+            ..Self::new(into.name)
+        }
+    }
+
     pub fn without_rowid(mut self, without_rowid: bool) -> Self {
         self.without_rowid = without_rowid;
         self
@@ -349,6 +367,7 @@ impl CreateTableBuilder {
             tablespace: self.tablespace,
             location: self.location,
             query: self.query,
+            select_into: self.select_into,
             without_rowid: self.without_rowid,
             like: self.like,
             clone: self.clone,
@@ -399,6 +418,7 @@ impl TryFrom<Statement> for CreateTableBuilder {
                 tablespace,
                 location,
                 query,
+                select_into,
                 without_rowid,
                 like,
                 clone,
@@ -436,6 +456,7 @@ impl TryFrom<Statement> for CreateTableBuilder {
                 constraints,
                 location,
                 query,
+                select_into,
                 without_rowid,
                 like,
                 clone,

@@ -23,6 +23,7 @@ use crate::{
         Analyze, AttachedToken, Ident, ObjectName, PgRelationExpr, PreparedTransactionAction,
         PreparedTransactionStatement, Statement, Table, UtilityOption, UtilityOptionArg, VacuumRelation, VacuumStatement, Value, ValueWithSpan,
     },
+    dialect::PostgreSqlDialect,
     keywords::{Keyword, POSTGRES_RESERVED_KEYWORDS},
     tokenizer::BorrowedToken,
 };
@@ -31,18 +32,8 @@ impl Parser<'_> {
     /// Parse a PostgreSQL `relation_expr`:
     /// `name`, `name *`, `ONLY name` or `ONLY ( name )`.
     pub fn parse_pg_relation_expr(&self) -> Result<PgRelationExpr, ParserError> {
-        if self.parse_keyword(Keyword::ONLY) {
-            let parenthesized = self.consume_token(&BorrowedToken::LParen);
-            let name = self.parse_object_name(false)?;
-            if parenthesized {
-                self.expect_token(&BorrowedToken::RParen)?;
-            }
-            return Ok(PgRelationExpr {
-                name,
-                only: true,
-                parenthesized,
-                descendants: false,
-            });
+        if let Some(relation) = self.maybe_parse_only_relation()? {
+            return Ok(relation);
         }
         let name = self.parse_object_name(false)?;
         let descendants = self.consume_token(&BorrowedToken::Mul);
@@ -52,6 +43,42 @@ impl Parser<'_> {
             parenthesized: false,
             descendants,
         })
+    }
+
+    /// `ONLY name`, the relation without its descendants; `None`, consuming
+    /// nothing, when `ONLY` is not next. PostgreSQL also writes it
+    /// `ONLY ( name )`. It reserves `ONLY`, which therefore names no relation
+    /// or function itself, and neither does another reserved word after it.
+    pub(super) fn maybe_parse_only_relation(&self) -> Result<Option<PgRelationExpr>, ParserError> {
+        if !self.parse_keyword(Keyword::ONLY) {
+            return Ok(None);
+        }
+        let postgres = self.dialect.is::<PostgreSqlDialect>();
+        let parenthesized = postgres && self.consume_token(&BorrowedToken::LParen);
+        if postgres && self.peek_postgres_reserved_word() {
+            return self.expected_ref("a relation name after ONLY", self.peek_token_ref());
+        }
+        let name = self.parse_object_name(false)?;
+        if parenthesized {
+            self.expect_token(&BorrowedToken::RParen)?;
+        }
+        Ok(Some(PgRelationExpr {
+            name,
+            only: true,
+            parenthesized,
+            descendants: false,
+        }))
+    }
+
+    /// Whether the next word is one PostgreSQL reserves, which names a
+    /// relation only where it is quoted.
+    pub(super) fn peek_postgres_reserved_word(&self) -> bool {
+        matches!(
+            &self.peek_token_ref().token,
+            BorrowedToken::Word(word)
+                if word.quote_style.is_none()
+                    && POSTGRES_RESERVED_KEYWORDS.contains(&word.keyword)
+        )
     }
 
     /// Parse one `table_and_columns` entry of `VACUUM` or `ANALYZE`:

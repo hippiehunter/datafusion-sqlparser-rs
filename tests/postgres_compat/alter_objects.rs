@@ -1733,6 +1733,52 @@ fn parse_alter_database_options() {
     pg().verified_stmt("ALTER DATABASE db CONNECTION LIMIT -1");
 }
 
+/// CREATE and ALTER DATABASE read an option's value alike: a number with or
+/// without a sign, a string constant, or any word, which whoever executes the
+/// statement judges.
+#[test]
+fn a_database_option_takes_a_number_a_string_or_a_word() {
+    for option in ["ALLOW_CONNECTIONS", "IS_TEMPLATE"] {
+        for value in [
+            "true", "on", "off", "maybe", "\"On\"", "'true'", "1", "+1", "-0",
+        ] {
+            for sql in [
+                format!("CREATE DATABASE db {option} {value}"),
+                format!("ALTER DATABASE db {option} {value}"),
+                format!("ALTER DATABASE db {option} {value} CONNECTION LIMIT 5"),
+            ] {
+                pg().verified_stmt(&sql);
+            }
+        }
+        for sql in [
+            format!("CREATE DATABASE db {option}"),
+            format!("ALTER DATABASE db {option}"),
+            format!("CREATE DATABASE db {option} + on"),
+            format!("ALTER DATABASE db {option} + on"),
+            format!("CREATE DATABASE db {option} (true)"),
+            format!("ALTER DATABASE db {option} (true)"),
+        ] {
+            assert!(pg().parse_sql_statements(&sql).is_err(), "{sql}");
+        }
+    }
+    let written = |sql: &str| match alter_database_operation(sql) {
+        AlterConfigurationOperation::WithOptions { mut options, .. } => options.remove(0),
+        other => panic!("Expected WithOptions, got {other:?}"),
+    };
+    let named = |value: DatabaseOptionValue| AlterDatabaseOption::Named {
+        name: "IS_TEMPLATE".into(),
+        value,
+    };
+    assert_eq!(
+        written("ALTER DATABASE db IS_TEMPLATE on"),
+        named(DatabaseOptionValue::Value(Expr::Identifier("on".into())))
+    );
+    assert_eq!(
+        written("ALTER DATABASE db IS_TEMPLATE DEFAULT"),
+        named(DatabaseOptionValue::Default)
+    );
+}
+
 #[test]
 fn parse_alter_database_set_and_reset_still_parse() {
     pg().verified_stmt("ALTER DATABASE db SET search_path TO DEFAULT");

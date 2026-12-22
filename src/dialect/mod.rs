@@ -694,6 +694,16 @@ pub trait Dialect: Debug + Any {
             BorrowedToken::Word(w) if w.keyword == Keyword::AND => Ok(p!(And)),
             BorrowedToken::Word(w) if w.keyword == Keyword::XOR => Ok(p!(Xor)),
 
+            // COLLATE binds tighter than every other operator and looser than
+            // the period, so its operand is a whole name: `a.b COLLATE c` is
+            // `(a.b) COLLATE c`. In a column definition the word starts the
+            // next column option.
+            BorrowedToken::Word(w)
+                if w.keyword == Keyword::COLLATE && !parser.in_column_definition_state() =>
+            {
+                Ok(p!(Period) - 1)
+            }
+
             BorrowedToken::Word(w) if w.keyword == Keyword::AT => {
                 match (
                     &parser.peek_nth_token_ref(1).token,

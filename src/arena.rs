@@ -371,6 +371,11 @@ mod document {
     const AST_CHUNK_BYTES: usize = 1024;
     const LARGE_CHUNK_GRANULARITY: usize = 64;
 
+    /// How many of the latest chunks a node is tried in before it takes a new
+    /// one. Most documents have no more than this; a long one must not try
+    /// every chunk it has for every node.
+    const REUSED_CHUNKS: usize = 8;
+
     struct AstArenaChunk {
         ptr: NonNull<u8>,
         layout: Layout,
@@ -467,11 +472,10 @@ mod document {
         fn alloc<T>(&self, value: T) -> NonNull<T> {
             let mut chunks = self.chunks.borrow_mut();
             let mut value = Some(value);
-            // Reuse aligned tail space in earlier chunks before committing a
-            // new one. Documents normally have only a handful of chunks, and
-            // this keeps large enum nodes from stranding room that later small
-            // nodes can occupy.
-            for chunk in chunks.iter_mut().rev() {
+            // Reuse aligned tail space in the latest chunks before committing a
+            // new one: this keeps large enum nodes from stranding room that
+            // later small nodes can occupy.
+            for chunk in chunks.iter_mut().rev().take(REUSED_CHUNKS) {
                 match chunk.try_alloc(value.take().expect("AST value is present")) {
                     Ok(ptr) => return ptr,
                     Err(returned) => value = Some(returned),
@@ -615,6 +619,9 @@ mod document {
         statements: Vec<Statement>,
         statement_spans: Vec<Span>,
         source: Arc<str>,
+        /// Whether the spans inside `statements` index `source`. Those of
+        /// adopted statements index the text they were parsed from, if any.
+        spans_index_source: bool,
         arena: FrozenAstArena,
     }
 
@@ -691,6 +698,7 @@ mod document {
                 statements,
                 statement_spans,
                 source,
+                spans_index_source: true,
                 arena: arena.freeze(),
             });
             Ok((document, edit_result))
@@ -729,6 +737,7 @@ mod document {
                 statements,
                 statement_spans,
                 source,
+                spans_index_source: true,
                 arena: arena.freeze(),
             });
             Ok((document, edit_result))
@@ -754,6 +763,7 @@ mod document {
                 statements,
                 statement_spans: self.statement_spans.clone(),
                 source: Arc::clone(&self.source),
+                spans_index_source: self.spans_index_source,
                 arena: arena.freeze(),
             });
             (document, edit_result)
@@ -767,6 +777,11 @@ mod document {
         /// that construct syntax programmatically; parsed input should use
         /// [`Self::parse`] or [`Self::parse_and_edit`] so its recursive nodes
         /// are arena-backed.
+        ///
+        /// Nothing ties the spans of `statements` to `source`, so the
+        /// document has no text for any of them. Statements that keep the
+        /// text they were parsed from go through
+        /// [`Self::from_spanned_statements_and_edit`].
         pub fn from_statements(
             source: impl Into<Arc<str>>,
             statements: Vec<Statement>,
@@ -797,6 +812,7 @@ mod document {
                 statements,
                 statement_spans,
                 source,
+                spans_index_source: false,
                 arena: arena.freeze(),
             });
             (document, edit_result)
@@ -836,6 +852,7 @@ mod document {
                 statements,
                 statement_spans,
                 source,
+                spans_index_source: true,
                 arena: arena.freeze(),
             });
             (document, edit_result)
@@ -869,9 +886,13 @@ mod document {
         ///
         /// This keeps nested-source extraction in the parser, alongside the
         /// location-to-byte-offset rules used for top-level statements. Empty
-        /// spans and spans that do not map cleanly into the retained source
-        /// return `None`.
+        /// spans, spans that do not map cleanly into the retained source, and
+        /// the spans of adopted statements ([`Self::from_statements`]) return
+        /// `None`.
         pub fn source_for_span(&self, span: Span) -> Option<&str> {
+            if !self.spans_index_source {
+                return None;
+            }
             let start = source_location_to_offset(&self.source, span.start)?;
             let end = source_location_to_offset(&self.source, span.end)?;
             let statement = self.source.get(start..end)?.trim();
@@ -881,10 +902,11 @@ mod document {
         /// Original source text covered by an AST span exactly, the
         /// whitespace at its ends included: a clause whose text is kept as
         /// written, such as a CHECK condition between its parentheses. Empty
-        /// spans and spans that do not map cleanly into the retained source
-        /// return `None`.
+        /// spans, spans that do not map cleanly into the retained source, and
+        /// the spans of adopted statements ([`Self::from_statements`]) return
+        /// `None`.
         pub fn exact_source_for_span(&self, span: Span) -> Option<&str> {
-            if span == Span::empty() {
+            if !self.spans_index_source || span == Span::empty() {
                 return None;
             }
             let start = source_location_to_offset(&self.source, span.start)?;
@@ -1199,6 +1221,34 @@ mod document {
                 document.statement(1).unwrap().source(),
                 Some("SELECT 2 -- last")
             );
+        }
+
+        /// The spans of adopted statements index the text they were parsed
+        /// from, so the document they are adopted into has no text for them,
+        /// not a slice of its own source at the same places.
+        #[test]
+        fn an_adopted_document_has_no_text_for_its_spans() {
+            let written = "CREATE VIEW v AS SELECT  1 AS a";
+            let parsed = ParsedSql::parse(&PostgreSqlDialect {}, written).unwrap();
+            let statement = parsed.statements()[0].clone();
+            let Statement::CreateView(view) = &statement else {
+                panic!("expected CREATE VIEW")
+            };
+            let span = view.query.span();
+            assert_eq!(parsed.source_for_span(span), Some("SELECT  1 AS a"));
+            assert_eq!(parsed.exact_source_for_span(span), Some("SELECT  1 AS a"));
+
+            let printed = statement.to_string();
+            let adopted = ParsedSql::from_statements(printed, vec![statement.clone()]);
+            assert_eq!(adopted.source_for_span(span), None);
+            assert_eq!(adopted.exact_source_for_span(span), None);
+            assert_eq!(adopted.statement_source(0), None);
+
+            // SAFETY: The no-op callback cannot let syntax escape.
+            let (spanned, ()) = unsafe {
+                ParsedSql::from_spanned_statements_and_edit(written, vec![statement], |_| ())
+            };
+            assert_eq!(spanned.source_for_span(span), Some("SELECT  1 AS a"));
         }
 
         #[test]

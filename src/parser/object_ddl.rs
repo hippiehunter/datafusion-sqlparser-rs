@@ -15,11 +15,7 @@
 //! transfer between roles.
 
 #[cfg(not(feature = "std"))]
-use alloc::{
-    string::{String, ToString},
-    vec,
-    vec::Vec,
-};
+use alloc::{string::ToString, vec, vec::Vec};
 
 use super::{Parser, ParserError};
 use crate::ast::{
@@ -418,12 +414,14 @@ impl Parser<'_> {
         }))
     }
 
-    /// Parse `DROP CAST`.
+    /// Parse `DROP CAST`, with `CAST` already consumed.
     pub fn parse_drop_cast(&self) -> Result<Statement, ParserError> {
+        let cast_token = self.attached_token_from_current();
         let if_exists = self.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
         let signature = self.parse_cast_signature()?;
         let drop_behavior = self.parse_optional_drop_behavior();
         Ok(Statement::DropCast(DropCast {
+            cast_token,
             if_exists,
             signature,
             drop_behavior,
@@ -556,7 +554,7 @@ impl Parser<'_> {
 
     /// Parse `( left_type , right_type )`, where either side may be `NONE`.
     pub(super) fn parse_operator_operand_types(&self) -> Result<OperatorOperandTypes, ParserError> {
-        self.expect_token(&Token::LParen)?;
+        self.expect_after_operator_name(&Token::LParen)?;
         let left = if self.parse_keyword(Keyword::NONE) {
             None
         } else {
@@ -681,7 +679,7 @@ impl Parser<'_> {
     fn parse_definition_operator_value(&self) -> Result<Expr, ParserError> {
         let symbol = self.parse_operator_symbol()?;
         self.expect_definition_value_end()?;
-        Ok(Expr::Identifier(Ident::new(symbol)))
+        Ok(Expr::Identifier(symbol))
     }
 
     fn expect_definition_value_end(&self) -> Result<(), ParserError> {
@@ -695,7 +693,7 @@ impl Parser<'_> {
     /// operator into adjacent tokens (`+@` arrives as `+`, `@`), so the run of
     /// adjacent operator tokens is joined and cut where PostgreSQL's lexer ends
     /// its first operator: `+++` is three `+` operators.
-    pub(super) fn parse_operator_symbol(&self) -> Result<String, ParserError> {
+    pub(super) fn parse_operator_symbol(&self) -> Result<Ident, ParserError> {
         let first = self.next_token();
         if !is_operator_symbol_token(&first) {
             return self.expected("an operator symbol", first);
@@ -715,13 +713,16 @@ impl Parser<'_> {
         let lead = run.chars().next().map_or(0, char::len_utf8);
         let length = lead + operator_run_length(&run[..lead], &run[lead..]);
         let mut symbol = first.to_string();
+        let mut span = first.span;
         while symbol.len() < length {
-            symbol.push_str(&self.next_token().to_string());
+            let next = self.next_token();
+            symbol.push_str(&next.to_string());
+            span = span.union(&next.span);
         }
         if symbol.len() != length {
             return self.expected("a single PostgreSQL operator", first);
         }
-        Ok(symbol)
+        Ok(Ident::with_span(span, symbol))
     }
 
     /// Read the parts of a possibly schema-qualified operator name.
@@ -735,9 +736,7 @@ impl Parser<'_> {
                 self.expect_token(&Token::Period)?;
                 continue;
             }
-            parts.push(ObjectNamePart::Identifier(Ident::new(
-                self.parse_operator_symbol()?,
-            )));
+            parts.push(ObjectNamePart::Identifier(self.parse_operator_symbol()?));
             return Ok(parts);
         }
     }

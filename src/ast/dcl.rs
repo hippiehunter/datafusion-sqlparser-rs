@@ -29,29 +29,46 @@ use serde::{Deserialize, Serialize};
 use sqlparser_derive::{Visit, VisitMut};
 
 use super::{display_comma_separated, Expr, Ident, Password, Spanned};
-use crate::ast::{
-    display_separated, AlterDatabaseOption, Grantee, ObjectName, Owner, PasswordEncryption,
-    Privileges, ValueWithSpan,
-};
+use crate::ast::{display_separated, AlterDatabaseOption, Grantee, ObjectName, Owner, Privileges};
 use crate::tokenizer::Span;
 
-/// An option in `ROLE` statement.
+/// An option of a PostgreSQL `CREATE ROLE`, `CREATE USER` or `CREATE GROUP`
+/// statement, or of `ALTER ROLE` or `ALTER USER`. The statements share one
+/// list, except for the options only the `CREATE` forms take.
 ///
 /// <https://www.postgresql.org/docs/current/sql-createrole.html>
+/// <https://www.postgresql.org/docs/current/sql-alterrole.html>
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub enum RoleOption {
     BypassRLS(bool),
-    ConnectionLimit(Expr),
+    /// `CONNECTION LIMIT n`; -1 is no limit.
+    ConnectionLimit(i32),
     CreateDB(bool),
     CreateRole(bool),
     Inherit(bool),
     Login(bool),
+    /// `[ ENCRYPTED ] PASSWORD 'text'` or `PASSWORD NULL`. `ENCRYPTED` has
+    /// no meaning of its own and is not kept.
     Password(Password),
     Replication(bool),
     SuperUser(bool),
     ValidUntil(Expr),
+    /// `USER role [, ...]`: the roles that become members of the role.
+    User(Vec<Ident>),
+    /// `ROLE role [, ...]`, `USER` by another name. `CREATE` only.
+    Role(Vec<Ident>),
+    /// `ADMIN role [, ...]`: members with the `ADMIN` option. `CREATE` only.
+    Admin(Vec<Ident>),
+    /// `IN ROLE role [, ...]`: the roles the role becomes a member of.
+    /// `CREATE` only.
+    InRole(Vec<Ident>),
+    /// `IN GROUP role [, ...]`, `IN ROLE` by another name. `CREATE` only.
+    InGroup(Vec<Ident>),
+    /// The obsolete `SYSID n`, which PostgreSQL reads and ignores. `CREATE`
+    /// only.
+    SysId(u64),
 }
 
 /// Object class targeted by `ALTER DEFAULT PRIVILEGES`.
@@ -149,8 +166,8 @@ impl fmt::Display for RoleOption {
             RoleOption::BypassRLS(value) => {
                 write!(f, "{}", if *value { "BYPASSRLS" } else { "NOBYPASSRLS" })
             }
-            RoleOption::ConnectionLimit(expr) => {
-                write!(f, "CONNECTION LIMIT {expr}")
+            RoleOption::ConnectionLimit(limit) => {
+                write!(f, "CONNECTION LIMIT {limit}")
             }
             RoleOption::CreateDB(value) => {
                 write!(f, "{}", if *value { "CREATEDB" } else { "NOCREATEDB" })
@@ -185,6 +202,16 @@ impl fmt::Display for RoleOption {
             RoleOption::ValidUntil(expr) => {
                 write!(f, "VALID UNTIL {expr}")
             }
+            RoleOption::User(roles) => write!(f, "USER {}", display_comma_separated(roles)),
+            RoleOption::Role(roles) => write!(f, "ROLE {}", display_comma_separated(roles)),
+            RoleOption::Admin(roles) => write!(f, "ADMIN {}", display_comma_separated(roles)),
+            RoleOption::InRole(roles) => {
+                write!(f, "IN ROLE {}", display_comma_separated(roles))
+            }
+            RoleOption::InGroup(roles) => {
+                write!(f, "IN GROUP {}", display_comma_separated(roles))
+            }
+            RoleOption::SysId(id) => write!(f, "SYSID {id}"),
         }
     }
 }
@@ -334,7 +361,11 @@ impl fmt::Display for AlterRoleOperation {
                 write!(f, "DROP MEMBER {member_name}")
             }
             AlterRoleOperation::WithOptions { options } => {
-                write!(f, "WITH {}", display_separated(options, " "))
+                f.write_str("WITH")?;
+                for option in options {
+                    write!(f, " {option}")?;
+                }
+                Ok(())
             }
             AlterRoleOperation::Set {
                 config_name,
@@ -433,26 +464,8 @@ pub struct CreateRole {
     pub kind: CreateRoleKind,
     pub names: Vec<ObjectName>,
     pub if_not_exists: bool,
-    // Postgres
-    pub login: Option<bool>,
-    pub inherit: Option<bool>,
-    pub bypassrls: Option<bool>,
-    pub password: Option<Password>,
-    /// Whether the password was introduced by `ENCRYPTED` or `UNENCRYPTED`
-    pub password_encryption: Option<PasswordEncryption>,
-    /// The obsolete `SYSID` clause, which PostgreSQL accepts and ignores
-    pub sysid: Option<ValueWithSpan>,
-    pub superuser: Option<bool>,
-    pub create_db: Option<bool>,
-    pub create_role: Option<bool>,
-    pub replication: Option<bool>,
-    pub connection_limit: Option<Expr>,
-    pub valid_until: Option<Expr>,
-    pub in_role: Vec<Ident>,
-    pub in_group: Vec<Ident>,
-    pub role: Vec<Ident>,
-    pub user: Vec<Ident>,
-    pub admin: Vec<Ident>,
+    /// PostgreSQL's options, as they were written and each given once.
+    pub options: Vec<RoleOption>,
     // MSSQL
     pub authorization_owner: Option<ObjectName>,
 }
@@ -461,79 +474,17 @@ impl fmt::Display for CreateRole {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(
             f,
-            "CREATE {kind} {if_not_exists}{names}{superuser}{create_db}{create_role}{inherit}{login}{replication}{bypassrls}",
+            "CREATE {kind} {if_not_exists}{names}",
             kind = self.kind,
-            if_not_exists = if self.if_not_exists { "IF NOT EXISTS " } else { "" },
+            if_not_exists = if self.if_not_exists {
+                "IF NOT EXISTS "
+            } else {
+                ""
+            },
             names = display_separated(&self.names, ", "),
-            superuser = match self.superuser {
-                Some(true) => " SUPERUSER",
-                Some(false) => " NOSUPERUSER",
-                None => ""
-            },
-            create_db = match self.create_db {
-                Some(true) => " CREATEDB",
-                Some(false) => " NOCREATEDB",
-                None => ""
-            },
-            create_role = match self.create_role {
-                Some(true) => " CREATEROLE",
-                Some(false) => " NOCREATEROLE",
-                None => ""
-            },
-            inherit = match self.inherit {
-                Some(true) => " INHERIT",
-                Some(false) => " NOINHERIT",
-                None => ""
-            },
-            login = match self.login {
-                Some(true) => " LOGIN",
-                Some(false) => " NOLOGIN",
-                None => ""
-            },
-            replication = match self.replication {
-                Some(true) => " REPLICATION",
-                Some(false) => " NOREPLICATION",
-                None => ""
-            },
-            bypassrls = match self.bypassrls {
-                Some(true) => " BYPASSRLS",
-                Some(false) => " NOBYPASSRLS",
-                None => ""
-            }
         )?;
-        if let Some(limit) = &self.connection_limit {
-            write!(f, " CONNECTION LIMIT {limit}")?;
-        }
-        if let Some(sysid) = &self.sysid {
-            write!(f, " SYSID {sysid}")?;
-        }
-        if self.password.is_some() {
-            if let Some(encryption) = &self.password_encryption {
-                write!(f, " {encryption}")?;
-            }
-        }
-        match &self.password {
-            Some(Password::Password(pass)) => write!(f, " PASSWORD {pass}")?,
-            Some(Password::NullPassword) => write!(f, " PASSWORD NULL")?,
-            None => {}
-        };
-        if let Some(until) = &self.valid_until {
-            write!(f, " VALID UNTIL {until}")?;
-        }
-        if !self.in_role.is_empty() {
-            write!(f, " IN ROLE {}", display_comma_separated(&self.in_role))?;
-        }
-        if !self.in_group.is_empty() {
-            write!(f, " IN GROUP {}", display_comma_separated(&self.in_group))?;
-        }
-        if !self.role.is_empty() {
-            write!(f, " ROLE {}", display_comma_separated(&self.role))?;
-        }
-        if !self.user.is_empty() {
-            write!(f, " USER {}", display_comma_separated(&self.user))?;
-        }
-        if !self.admin.is_empty() {
-            write!(f, " ADMIN {}", display_comma_separated(&self.admin))?;
+        for option in &self.options {
+            write!(f, " {option}")?;
         }
         if let Some(owner) = &self.authorization_owner {
             write!(f, " AUTHORIZATION {owner}")?;
@@ -544,6 +495,6 @@ impl fmt::Display for CreateRole {
 
 impl Spanned for CreateRole {
     fn span(&self) -> Span {
-        Span::empty()
+        Span::union_iter(self.names.iter().map(|name| name.span()))
     }
 }

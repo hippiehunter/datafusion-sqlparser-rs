@@ -582,7 +582,7 @@ mod cursor_operations {
         let stmt = verified_standard_stmt("OPEN cur");
         match stmt {
             Statement::Open(open_stmt) => {
-                assert_eq!(open_stmt.cursor_name.value, "cur");
+                assert_eq!(open_stmt.cursor_name.to_string(), "cur");
             }
             _ => panic!("Expected Open statement, got {:?}", stmt),
         }

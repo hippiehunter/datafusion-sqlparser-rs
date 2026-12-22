@@ -35,7 +35,7 @@ use sqlparser::ast::TableFactor::{Pivot, Unpivot};
 use sqlparser::ast::*;
 use sqlparser::dialect::{Dialect, MsSqlDialect, MySqlDialect, OracleDialect, PostgreSqlDialect};
 use sqlparser::keywords::{Keyword, ALL_KEYWORDS};
-use sqlparser::parser::{Parser, ParserError, ParserOptions};
+use sqlparser::parser::{NestingCheck, ParseStop, Parser, ParserError, ParserOptions};
 use sqlparser::tokenizer::Tokenizer;
 use sqlparser::tokenizer::{BorrowedToken, Location, Span};
 use test_utils::{
@@ -1058,24 +1058,90 @@ fn parse_select_all_distinct() {
 
 #[test]
 fn parse_select_into() {
-    let sql = "SELECT * INTO table0 FROM table1";
-    one_statement_parses_to(sql, "SELECT * INTO table0 FROM table1");
-    let select = verified_only_select(sql);
-    assert_eq!(
-        &SelectInto {
-            temporary: false,
-            unlogged: false,
-            table: false,
-            name: ObjectName::from(vec![Ident::new("table0")]),
-        },
-        only(&select.into)
-    );
+    // The INTO of the statement's first SELECT block makes the statement the
+    // definition of the table it names, filled by the whole query.
+    for (sql, printed, query, temporary, unlogged) in [
+        (
+            "SELECT * INTO table0 FROM table1",
+            "SELECT * INTO table0 FROM table1",
+            "SELECT * FROM table1",
+            false,
+            false,
+        ),
+        (
+            "SELECT * INTO TABLE table0 FROM table1",
+            "SELECT * INTO table0 FROM table1",
+            "SELECT * FROM table1",
+            false,
+            false,
+        ),
+        (
+            "SELECT * INTO TEMP table0 FROM table1",
+            "SELECT * INTO TEMPORARY table0 FROM table1",
+            "SELECT * FROM table1",
+            true,
+            false,
+        ),
+        (
+            "SELECT * INTO LOCAL TEMP TABLE table0 FROM table1",
+            "SELECT * INTO LOCAL TEMPORARY table0 FROM table1",
+            "SELECT * FROM table1",
+            true,
+            false,
+        ),
+        (
+            "SELECT * INTO GLOBAL TEMPORARY table0 FROM table1",
+            "SELECT * INTO GLOBAL TEMPORARY table0 FROM table1",
+            "SELECT * FROM table1",
+            true,
+            false,
+        ),
+        (
+            "SELECT * INTO UNLOGGED TABLE table0 FROM table1",
+            "SELECT * INTO UNLOGGED table0 FROM table1",
+            "SELECT * FROM table1",
+            false,
+            true,
+        ),
+        (
+            "SELECT a INTO table0 FROM table1 UNION ALL SELECT b FROM table2 ORDER BY 1",
+            "SELECT a INTO table0 FROM table1 UNION ALL SELECT b FROM table2 ORDER BY 1",
+            "SELECT a FROM table1 UNION ALL SELECT b FROM table2 ORDER BY 1",
+            false,
+            false,
+        ),
+        (
+            "WITH w AS (SELECT 1 AS a) (SELECT a INTO table0 FROM w) EXCEPT SELECT 2",
+            "WITH w AS (SELECT 1 AS a) (SELECT a INTO table0 FROM w) EXCEPT SELECT 2",
+            "WITH w AS (SELECT 1 AS a) (SELECT a FROM w) EXCEPT SELECT 2",
+            false,
+            false,
+        ),
+    ] {
+        let Statement::CreateTable(create) = one_statement_parses_to(sql, printed) else {
+            panic!("expected the definition of table0: {sql}");
+        };
+        assert!(create.select_into, "{sql}");
+        assert_eq!(create.name.to_string(), "table0", "{sql}");
+        assert_eq!(create.temporary, temporary, "{sql}");
+        assert_eq!(create.unlogged, unlogged, "{sql}");
+        assert_eq!(create.query.map(|query| query.to_string()).as_deref(), Some(query));
+    }
 
-    let sql = "SELECT * INTO TEMPORARY UNLOGGED TABLE table0 FROM table1";
-    one_statement_parses_to(
-        sql,
-        "SELECT * INTO TEMPORARY UNLOGGED TABLE table0 FROM table1",
-    );
+    // An INTO anywhere else stays where it is written.
+    for sql in [
+        "SELECT a FROM table1 UNION SELECT b INTO table0 FROM table2",
+        "SELECT * FROM (SELECT a INTO table0 FROM table1) AS d",
+        "WITH w AS (SELECT a INTO table0 FROM table1) SELECT * FROM w",
+    ] {
+        assert!(matches!(verified_stmt(sql), Statement::Query(_)), "{sql}");
+    }
+
+    // A table is temporary or unlogged, not both.
+    assert!(parse_sql_statements(
+        "SELECT * INTO TEMPORARY UNLOGGED TABLE table0 FROM table1"
+    )
+    .is_err());
 
     // Do not allow aliases here
     let sql = "SELECT * INTO table0 asdf FROM table1";
@@ -4033,7 +4099,7 @@ fn parse_create_table_with_constraint_characteristics() {
     assert!(res
         .unwrap_err()
         .to_string()
-        .contains("Expected: \',\' or \')\' after column definition, found: NOT"));
+        .contains("conflicting constraint properties"));
 
     let res = parse_sql_statements("CREATE TABLE t (
         a int NOT NULL,
@@ -4042,7 +4108,7 @@ fn parse_create_table_with_constraint_characteristics() {
     assert!(res
         .unwrap_err()
         .to_string()
-        .contains("Expected: \',\' or \')\' after column definition, found: ENFORCED"));
+        .contains("conflicting constraint properties"));
 
     let res = parse_sql_statements("CREATE TABLE t (
         a int NOT NULL,
@@ -4051,7 +4117,7 @@ fn parse_create_table_with_constraint_characteristics() {
     assert!(res
         .unwrap_err()
         .to_string()
-        .contains("Expected: \',\' or \')\' after column definition, found: INITIALLY"));
+        .contains("conflicting constraint properties"));
 }
 
 #[test]
@@ -9262,15 +9328,12 @@ fn parse_rollback() {
         _ => unreachable!(),
     }
 
-    match verified_stmt("ROLLBACK AND CHAIN TO SAVEPOINT test1") {
-        Statement::Rollback {
-            chain: true,
-            savepoint,
-            ..
-        } => {
-            assert_eq!(savepoint, Some(Ident::new("test1")));
-        }
-        _ => unreachable!(),
+    // A rollback to a savepoint ends no transaction, so it chains none.
+    for sql in [
+        "ROLLBACK AND CHAIN TO SAVEPOINT test1",
+        "ROLLBACK AND CHAIN TO test1",
+    ] {
+        assert!(parse_sql_statements(sql).is_err(), "{sql}");
     }
 
     one_statement_parses_to("ROLLBACK AND NO CHAIN", "ROLLBACK");
@@ -9281,10 +9344,6 @@ fn parse_rollback() {
     one_statement_parses_to("ROLLBACK WORK", "ROLLBACK");
     one_statement_parses_to("ROLLBACK TRANSACTION", "ROLLBACK");
     one_statement_parses_to("ROLLBACK TO test1", "ROLLBACK TO SAVEPOINT test1");
-    one_statement_parses_to(
-        "ROLLBACK AND CHAIN TO test1",
-        "ROLLBACK AND CHAIN TO SAVEPOINT test1",
-    );
 }
 
 #[test]
@@ -11611,82 +11670,315 @@ fn parse_uncache_table() {
     );
 }
 
-#[test]
-fn parse_deeply_nested_parens_hits_recursion_limits() {
-    let sql = "(".repeat(1000);
-    let res = parse_sql_statements(&sql);
-    assert_eq!(ParserError::RecursionLimitExceeded, res.unwrap_err());
+/// What the PostgreSQL parser says of `sql` when `check` decides how deep it
+/// may nest.
+fn parse_with_nesting_check(
+    sql: &str,
+    check: NestingCheck,
+) -> Result<Vec<Statement>, ParserError> {
+    Parser::new(&PostgreSqlDialect {})
+        .with_options(ParserOptions::default().with_nesting_check(check))
+        .try_with_sql(sql)?
+        .parse_statements()
 }
 
-#[test]
-fn parse_deeply_nested_unary_op_hits_recursion_limits() {
-    let sql = format!("SELECT {}", "+".repeat(1000));
-    let res = parse_sql_statements(&sql);
-    assert_eq!(ParserError::RecursionLimitExceeded, res.unwrap_err());
+/// The stack a test thread has unless it says otherwise.
+const SMALL_STACK_MIB: usize = 2;
+
+/// Room for the 50 constructs the parser may have open where its caller
+/// installs no check: an unoptimised build takes up to 0.4 MiB for one.
+const LARGE_STACK_MIB: usize = 32;
+
+/// Runs `test` on a thread with a stack of `mib` MiB.
+fn on_a_stack_of(mib: usize, test: fn()) {
+    std::thread::Builder::new()
+        .stack_size(mib * 1024 * 1024)
+        .spawn(test)
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
+/// The number of open constructs ends the first of these runs, in an
+/// unoptimised build the end of the stack the second.
 #[test]
-fn parse_deeply_nested_expr_hits_recursion_limits() {
-    let dialect = PostgreSqlDialect {};
+fn a_construct_nested_too_deeply_stops_the_parser() {
+    on_a_stack_of(LARGE_STACK_MIB, refuse_deep_constructs);
+    on_a_stack_of(SMALL_STACK_MIB, refuse_deep_constructs);
+}
 
+fn refuse_deep_constructs() {
     let where_clause = make_where_clause(100);
-    let sql = format!("SELECT id, user_id FROM test WHERE {where_clause}");
-
-    let res = Parser::new(&dialect)
-        .try_with_sql(&sql)
-        .expect("tokenize to work")
-        .parse_statements();
-
-    assert_eq!(res, Err(ParserError::RecursionLimitExceeded));
+    for sql in [
+        "(".repeat(1000),
+        format!("SELECT {}", "+".repeat(1000)),
+        format!("SELECT id, user_id FROM test WHERE {where_clause}"),
+        format!("SELECT id, user_id where id IN (select id from t WHERE {where_clause})"),
+    ] {
+        assert_eq!(
+            parse_sql_statements(&sql),
+            Err(ParserError::Stopped(ParseStop::TooDeep)),
+            "{sql}"
+        );
+    }
+    let sql = format!("SELECT {}1", "ARRAY[".repeat(1000));
+    assert_eq!(
+        Parser::parse_sql(&PostgreSqlDialect {}, &sql),
+        Err(ParserError::Stopped(ParseStop::TooDeep))
+    );
 }
 
+/// A data type that holds itself nests as an expression does.
 #[test]
-fn parse_deeply_nested_subquery_expr_hits_recursion_limits() {
-    let dialect = PostgreSqlDialect {};
-
-    let where_clause = make_where_clause(100);
-    let sql = format!("SELECT id, user_id where id IN (select id from t WHERE {where_clause})");
-
-    let res = Parser::new(&dialect)
-        .try_with_sql(&sql)
-        .expect("tokenize to work")
-        .parse_statements();
-
-    assert_eq!(res, Err(ParserError::RecursionLimitExceeded));
+fn a_data_type_nested_too_deeply_stops_the_parser() {
+    on_a_stack_of(LARGE_STACK_MIB, refuse_deep_data_types);
+    on_a_stack_of(SMALL_STACK_MIB, refuse_deep_data_types);
 }
 
+fn refuse_deep_data_types() {
+    for sql in [
+        format!("CREATE FUNCTION f() RETURNS {}int LANGUAGE sql AS 'SELECT 1'", "SETOF ".repeat(1000)),
+        format!("CREATE FUNCTION f() RETURNS {}int LANGUAGE sql AS 'SELECT 1'", "TABLE (a ".repeat(1000)),
+        format!("SELECT CAST(NULL AS {}int)", "ARRAY<".repeat(1000)),
+    ] {
+        let result = Parser::parse_sql(&PostgreSqlDialect {}, &sql);
+        assert_eq!(result, Err(ParserError::Stopped(ParseStop::TooDeep)), "{sql}");
+    }
+}
+
+/// A chain is read by a loop, but its tree is as deep as it is long.
 #[test]
-fn parse_with_recursion_limit() {
-    let dialect = PostgreSqlDialect {};
+fn a_chain_is_as_deep_as_it_is_long() {
+    let at_most_100 = NestingCheck::new(|nesting| {
+        if nesting.levels > 100 {
+            Err(ParseStop::TooDeep)
+        } else {
+            Ok(())
+        }
+    });
+    type Chain = fn(usize) -> String;
+    let chains: [Chain; 7] = [
+        |n| format!("SELECT 1{}", " + 1".repeat(n)),
+        |n| format!("SELECT 'a'{}", " || 'a'".repeat(n)),
+        |n| format!("SELECT 1{}", "::int".repeat(n)),
+        |n| format!("SELECT NULL::int{}", "[]".repeat(n)),
+        |n| format!("SELECT a{}", "[1]".repeat(n)),
+        |n| format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(n)),
+        |n| format!("SELECT * FROM t{}", " CROSS JOIN t".repeat(n)),
+    ];
+    for chain in chains {
+        let short = chain(80);
+        assert!(parse_with_nesting_check(&short, at_most_100).is_ok(), "{short}");
+        let long = chain(120);
+        assert_eq!(
+            parse_with_nesting_check(&long, at_most_100),
+            Err(ParserError::Stopped(ParseStop::TooDeep)),
+            "{long}"
+        );
+    }
+    // Chains nested in each other add up.
+    let nested = format!(
+        "SELECT {}1{}",
+        "(".repeat(5),
+        format!("{})", " + 1".repeat(25)).repeat(5)
+    );
+    assert_eq!(
+        parse_with_nesting_check(&nested, at_most_100),
+        Err(ParserError::Stopped(ParseStop::TooDeep))
+    );
+    // A list is not deep, however long it is.
+    let list = format!("SELECT f(1{})", ", 1".repeat(1000));
+    assert!(parse_with_nesting_check(&list, at_most_100).is_ok());
+}
 
-    let where_clause = make_where_clause(20);
-    let sql = format!("SELECT id, user_id FROM test WHERE {where_clause}");
+/// The conditions of a long `AND` or `OR` chain keep their order, in a tree
+/// that is not as deep as the chain is long.
+#[test]
+fn a_long_chain_of_conditions_is_a_shallow_tree() {
+    fn depth(expr: &Expr) -> usize {
+        match expr {
+            Expr::BinaryOp { left, right, .. } => 1 + depth(left).max(depth(right)),
+            _ => 0,
+        }
+    }
+    let at_most_60 = NestingCheck::new(|nesting| {
+        if nesting.levels > 60 {
+            Err(ParseStop::TooDeep)
+        } else {
+            Ok(())
+        }
+    });
+    for op in ["AND", "OR"] {
+        for conditions in [2, 31, 32, 33, 34, 100, 10_000] {
+            let chain = (0..conditions)
+                .map(|n| format!("c{n}"))
+                .collect::<Vec<_>>()
+                .join(&format!(" {op} "));
+            let sql = format!("SELECT {chain}");
+            let statements = parse_with_nesting_check(&sql, at_most_60).unwrap();
+            assert_eq!(statements[0].to_string(), sql);
+            let Statement::Query(query) = &statements[0] else {
+                panic!("a query is one");
+            };
+            let SetExpr::Select(select) = query.body.as_ref() else {
+                panic!("a SELECT is one");
+            };
+            let UnnamedExpr(expr) = &select.projection[0] else {
+                panic!("an expression is one");
+            };
+            // The first 32 conditions are joined one after the other.
+            let expected = match conditions {
+                ..=32 => conditions - 1,
+                _ => 31 + (conditions - 31_usize).next_power_of_two().ilog2() as usize,
+            };
+            assert_eq!(depth(expr), expected, "{conditions} conditions");
+        }
+    }
+}
 
-    // Expect the statement to parse with default limit
-    let res = Parser::new(&dialect)
-        .try_with_sql(&sql)
-        .expect("tokenize to work")
-        .parse_statements();
+/// A caller ends a parse that is cancelled, and no other reading is tried.
+#[test]
+fn an_interrupted_parse_ends_at_once() {
+    let interrupted = NestingCheck::new(|nesting| {
+        if nesting.open > 2 {
+            Err(ParseStop::Interrupted)
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(
+        parse_with_nesting_check("SELECT * FROM (a CROSS JOIN (SELECT 1) b)", interrupted),
+        Err(ParserError::Stopped(ParseStop::Interrupted))
+    );
+}
 
-    assert!(res.is_ok(), "{res:?}");
+/// A thread reads the statements its stack has room for and refuses the
+/// others: none ends the process.
+#[test]
+fn a_small_stack_refuses_what_it_has_no_room_for() {
+    on_a_stack_of(SMALL_STACK_MIB, || {
+        type Nest = fn(usize) -> String;
+        let texts: [Nest; 6] = [
+            |n| format!("SELECT {}1{}", "abs(".repeat(n), ")".repeat(n)),
+            |n| {
+                format!(
+                    "SELECT {}1{}",
+                    "CASE WHEN true THEN ".repeat(n),
+                    " END".repeat(n)
+                )
+            },
+            |n| format!("SELECT {}1{}", "(SELECT ".repeat(n), ")".repeat(n)),
+            |n| {
+                format!(
+                    "SELECT {}'a'{}",
+                    "SUBSTRING(".repeat(n),
+                    " FROM 1)".repeat(n)
+                )
+            },
+            |n| {
+                format!(
+                    "SELECT * FROM {}t{}",
+                    "(SELECT * FROM ".repeat(n),
+                    ") a".repeat(n)
+                )
+            },
+            |n| {
+                format!(
+                    "CREATE FUNCTION f() RETURNS void AS $$ BEGIN {}EXIT; {}END $$ LANGUAGE plpgsql",
+                    "LOOP ".repeat(n),
+                    "END LOOP; ".repeat(n)
+                )
+            },
+        ];
+        for text in texts {
+            let shallow = text(1);
+            let result = Parser::parse_sql(&PostgreSqlDialect {}, &shallow);
+            assert!(result.is_ok(), "{shallow}: {result:?}");
+            for depth in 2..60 {
+                let sql = text(depth);
+                let result = Parser::parse_sql(&PostgreSqlDialect {}, &sql).map(drop);
+                assert!(
+                    matches!(result, Ok(()) | Err(ParserError::Stopped(ParseStop::TooDeep))),
+                    "{sql}: {result:?}"
+                );
+            }
+        }
+    });
+}
 
-    // limit recursion to something smaller, expect parsing to fail
-    let res = Parser::new(&dialect)
-        .try_with_sql(&sql)
-        .expect("tokenize to work")
-        .with_recursion_limit(20)
-        .parse_statements();
+/// Where a text may be read in two ways, what is nested in it is not read
+/// twice at each level.
+#[test]
+fn a_nested_text_is_not_read_again_at_every_level() {
+    on_a_stack_of(LARGE_STACK_MIB, read_nested_texts_once);
+}
 
-    assert_eq!(res, Err(ParserError::RecursionLimitExceeded));
-
-    // limit recursion to 50, expect it to succeed
-    let res = Parser::new(&dialect)
-        .try_with_sql(&sql)
-        .expect("tokenize to work")
-        .with_recursion_limit(50)
-        .parse_statements();
-
-    assert!(res.is_ok(), "{res:?}");
+fn read_nested_texts_once() {
+    let parsed = [
+        format!(
+            "SELECT {}'a'{}",
+            "SUBSTRING(".repeat(45),
+            " FROM 1 FOR 2)".repeat(45)
+        ),
+        format!(
+            "SELECT * FROM {}t{}",
+            "((SELECT * FROM ".repeat(15),
+            ") a CROSS JOIN t)".repeat(15)
+        ),
+        format!(
+            "SELECT * FROM {}t{}",
+            "(".repeat(40),
+            " CROSS JOIN t)".repeat(40)
+        ),
+        format!(
+            "SELECT 1 WHERE k IN {}1{}",
+            "((SELECT 1 WHERE k IN ".repeat(12),
+            ") + 1)".repeat(12)
+        )
+        .replacen("IN 1", "IN (1)", 1),
+        format!(
+            "SELECT 1 WHERE k = {}1{}",
+            "ANY((SELECT 1 WHERE k = ".repeat(12),
+            ") || a)".repeat(12)
+        ),
+        format!("SELECT {}'a'{}", "position(".repeat(45), ", 1)".repeat(45)),
+        format!("SELECT {}1{}", "a[".repeat(40), "]".repeat(40)),
+    ];
+    for sql in &parsed {
+        let result = Parser::parse_sql(&PostgreSqlDialect {}, sql);
+        assert!(result.is_ok(), "{sql}: {result:?}");
+    }
+    for close in [")", " DEFAULT 0 ON CONVERSION ERROR)", ", '9')"] {
+        let sql = format!(
+            "SELECT {}'1'{} FROM dual",
+            "TO_NUMBER(".repeat(40),
+            close.repeat(40)
+        );
+        let result = Parser::parse_sql(&OracleDialect {}, &sql);
+        assert!(result.is_ok(), "{sql}: {result:?}");
+    }
+    // The error in the innermost level is found once.
+    let refused = [
+        format!("SELECT {}1 1{}", "abs(".repeat(40), ")".repeat(40)),
+        format!("SELECT {}1 1{}", "SUBSTRING(".repeat(40), ")".repeat(40)),
+        format!(
+            "SELECT {}1 1{}",
+            "CASE WHEN true THEN ".repeat(40),
+            " END".repeat(40)
+        ),
+        format!(
+            "SELECT * FROM {}t t t{}",
+            "((SELECT * FROM ".repeat(15),
+            ") a CROSS JOIN t)".repeat(15)
+        ),
+    ];
+    for sql in &refused {
+        let result = Parser::parse_sql(&PostgreSqlDialect {}, sql);
+        assert!(
+            matches!(result, Err(ParserError::ParserError(_))),
+            "{sql}: {result:?}"
+        );
+    }
 }
 
 #[test]
@@ -15723,8 +16015,11 @@ SELECT * FROM tbl2
         bracket_quoted_identifiers: false,
         user_call_parentheses: false,
         trifox_client_grammar: false,
+        string_routine_bodies: false,
+        single_role_creation: false,
         unescape: true,
         require_semicolon_stmt_delimiter: false,
+        ..ParserOptions::default()
     });
     let stmts = dialects.parse_sql_statements(sql).unwrap();
     assert_eq!(stmts.len(), 2);

@@ -24,12 +24,13 @@ use sqlparser::ast::{
     MatchRecognizePattern, MatchRecognizeSymbol, Measure, ObjectName, OracleAlterOperation,
     OracleAlterPlSqlUnitAction, OracleCommand, OracleCreateDefinition, OracleDropObjectType,
     OracleDropTarget, OracleIsPredicate, OracleObjectTypeElement, OracleObjectTypeMethodModifier,
-    OracleQuota, OracleRoleIdentification, OracleSetRole, OracleSetRoleItem, OracleSize,
-    OracleSizeUnit, OracleSystemPrivilege, OracleTypeDefinition, OracleUserClause,
+    OraclePlSqlAuthid, OracleQuota, OracleRoleIdentification, OracleSetRole, OracleSetRoleItem,
+    OracleSize, OracleSizeUnit, OracleSystemPrivilege, OracleTypeDefinition, OracleUserClause,
     OracleVectorKeyword, PlSqlDeclaration, PlStatementInto, Privileges, Query, RaiseMessage,
     RepetitionQuantifier, RowPatternSemantics, SelectItem, SetExpr, SetOperator, SetQuantifier,
-    SqlPsmDataType, Statement, SymbolDefinition, UnaryOperator, Value, VectorDistanceMetric,
-    VectorDistanceOperator, VectorElementFormat, VectorFormat, VectorUnconstrainedPosition,
+    SqlPsmDataType, Statement, StatementList, SymbolDefinition, UnaryOperator, Value,
+    VectorDistanceMetric, VectorDistanceOperator, VectorElementFormat, VectorFormat,
+    VectorUnconstrainedPosition,
 };
 use sqlparser::dialect::{is_oracle_reserved_reference_part, OracleDialect, PostgreSqlDialect};
 use sqlparser::parser::{OracleErrorCode, Parser, ParserError};
@@ -95,11 +96,16 @@ fn oracle_virtual_column_without_data_type() {
     assert!(!table.columns[0].data_type.is_derived_from_generation_expression());
 }
 
+/// PL/SQL holds every NUMBER in a `REAL` or a `DOUBLE PRECISION` and rounds
+/// one in a `FLOAT(63)` or a `FLOAT(126)`, the types a column of the two names
+/// has, so the tree keeps which was written. Neither name takes `UNSIGNED`.
 #[test]
-fn oracle_real_and_double_precision_are_float_number_subtypes() {
-    let Statement::Query(query) =
-        parse_one("SELECT CAST(1 AS REAL), CAST(1 AS DOUBLE PRECISION) FROM dual")
-    else {
+fn oracle_real_and_double_precision_keep_their_names() {
+    let sql = "SELECT CAST(1 AS REAL), CAST(1 AS DOUBLE PRECISION), CAST(1 AS FLOAT(63)), \
+               CAST(1 AS FLOAT(126)) FROM DUAL";
+    let statement = parse_one(sql);
+    assert_eq!(statement.to_string(), sql);
+    let Statement::Query(query) = statement else {
         panic!("expected query");
     };
     let SetExpr::Select(select) = query.body.as_ref() else {
@@ -116,10 +122,18 @@ fn oracle_real_and_double_precision_are_float_number_subtypes() {
     assert_eq!(
         cast_types,
         [
+            &DataType::Real,
+            &DataType::DoublePrecision,
             &DataType::Float(sqlparser::ast::ExactNumberInfo::Precision(63)),
             &DataType::Float(sqlparser::ast::ExactNumberInfo::Precision(126)),
         ]
     );
+    for sql in [
+        "CREATE TABLE t (a REAL UNSIGNED)",
+        "CREATE TABLE t (a DOUBLE PRECISION UNSIGNED)",
+    ] {
+        assert!(Parser::parse_sql(&OracleDialect {}, sql).is_err(), "{sql}");
+    }
     let postgres = Parser::parse_sql(&PostgreSqlDialect {}, "SELECT CAST(1 AS REAL)").unwrap();
     assert!(postgres[0].to_string().contains("AS REAL"));
 }
@@ -910,11 +924,11 @@ fn oracle_begin_inside_a_plsql_body_always_opens_a_block() {
     let Statement::PlSqlBlock(block) = &statement else {
         panic!("expected PL/SQL block");
     };
-    let [Statement::PlSqlBlock(nested)] = block.statements.as_slice() else {
+    let [Statement::PlSqlBlock(nested)] = &*block.statements else {
         panic!("expected one nested block, got {:?}", block.statements);
     };
     assert!(matches!(
-        nested.statements.as_slice(),
+        &*nested.statements,
         [Statement::PlSqlProcedureCall(function)] if function.name.to_string() == "WORK"
     ));
 }
@@ -959,7 +973,7 @@ fn oracle_plsql_block_declarations_are_typed() {
             if name.to_string() == "EMPLOYEES"
         )
     ));
-    assert_eq!(block.statements, vec![Statement::Null]);
+    assert_eq!(*block.statements, [Statement::Null]);
     assert_eq!(parse_one(&statement.to_string()), statement);
 }
 
@@ -1300,7 +1314,7 @@ fn oracle_standalone_routine_headers_and_bodies_are_typed() {
         &create.routine.clauses[..],
         [
             sqlparser::ast::OraclePlSqlRoutineClause::Authid(
-                sqlparser::ast::OraclePlSqlAuthid::CurrentUser
+                OraclePlSqlAuthid::CurrentUser
             ),
             sqlparser::ast::OraclePlSqlRoutineClause::AccessibleBy(accessors)
         ] if accessors.len() == 1
@@ -1339,7 +1353,7 @@ fn oracle_function_variants_are_structurally_distinct() {
     assert!(matches!(
         create.routine.clauses[1],
         sqlparser::ast::OraclePlSqlRoutineClause::Authid(
-            sqlparser::ast::OraclePlSqlAuthid::Definer
+            OraclePlSqlAuthid::Definer
         )
     ));
     assert!(matches!(
@@ -2018,6 +2032,37 @@ fn oracle_synonym_directory_link_and_sequence_lifecycle_is_typed() {
 
     for statement in [synonym, directory, database_link, altered, sequence] {
         assert_eq!(parse_one(&statement.to_string()), statement);
+    }
+}
+
+#[test]
+fn oracle_sequences_restart_at_a_start_value_and_have_no_type() {
+    let restarted = parse_one("ALTER SEQUENCE audit_seq RESTART START WITH 9");
+    assert!(matches!(
+        &restarted,
+        Statement::AlterSequence {
+            sequence_options,
+            ..
+        } if matches!(
+            sequence_options.as_slice(),
+            [
+                sqlparser::ast::SequenceOptions::Restart { value: None, .. },
+                sqlparser::ast::SequenceOptions::StartWith(_, true),
+            ]
+        )
+    ));
+    assert_eq!(parse_one(&restarted.to_string()), restarted);
+
+    for refused in [
+        "ALTER SEQUENCE audit_seq RESTART WITH 9",
+        "ALTER SEQUENCE audit_seq RESTART 9",
+        "CREATE SEQUENCE audit_seq AS INTEGER",
+        "CREATE TABLE t (id NUMBER GENERATED ALWAYS AS IDENTITY (AS INTEGER))",
+    ] {
+        assert!(
+            Parser::parse_sql(&OracleDialect {}, refused).is_err(),
+            "{refused}"
+        );
     }
 }
 
@@ -4553,6 +4598,37 @@ fn oracle_view_editionability_is_not_editioning() {
         "CREATE NONEDITIONABLE EDITIONING VIEW v AS SELECT id FROM t").is_err());
 }
 
+/// `FORCE` and then `AUTHID` stand between a type's name and its definition;
+/// a type body takes neither.
+#[test]
+fn oracle_create_type_takes_force_and_authid() {
+    for (sql, force, authid) in [
+        ("CREATE TYPE t FORCE AS OBJECT (a NUMBER)", true, None),
+        ("CREATE OR REPLACE TYPE t FORCE AS TABLE OF NUMBER", true, None),
+        ("CREATE OR REPLACE TYPE t FORCE IS VARRAY(3) OF NUMBER", true, None),
+        ("CREATE TYPE IF NOT EXISTS t FORCE AS OBJECT (a NUMBER)", true, None),
+        ("CREATE TYPE t AUTHID CURRENT_USER AS OBJECT (a NUMBER)", false,
+         Some(OraclePlSqlAuthid::CurrentUser)),
+        ("CREATE TYPE t FORCE AUTHID DEFINER UNDER p (a NUMBER)", true,
+         Some(OraclePlSqlAuthid::Definer)),
+        ("CREATE TYPE force AS OBJECT (a NUMBER)", false, None),
+    ] {
+        let statement = parse_one(sql);
+        assert_eq!(parse_one(&statement.to_string()), statement, "{sql}");
+        let Statement::OracleCreateType(create) = statement else { panic!("expected CREATE TYPE"); };
+        assert_eq!((create.force, create.authid), (force, authid), "{sql}");
+    }
+    for sql in [
+        "CREATE TYPE t AUTHID DEFINER FORCE AS OBJECT (a NUMBER)",
+        "CREATE TYPE t AUTHID owner AS OBJECT (a NUMBER)",
+        "CREATE TYPE t AUTHID DEFINER AUTHID DEFINER AS OBJECT (a NUMBER)",
+        "CREATE TYPE BODY t FORCE AS MEMBER PROCEDURE p IS BEGIN NULL; END; END;",
+        "CREATE TYPE BODY t AUTHID DEFINER AS MEMBER PROCEDURE p IS BEGIN NULL; END; END;",
+    ] {
+        assert!(Parser::parse_sql(&OracleDialect {}, sql).is_err(), "{sql}");
+    }
+}
+
 #[test]
 fn oracle_under_preserves_supertype_and_overriding_declarations() {
     let statement = parse_one(
@@ -6181,7 +6257,7 @@ const RESERVED_SAMPLE: [&str; 24] = [
 ];
 
 /// The statements a PL/SQL block runs.
-fn plsql_block_statements(sql: &str) -> Vec<Statement> {
+fn plsql_block_statements(sql: &str) -> StatementList {
     match assert_oracle_round_trip(sql) {
         Statement::PlSqlBlock(block) => block.statements,
         other => panic!("{sql}: expected a PL/SQL block, got {other:?}"),
@@ -7418,6 +7494,7 @@ fn oracle_refusals_carry_their_code() {
         ("SELECT 1 FROM dual WHERE 3 IN ()", OracleErrorCode::Ora(936)),
         ("SELECT 1 sysdate FROM dual", OracleErrorCode::Ora(923)),
         ("select 1 from dual 5", OracleErrorCode::Ora(3047)),
+        ("SELECT 1 AS a INTO t FROM dual", OracleErrorCode::Ora(905)),
         ("DECLARE when NUMBER; BEGIN NULL; END;", OracleErrorCode::Pls(103)),
     ] {
         match Parser::parse_sql(&OracleDialect {}, sql) {
@@ -8838,6 +8915,27 @@ fn oracle_user_clauses_come_in_any_order_and_once() {
         ),
     ] {
         assert_eq!(oracle_rejection(sql).0, message, "{sql}");
+    }
+    // CREATE USER and CREATE ROLE create one user or role, and take nothing
+    // that is not a clause of theirs.
+    for (sql, column) in [
+        ("CREATE USER u, v IDENTIFIED BY p", 14),
+        ("CREATE USER u IDENTIFIED BY p, v", 30),
+        ("CREATE USER u IDENTIFIED BY p trailing", 31),
+        ("CREATE USER IF NOT EXISTS u, v IDENTIFIED BY p", 28),
+        ("CREATE ROLE r, s", 14),
+        ("CREATE ROLE r s", 15),
+        ("CREATE ROLE r NOT IDENTIFIED, s", 29),
+        ("CREATE ROLE IF NOT EXISTS r, s", 28),
+    ] {
+        assert_eq!(
+            oracle_rejection(sql),
+            (
+                "ORA-00922: missing or invalid option".to_string(),
+                column
+            ),
+            "{sql}"
+        );
     }
     for sql in [
         "CREATE USER u",

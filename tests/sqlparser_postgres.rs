@@ -31,6 +31,7 @@ use sqlparser::ast::*;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::{
     Parser, ParserError, ParserOptions, CREATE_TABLE_PLACEMENT_CONFLICT_MESSAGE,
+    UNENCRYPTED_PASSWORD_MESSAGE,
 };
 
 fn option(name: &str, arg: Option<UtilityOptionArg>) -> UtilityOption {
@@ -439,12 +440,9 @@ fn parse_reindex() {
         Some("public.events_by_time".to_string())
     );
     assert_eq!(statement.options.len(), 2);
-    assert_eq!(statement.options[0].to_string(), "verbose");
-    assert_eq!(statement.options[1].to_string(), "tablespace fast_space");
-    assert_eq!(
-        statement.to_string(),
-        "REINDEX (verbose, tablespace fast_space) INDEX CONCURRENTLY public.events_by_time"
-    );
+    assert_eq!(statement.options[0].to_string(), "VERBOSE");
+    assert_eq!(statement.options[1].to_string(), "TABLESPACE fast_space");
+    assert_eq!(statement.to_string(), sql);
 
     for (sql, target) in [
         ("REINDEX TABLE events", ReindexTarget::Table),
@@ -1138,7 +1136,7 @@ fn parse_begin_isolation_level_as_transaction() {
             begin: true,
             transaction: None,
             modifier: None,
-            statements: vec![],
+            statements: StatementList::default(),
             exception: None,
             has_end_keyword: false,
         }
@@ -2128,23 +2126,23 @@ fn parse_copy_from() {
                 filename: "file.csv".into()
             },
             options: vec![
-                option("format", Some(word("CSV"))),
+                option("format", Some(word("csv"))),
                 option("freeze", None),
-                option("freeze", Some(word("TRUE"))),
-                option("freeze", Some(word("ON"))),
-                option("freeze", Some(word("YES"))),
+                option("freeze", Some(word("true"))),
+                option("freeze", Some(word("on"))),
+                option("freeze", Some(word("yes"))),
                 option("freeze", Some(UtilityOptionArg::Number("1".into()))),
-                option("freeze", Some(word("FALSE"))),
-                option("freeze", Some(word("OFF"))),
-                option("freeze", Some(word("NO"))),
+                option("freeze", Some(word("false"))),
+                option("freeze", Some(word("off"))),
+                option("freeze", Some(word("no"))),
                 option("freeze", Some(UtilityOptionArg::Number("0".into()))),
                 option("delimiter", Some(text(","))),
                 option("null", Some(text(""))),
                 option("header", None),
-                option("header", Some(word("TRUE"))),
-                option("header", Some(word("ON"))),
-                option("header", Some(word("FALSE"))),
-                option("header", Some(word("OFF"))),
+                option("header", Some(word("true"))),
+                option("header", Some(word("on"))),
+                option("header", Some(word("false"))),
+                option("header", Some(word("off"))),
                 option("quote", Some(text("\""))),
                 option("escape", Some(text("\\"))),
                 option("force_quote", Some(words(&["a", "b"]))),
@@ -2437,7 +2435,8 @@ fn parse_copy_refuses_what_postgres_refuses() {
         ("COPY s4c TO STDOUT USING DELIMITER '|'", "DELIMITER"),
         ("COPY s4c TO STDOUT DELIMITER 5", "5"),
     ] {
-        let error = pg().parse_sql_statements(sql).expect_err(sql);
+        // `TestedDialects` parses tokens without their locations.
+        let error = Parser::parse_sql(&PostgreSqlDialect {}, sql).expect_err(sql);
         let column = sql.find(at).map(|offset| offset as u64 + 1);
         assert_eq!(
             error.location().map(|location| location.column),
@@ -5294,6 +5293,50 @@ fn parse_from_only() {
     pg().verified_stmt("DECLARE c CURSOR FOR SELECT id FROM ONLY public.t");
 }
 
+/// PostgreSQL's `relation_expr` writes `ONLY name` and `ONLY ( name )`, the
+/// same relation without its descendants, wherever a statement names one.
+#[test]
+fn only_reads_a_relation_name_with_or_without_parentheses() {
+    for (sql, canonical) in [
+        ("SELECT * FROM ONLY (p)", "SELECT * FROM ONLY p"),
+        ("SELECT * FROM ONLY(s.p) AS x", "SELECT * FROM ONLY s.p AS x"),
+        (
+            "SELECT * FROM ONLY (p) x (a) JOIN ONLY q ON true",
+            "SELECT * FROM ONLY p AS x (a) JOIN ONLY q ON true",
+        ),
+        ("SELECT * FROM ONLY \"select\"", "SELECT * FROM ONLY \"select\""),
+        ("UPDATE ONLY (p) SET a = 1", "UPDATE ONLY p SET a = 1"),
+        ("DELETE FROM ONLY (p) AS x", "DELETE FROM ONLY p AS x"),
+        ("TRUNCATE ONLY (p), q *", "TRUNCATE ONLY p, q"),
+        (
+            "ALTER TABLE ONLY (p) DROP COLUMN a",
+            "ALTER TABLE ONLY p DROP COLUMN a",
+        ),
+        ("CREATE INDEX i ON ONLY (p) (a)", "CREATE INDEX i ON ONLY p(a)"),
+    ] {
+        pg().one_statement_parses_to(sql, canonical);
+    }
+    // The word is reserved, and what follows it is a bare relation name.
+    for sql in [
+        "SELECT * FROM only",
+        "SELECT * FROM only AS t",
+        "SELECT * FROM t AS only",
+        "SELECT * FROM ONLY select",
+        "SELECT * FROM ONLY generate_series(1, 2)",
+        "SELECT * FROM ONLY p *",
+        "SELECT * FROM ONLY ((p))",
+        "SELECT * FROM ONLY (p AS x)",
+        "SELECT * FROM ONLY (SELECT 1)",
+        "UPDATE ONLY SET a = 1",
+        "TRUNCATE ONLY",
+    ] {
+        assert!(
+            Parser::parse_sql(&PostgreSqlDialect {}, sql).is_err(),
+            "{sql}"
+        );
+    }
+}
+
 #[test]
 fn parse_current_functions() {
     let sql = "SELECT CURRENT_CATALOG, CURRENT_USER, SESSION_USER, USER";
@@ -5527,19 +5570,69 @@ fn postgres_identifier_fold_lowers_ascii_letters_only() {
     );
 }
 
+/// What follows a period is an attribute name in PostgreSQL's grammar, which
+/// any keyword spells, and a qualified function name takes plain arguments.
+#[test]
+fn a_keyword_after_a_period_is_a_name() {
+    for word in ["null", "true", "exists", "select", "not", "case", "interval", "user"] {
+        let sql = format!("t.{word}");
+        assert_eq!(
+            pg().verified_expr(&sql),
+            Expr::CompoundIdentifier(vec![Ident::new("t"), Ident::new(word)]),
+            "{sql}"
+        );
+    }
+    assert!(matches!(
+        pg().verified_expr("t.not + 1"),
+        Expr::BinaryOp { op: BinaryOperator::Plus, .. }
+    ));
+    assert!(matches!(pg().verified_expr("t.not IS NULL"), Expr::IsNull { .. }));
+    for sql in ["public.t.null", "(t).null", "(t).select.not"] {
+        pg().verified_expr(sql);
+    }
+    for (sql, name) in [
+        ("s.not(1)", "s.not"),
+        ("s.user()", "s.user"),
+        ("s.exists(1, 2)", "s.exists"),
+        ("pg_catalog.floor(1.5)", "pg_catalog.floor"),
+        ("pg_catalog.current_user()", "pg_catalog.current_user"),
+        ("pg_catalog.count(DISTINCT x)", "pg_catalog.count"),
+        ("pg_catalog.date('2026-01-02')", "pg_catalog.date"),
+    ] {
+        let Expr::Function(function) = pg().verified_expr(sql) else {
+            panic!("{sql}: expected a function call");
+        };
+        assert_eq!(function.name.to_string(), name, "{sql}");
+        assert!(matches!(function.args, FunctionArguments::List(_)), "{sql}");
+    }
+    for sql in [
+        "SELECT t.'c' FROM t",
+        "SELECT t.(1 + 2) FROM t",
+        "SELECT (t).f(1) FROM t",
+        "SELECT t.",
+    ] {
+        assert!(
+            Parser::parse_sql(&PostgreSqlDialect {}, sql).is_err(),
+            "{sql}"
+        );
+    }
+}
+
 #[test]
 fn parse_qualified_current_schema_function() {
-    let select = pg().verified_only_select_with_canonical(
-        "SELECT pg_catalog.current_schema()",
-        "SELECT pg_catalog.current_schema",
-    );
+    let select = pg().verified_only_select("SELECT pg_catalog.current_schema()");
     assert_eq!(
         &Expr::Function(Function {
             extent: AttachedToken::empty(),
             name: ObjectName::from(vec![Ident::new("pg_catalog"), Ident::new("current_schema")]),
             uses_odbc_syntax: false,
             parameters: FunctionArguments::None,
-            args: FunctionArguments::None,
+            args: FunctionArguments::List(FunctionArgumentList {
+                duplicate_treatment: None,
+                args: vec![],
+                clauses: vec![],
+                close_paren_token: AttachedToken::empty(),
+            }),
             null_treatment: None,
             nth_value_order: None,
             filter: None,
@@ -5679,88 +5772,281 @@ fn parse_create_role() {
         _ => unreachable!(),
     }
 
-    let sql = "CREATE ROLE abc LOGIN PASSWORD NULL";
-    match pg().parse_sql_statements(sql).as_deref() {
-        Ok([Statement::CreateRole(create_role)]) => {
-            assert_eq_vec(&["abc"], &create_role.names);
-            assert_eq!(create_role.login, Some(true));
-            assert_eq!(create_role.password, Some(Password::NullPassword));
-        }
-        err => panic!("Failed to parse CREATE ROLE test case: {err:?}"),
+    for sql in [
+        "CREATE ROLE abc LOGIN PASSWORD NULL",
+        "CREATE ROLE abc WITH LOGIN PASSWORD NULL",
+    ] {
+        let statement = pg().one_statement_parses_to(sql, "CREATE ROLE abc LOGIN PASSWORD NULL");
+        let Statement::CreateRole(create_role) = statement else {
+            panic!("{sql}: expected CREATE ROLE, got {statement:?}");
+        };
+        assert_eq_vec(&["abc"], &create_role.names);
+        assert_eq!(
+            create_role.options,
+            vec![
+                RoleOption::Login(true),
+                RoleOption::Password(Password::NullPassword),
+            ],
+            "{sql}"
+        );
     }
 
-    let sql = "CREATE ROLE abc WITH LOGIN PASSWORD NULL";
-    match pg().parse_sql_statements(sql).as_deref() {
-        Ok([Statement::CreateRole(create_role)]) => {
-            assert_eq_vec(&["abc"], &create_role.names);
-            assert_eq!(create_role.login, Some(true));
-            assert_eq!(create_role.password, Some(Password::NullPassword));
-        }
-        err => panic!("Failed to parse CREATE ROLE test case: {err:?}"),
-    }
+    let sql = "CREATE ROLE magician SUPERUSER CREATEROLE NOCREATEDB BYPASSRLS INHERIT PASSWORD 'abcdef' LOGIN VALID UNTIL '2025-01-01' IN ROLE role1, role2 ROLE role3 ADMIN role4, role5 REPLICATION";
+    let statement = pg().verified_stmt(sql);
+    let Statement::CreateRole(create_role) = statement else {
+        panic!("{sql}: expected CREATE ROLE, got {statement:?}");
+    };
+    assert_eq_vec(&["magician"], &create_role.names);
+    assert!(!create_role.if_not_exists);
+    assert_eq!(create_role.authorization_owner, None);
+    assert_eq!(
+        create_role.options,
+        vec![
+            RoleOption::SuperUser(true),
+            RoleOption::CreateRole(true),
+            RoleOption::CreateDB(false),
+            RoleOption::BypassRLS(true),
+            RoleOption::Inherit(true),
+            RoleOption::Password(Password::Password(Expr::Value(
+                (Value::SingleQuotedString("abcdef".into())).with_empty_span()
+            ))),
+            RoleOption::Login(true),
+            RoleOption::ValidUntil(Expr::Value(
+                (Value::SingleQuotedString("2025-01-01".into())).with_empty_span()
+            )),
+            RoleOption::InRole(vec![Ident::new("role1"), Ident::new("role2")]),
+            RoleOption::Role(vec![Ident::new("role3")]),
+            RoleOption::Admin(vec![Ident::new("role4"), Ident::new("role5")]),
+            RoleOption::Replication(true),
+        ]
+    );
+}
 
-    let sql = "CREATE ROLE magician WITH SUPERUSER CREATEROLE NOCREATEDB BYPASSRLS INHERIT PASSWORD 'abcdef' LOGIN VALID UNTIL '2025-01-01' IN ROLE role1, role2 ROLE role3 ADMIN role4, role5 REPLICATION";
-    // Roundtrip order of optional parameters is not preserved
-    match pg().parse_sql_statements(sql).as_deref() {
-        Ok([Statement::CreateRole(create_role)]) => {
-            assert_eq_vec(&["magician"], &create_role.names);
-            assert!(!create_role.if_not_exists);
-            assert_eq!(create_role.login, Some(true));
-            assert_eq!(create_role.inherit, Some(true));
-            assert_eq!(create_role.bypassrls, Some(true));
+/// The options CREATE ROLE and ALTER ROLE share, read the same in either
+/// statement, in any order.
+#[test]
+fn parse_role_options_of_either_statement() {
+    let string = |text: &str| Expr::Value(Value::SingleQuotedString(text.into()).with_empty_span());
+    let password = || RoleOption::Password(Password::Password(string("x")));
+    for (written, options) in [
+        ("", vec![]),
+        ("ENCRYPTED PASSWORD 'x'", vec![password()]),
+        (
+            "VALID UNTIL 'infinity' ENCRYPTED PASSWORD 'x'",
+            vec![RoleOption::ValidUntil(string("infinity")), password()],
+        ),
+        (
+            "ENCRYPTED PASSWORD 'x' NOLOGIN",
+            vec![password(), RoleOption::Login(false)],
+        ),
+        (
+            "\"login\" \"noinherit\"",
+            vec![RoleOption::Login(true), RoleOption::Inherit(false)],
+        ),
+        (
+            "CONNECTION LIMIT +3 USER a, b CREATEDB",
+            vec![
+                RoleOption::ConnectionLimit(3),
+                RoleOption::User(vec![Ident::new("a"), Ident::new("b")]),
+                RoleOption::CreateDB(true),
+            ],
+        ),
+    ] {
+        for statement in ["CREATE ROLE", "CREATE USER", "ALTER ROLE", "ALTER USER"] {
+            for with in ["", "WITH "] {
+                let sql = format!("{statement} r {with}{written}");
+                assert_eq!(role_options(&sql), options, "{sql}");
+            }
+        }
+    }
+}
+
+/// What PostgreSQL 18 says of an option list it refuses, and the token it
+/// points at. A conflicting option is refused by the statement and not by
+/// the grammar there, in these same words.
+#[test]
+fn parse_role_options_refusals() {
+    const CONFLICT: &str = "conflicting or redundant options";
+    for (written, refused, message) in [
+        ("LOGIN NOLOGIN", "NOLOGIN", CONFLICT),
+        ("LOGIN CREATEDB LOGIN", "LOGIN", CONFLICT),
+        ("INHERIT NOINHERIT", "NOINHERIT", CONFLICT),
+        (
+            "PASSWORD NULL ENCRYPTED PASSWORD 'x'",
+            "ENCRYPTED",
+            CONFLICT,
+        ),
+        (
+            "CONNECTION LIMIT 1 CONNECTION LIMIT 2",
+            "CONNECTION LIMIT 2",
+            CONFLICT,
+        ),
+        (
+            "VALID UNTIL 'infinity' VALID UNTIL '2030-01-01'",
+            "VALID UNTIL '2030-01-01'",
+            CONFLICT,
+        ),
+        ("USER a USER b", "USER b", CONFLICT),
+        (
+            "LOGIN UNENCRYPTED PASSWORD 'x'",
+            "UNENCRYPTED",
+            UNENCRYPTED_PASSWORD_MESSAGE,
+        ),
+        (
+            "LOGIN nosuch",
+            "nosuch",
+            "unrecognized role option \"nosuch\"",
+        ),
+        (
+            "CREATEUSER",
+            "CREATEUSER",
+            "unrecognized role option \"createuser\"",
+        ),
+        (
+            "\"LOGIN\"",
+            "\"LOGIN\"",
+            "unrecognized role option \"LOGIN\"",
+        ),
+        (
+            "ENCRYPTED PASSWORD NULL",
+            "NULL",
+            "syntax error at or near \"NULL\"",
+        ),
+        (
+            "PASSWORD \"x\"",
+            "\"x\"",
+            "syntax error at or near \"\"x\"\"",
+        ),
+        ("PASSWORD 5", "5", "syntax error at or near \"5\""),
+        (
+            "VALID UNTIL NULL",
+            "NULL",
+            "syntax error at or near \"NULL\"",
+        ),
+        (
+            "CONNECTION LIMIT 1.5",
+            "1.5",
+            "syntax error at or near \"1.5\"",
+        ),
+    ] {
+        for statement in ["CREATE ROLE", "CREATE USER", "ALTER ROLE", "ALTER USER"] {
+            assert_role_options_refused(&format!("{statement} r {written}"), refused, message);
+        }
+    }
+    for (sql, refused, message) in [
+        ("CREATE ROLE r IN ROLE a IN GROUP b", "IN GROUP", CONFLICT),
+        ("CREATE ROLE r ROLE a USER b", "USER", CONFLICT),
+        ("CREATE ROLE r ADMIN a ADMIN b", "ADMIN b", CONFLICT),
+        (
+            "ALTER ROLE r SYSID 5",
+            "SYSID",
+            "syntax error at or near \"SYSID\"",
+        ),
+        (
+            "ALTER ROLE r ADMIN a",
+            "ADMIN",
+            "syntax error at or near \"ADMIN\"",
+        ),
+        (
+            "ALTER ROLE r LOGIN ROLE a",
+            "ROLE a",
+            "syntax error at or near \"ROLE\"",
+        ),
+        (
+            "ALTER ROLE r IN ROLE a",
+            "ROLE a",
+            "syntax error at or near \"ROLE\"",
+        ),
+        (
+            "ALTER ROLE r IN DATABASE d LOGIN",
+            "LOGIN",
+            "syntax error at or near \"LOGIN\"",
+        ),
+        (
+            "ALTER ROLE ALL LOGIN",
+            "LOGIN",
+            "syntax error at or near \"LOGIN\"",
+        ),
+    ] {
+        assert_role_options_refused(sql, refused, message);
+    }
+}
+
+/// What PostgreSQL 18 says of a second name and of `IF NOT EXISTS`, and the
+/// token it points at, in the SQL a routine's body runs too. `if` alone is a
+/// role's name.
+#[test]
+fn single_role_creation_is_opt_in_and_reads_one_name() {
+    let dialect = PostgreSqlDialect {};
+    let parse = |sql: &str| {
+        Parser::new(&dialect)
+            .with_options(ParserOptions::new().with_single_role_creation(true))
+            .try_with_sql(sql)
+            .unwrap()
+            .parse_statements()
+    };
+    for create in ["CREATE ROLE", "CREATE USER", "CREATE GROUP"] {
+        for (rest, refused) in [
+            ("a, b", ","),
+            ("\"x y\" , b LOGIN", ","),
+            ("if, b", ","),
+            ("IF NOT EXISTS a", "NOT"),
+            ("if not exists a, b", "not"),
+        ] {
+            let sql = format!("{create} {rest}");
+            assert!(pg().parse_sql_statements(&sql).is_ok(), "{sql}");
+            let Err(ParserError::GrammarRejection(rejection)) = parse(&sql) else {
+                panic!("{sql}: expected a refusal");
+            };
             assert_eq!(
-                create_role.password,
-                Some(Password::Password(Expr::Value(
-                    (Value::SingleQuotedString("abcdef".into())).with_empty_span()
-                )))
+                rejection.message,
+                format!("syntax error at or near \"{refused}\"")
             );
-            assert_eq!(create_role.superuser, Some(true));
-            assert_eq!(create_role.create_db, Some(false));
-            assert_eq!(create_role.create_role, Some(true));
-            assert_eq!(create_role.replication, Some(true));
-            assert_eq!(create_role.connection_limit, None);
-            assert_eq!(
-                create_role.valid_until,
-                Some(Expr::Value(
-                    (Value::SingleQuotedString("2025-01-01".into())).with_empty_span()
-                ))
-            );
-            assert_eq_vec(&["role1", "role2"], &create_role.in_role);
-            assert!(create_role.in_group.is_empty());
-            assert_eq_vec(&["role3"], &create_role.role);
-            assert_eq_vec(&["role4", "role5"], &create_role.admin);
-            assert_eq!(create_role.authorization_owner, None);
+            let column = sql.find(refused).unwrap() as u64 + 1;
+            assert_eq!(rejection.location, Location::new(1, column), "{sql}");
+
+            for body in [
+                format!("DO $$ BEGIN {sql}; END $$"),
+                format!("CREATE PROCEDURE p() LANGUAGE sql AS $$ {sql} $$"),
+            ] {
+                assert!(pg().parse_sql_statements(&body).is_ok(), "{body}");
+                assert!(
+                    matches!(parse(&body), Err(ParserError::GrammarRejection(_))),
+                    "{body}"
+                );
+            }
         }
-        err => panic!("Failed to parse CREATE ROLE test case: {err:?}"),
+        for rest in ["if", "a LOGIN IN ROLE b, c"] {
+            let sql = format!("{create} {rest}");
+            assert_eq!(parse(&sql).unwrap()[0].to_string(), sql);
+        }
     }
+}
 
-    let sql = "CREATE ROLE abc WITH USER foo, bar ROLE baz ";
-    match pg().parse_sql_statements(sql).as_deref() {
-        Ok([Statement::CreateRole(create_role)]) => {
-            assert_eq_vec(&["abc"], &create_role.names);
-            assert_eq_vec(&["foo", "bar"], &create_role.user);
-            assert_eq_vec(&["baz"], &create_role.role);
-        }
-        err => panic!("Failed to parse CREATE ROLE test case: {err:?}"),
+/// The options of the one CREATE ROLE or ALTER ROLE statement in `sql`.
+fn role_options(sql: &str) -> Vec<RoleOption> {
+    match Parser::parse_sql(&PostgreSqlDialect {}, sql).as_deref() {
+        Ok([Statement::CreateRole(create)]) => create.options.clone(),
+        Ok(
+            [Statement::AlterRole {
+                operation: AlterRoleOperation::WithOptions { options },
+                ..
+            }],
+        ) => options.clone(),
+        other => panic!("{sql}: expected a statement with role options, got {other:?}"),
     }
+}
 
-    let negatables = [
-        "BYPASSRLS",
-        "CREATEDB",
-        "CREATEROLE",
-        "INHERIT",
-        "LOGIN",
-        "REPLICATION",
-        "SUPERUSER",
-    ];
-
-    for negatable_kw in negatables.iter() {
-        let sql = format!("CREATE ROLE abc {negatable_kw} NO{negatable_kw}");
-        if pg().parse_sql_statements(&sql).is_ok() {
-            panic!(
-                "Should not be able to parse CREATE ROLE containing both negated and non-negated versions of the same keyword: {negatable_kw}"
-            )
+/// Assert that `sql` is refused with `message` at the last place `refused`
+/// stands in it.
+fn assert_role_options_refused(sql: &str, refused: &str, message: &str) {
+    let column = sql.rfind(refused).unwrap() as u64 + 1;
+    match Parser::parse_sql(&PostgreSqlDialect {}, sql) {
+        Err(ParserError::GrammarRejection(rejection)) => {
+            assert_eq!(rejection.message, message, "{sql}");
+            assert_eq!(rejection.location, Location::new(1, column), "{sql}");
         }
+        other => panic!("{sql}: expected a refusal, got {other:?}"),
     }
 }
 
@@ -5805,7 +6091,7 @@ fn parse_alter_role() {
                     RoleOption::Login(true),
                     RoleOption::Replication(true),
                     RoleOption::BypassRLS(true),
-                    RoleOption::ConnectionLimit(Expr::value(number("100"))),
+                    RoleOption::ConnectionLimit(100),
                     RoleOption::Password({
                         Password::Password(Expr::Value(
                             (Value::SingleQuotedString("abcdef".into())).with_empty_span(),
@@ -10372,7 +10658,7 @@ fn parse_interval_prefix_precision_refuses_everything_but_iconst_and_sconst() {
     for (call, name) in [
         ("\"interval\"('1 second')", "\"interval\""),
         ("pg_catalog.interval('1 second')", "pg_catalog.interval"),
-        ("PG_CATALOG.INTERVAL('1 second')", "PG_CATALOG.INTERVAL"),
+        ("PG_CATALOG.INTERVAL('1 second')", "pg_catalog.interval"),
         (
             "pg_catalog.\"interval\"('1 second')",
             "pg_catalog.\"interval\"",
@@ -10876,7 +11162,8 @@ fn parse_xmltable_passing_namespaces_and_column_options() {
         ),
     ] {
         let sql = format!("{column}{options})");
-        let error = pg().parse_sql_statements(&sql).expect_err(&sql);
+        // `TestedDialects` parses tokens without their locations.
+        let error = Parser::parse_sql(&PostgreSqlDialect {}, &sql).expect_err(&sql);
         assert!(error.to_string().contains(message), "{sql}: {error}");
         assert_eq!(error.location(), Some(Location::new(1, column_number)), "{sql}");
     }
@@ -11075,5 +11362,48 @@ fn materialized_views_take_a_tablespace() {
         "CREATE MATERIALIZED VIEW mv TABLESPACE fast WITH (fillfactor = 70) AS SELECT 1",
     ] {
         assert!(pg().parse_sql_statements(sql).is_err(), "{sql}");
+    }
+}
+
+/// EXPLAIN stands only before the statements of `ExplainableStmt` in the
+/// grammar of PostgreSQL; any other is refused at its first word.
+#[test]
+fn explain_takes_only_the_statements_postgresql_explains() {
+    for statement in [
+        "SELECT 1",
+        "VALUES (1)",
+        "WITH w AS (SELECT 1) SELECT * FROM w",
+        "INSERT INTO t VALUES (1)",
+        "UPDATE t SET a = 1",
+        "DELETE FROM t",
+        "MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN DELETE",
+        "EXECUTE p (1)",
+        "DECLARE c CURSOR FOR SELECT 1",
+        "CREATE TABLE t AS SELECT 1",
+        "CREATE TABLE t AS EXECUTE p",
+        "CREATE MATERIALIZED VIEW m AS SELECT 1",
+        "REFRESH MATERIALIZED VIEW m",
+    ] {
+        let parsed = pg().parse_sql_statements(&format!("EXPLAIN {statement}"));
+        assert!(
+            matches!(parsed.as_deref(), Ok([Statement::Explain { .. }])),
+            "{statement}: {parsed:?}"
+        );
+    }
+    for (statement, word) in [
+        ("ALTER ROLE r PASSWORD NULL", "ALTER"),
+        ("CREATE TABLE t (a INT)", "CREATE"),
+        ("CREATE VIEW v AS SELECT 1", "CREATE"),
+        ("DROP TABLE t", "DROP"),
+        ("TRUNCATE t", "TRUNCATE"),
+    ] {
+        let error = pg()
+            .parse_sql_statements(&format!("EXPLAIN {statement}"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("syntax error at or near \"{word}\"")),
+            "{statement}: {error}"
+        );
     }
 }

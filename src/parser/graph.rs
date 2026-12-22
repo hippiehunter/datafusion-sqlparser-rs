@@ -165,7 +165,7 @@ impl<'p, 'a> GraphPatternParser<'p, 'a> {
 
     /// `(pattern [| ...]) [quantifier]`
     fn parse_graph_pattern_group(&self) -> Result<GraphPatternExpr, ParserError> {
-        let _guard = self.parser.recursion_counter.try_decrease()?;
+        let _nested = self.parser.enter_nested()?;
         self.tokens()?.expect_token(&BorrowedToken::LParen)?;
         let first = self.parse_graph_pattern_chain()?;
         let mut alternatives = vec![];
@@ -426,6 +426,7 @@ impl<'p, 'a> GraphPatternParser<'p, 'a> {
     fn parse_label_expression(&self) -> Result<LabelExpression, ParserError> {
         let mut left = self.parse_label_and()?;
         while self.consume_graph_symbol('|') {
+            self.parser.deepen_chain()?;
             left = LabelExpression::Or(Box::new(left), Box::new(self.parse_label_and()?));
         }
         Ok(left)
@@ -434,6 +435,7 @@ impl<'p, 'a> GraphPatternParser<'p, 'a> {
     fn parse_label_and(&self) -> Result<LabelExpression, ParserError> {
         let mut left = self.parse_label_not()?;
         while self.consume_graph_symbol('&') {
+            self.parser.deepen_chain()?;
             left = LabelExpression::And(Box::new(left), Box::new(self.parse_label_not()?));
         }
         Ok(left)
@@ -452,7 +454,7 @@ impl<'p, 'a> GraphPatternParser<'p, 'a> {
             return Ok(LabelExpression::Wildcard);
         }
         if self.tokens()?.consume_token(&BorrowedToken::LParen) {
-            let _guard = self.parser.recursion_counter.try_decrease()?;
+            let _nested = self.parser.enter_nested()?;
             let expr = self.parse_label_expression()?;
             self.tokens()?.expect_token(&BorrowedToken::RParen)?;
             Ok(LabelExpression::Group(Box::new(expr)))

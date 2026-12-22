@@ -66,15 +66,55 @@ impl fmt::Display for Query {
 }
 
 impl Query {
-    /// The query written with the procedural `INTO` of the
-    /// [`PlStatementInto`] around it: after the select list of the query's
-    /// first SELECT block, where PL/pgSQL and PL/SQL both read it, or when
-    /// the query does not start with a SELECT block, after the whole query,
-    /// where PL/pgSQL reads it.
-    pub(crate) fn fmt_with_pl_into(
+    /// The `INTO` of the query's first SELECT block. A query that is a whole
+    /// statement has none: the parser reads it as the table the statement
+    /// creates ([`CreateTable::select_into`]).
+    ///
+    /// [`CreateTable::select_into`]: crate::ast::CreateTable::select_into
+    pub fn select_into(&self) -> Option<&SelectInto> {
+        let mut body = self.body.as_ref();
+        loop {
+            match body {
+                SetExpr::Select(select) | SetExpr::OracleModel { select, .. } => {
+                    return select.into.as_ref();
+                }
+                SetExpr::Query(query) => body = query.body.as_ref(),
+                SetExpr::SetOperation { left, .. } => body = left.as_ref(),
+                _ => return None,
+            }
+        }
+    }
+
+    /// Take the `INTO` of the query's first SELECT block, whose rows, those
+    /// of the whole query, it stores in a table it creates. An `INTO` in any
+    /// other SELECT block of the query is left where it is.
+    pub(crate) fn take_select_into(&mut self) -> Option<SelectInto> {
+        let mut body = self.body.as_mut();
+        loop {
+            match body {
+                SetExpr::Select(select) | SetExpr::OracleModel { select, .. } => {
+                    return select.into.take();
+                }
+                SetExpr::Query(query) => body = query.body.as_mut(),
+                SetExpr::SetOperation { left, .. } => body = left.as_mut(),
+                _ => return None,
+            }
+        }
+    }
+
+    /// The query written with the `INTO` of the statement around it, the
+    /// procedural one of a [`PlStatementInto`] or the one that names the
+    /// table of a `SELECT ... INTO` ([`CreateTable::select_into`]): after the
+    /// select list of the query's first SELECT block, where every language
+    /// reads it, or when the query does not start with a SELECT block, after
+    /// the whole query, where PL/pgSQL reads it.
+    ///
+    /// [`PlStatementInto`]: crate::ast::PlStatementInto
+    /// [`CreateTable::select_into`]: crate::ast::CreateTable::select_into
+    pub(crate) fn fmt_with_into(
         &self,
         f: &mut fmt::Formatter,
-        into: &PlIntoTargets,
+        into: &dyn fmt::Display,
     ) -> fmt::Result {
         if self.body.leads_with_select() {
             self.fmt_parts(f, Some(into))
@@ -84,14 +124,14 @@ impl Query {
         }
     }
 
-    /// `pl_into` is written after the select list of the first SELECT block
-    /// of a body that [`SetExpr::leads_with_select`].
-    fn fmt_parts(&self, f: &mut fmt::Formatter, pl_into: Option<&PlIntoTargets>) -> fmt::Result {
+    /// `into` is written after the select list of the first SELECT block of a
+    /// body that [`SetExpr::leads_with_select`].
+    fn fmt_parts(&self, f: &mut fmt::Formatter, into: Option<&dyn fmt::Display>) -> fmt::Result {
         if let Some(ref with) = self.with {
             with.fmt(f)?;
             SpaceOrNewline.fmt(f)?;
         }
-        self.body.fmt_parts(f, pl_into)?;
+        self.body.fmt_parts(f, into)?;
         if let Some(ref order_by) = self.order_by {
             f.write_str(" ")?;
             order_by.fmt(f)?;
@@ -185,18 +225,18 @@ impl SetExpr {
         }
     }
 
-    /// `pl_into` is written after the select list of the first SELECT block
-    /// of a body that [`SetExpr::leads_with_select`].
-    fn fmt_parts(&self, f: &mut fmt::Formatter, pl_into: Option<&PlIntoTargets>) -> fmt::Result {
+    /// `into` is written after the select list of the first SELECT block of a
+    /// body that [`SetExpr::leads_with_select`].
+    fn fmt_parts(&self, f: &mut fmt::Formatter, into: Option<&dyn fmt::Display>) -> fmt::Result {
         match self {
-            SetExpr::Select(s) => s.fmt_parts(f, pl_into),
+            SetExpr::Select(s) => s.fmt_parts(f, into),
             SetExpr::OracleModel { select, model } => {
-                select.fmt_parts(f, pl_into)?;
+                select.fmt_parts(f, into)?;
                 write!(f, " {model}")
             }
             SetExpr::Query(q) => {
                 f.write_str("(")?;
-                q.fmt_parts(f, pl_into)?;
+                q.fmt_parts(f, into)?;
                 f.write_str(")")
             }
             SetExpr::Values(v) => v.fmt(f),
@@ -215,7 +255,7 @@ impl SetExpr {
                 SetOperand {
                     operand: left,
                     parenthesized: left_set_operand_needs_parentheses(op, left),
-                    pl_into,
+                    into,
                 }
                 .fmt(f)?;
                 SpaceOrNewline.fmt(f)?;
@@ -235,7 +275,7 @@ impl SetExpr {
                 SetOperand {
                     operand: right,
                     parenthesized: matches!(right.as_ref(), SetExpr::SetOperation { .. }),
-                    pl_into: None,
+                    into: None,
                 }
                 .fmt(f)
             }
@@ -260,19 +300,18 @@ impl SetExpr {
 struct SetOperand<'a> {
     operand: &'a SetExpr,
     parenthesized: bool,
-    /// The procedural `INTO` written in the left operand
-    /// ([`SetExpr::fmt_parts`]).
-    pl_into: Option<&'a PlIntoTargets>,
+    /// The `INTO` written in the left operand ([`SetExpr::fmt_parts`]).
+    into: Option<&'a dyn fmt::Display>,
 }
 
 impl fmt::Display for SetOperand<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         if self.parenthesized {
             f.write_str("(")?;
-            self.operand.fmt_parts(f, self.pl_into)?;
+            self.operand.fmt_parts(f, self.into)?;
             f.write_str(")")
         } else {
-            self.operand.fmt_parts(f, self.pl_into)
+            self.operand.fmt_parts(f, self.into)
         }
     }
 }
@@ -840,9 +879,13 @@ impl fmt::Display for Select {
 }
 
 impl Select {
-    /// `pl_into`, the procedural `INTO` of the statement around the block,
-    /// is written after the select list.
-    fn fmt_parts(&self, f: &mut fmt::Formatter, pl_into: Option<&PlIntoTargets>) -> fmt::Result {
+    /// `statement_into`, the `INTO` of the statement around the block, is
+    /// written after the select list.
+    fn fmt_parts(
+        &self,
+        f: &mut fmt::Formatter,
+        statement_into: Option<&dyn fmt::Display>,
+    ) -> fmt::Result {
         match self.flavor {
             SelectFlavor::Standard => {
                 write!(f, "SELECT")?;
@@ -881,7 +924,7 @@ impl Select {
             f.write_str(" ")?;
             into.fmt(f)?;
         }
-        if let Some(into) = pl_into {
+        if let Some(into) = statement_into {
             f.write_str(" ")?;
             into.fmt(f)?;
         }
@@ -4275,15 +4318,30 @@ impl fmt::Display for Values {
     }
 }
 
-/// SQL's `SELECT ... INTO [TEMPORARY | UNLOGGED] [TABLE] name`, which
-/// creates the table `name` from the query's rows. A procedural `INTO`, which
-/// stores the rows in variables, is not one: it is the
-/// [`crate::ast::PlStatementInto`] around the query.
+/// SQL's `INTO [[LOCAL | GLOBAL] TEMPORARY | UNLOGGED] [TABLE] name` in a
+/// SELECT block, which creates the table `name` from the rows of the
+/// statement.
+///
+/// The `INTO` of a statement's first SELECT block is the statement's: the
+/// statement is the [`crate::ast::CreateTable`] with its
+/// [`select_into`](crate::ast::CreateTable::select_into) set, and the block
+/// has none. A block that has one stands where no table is created, and a
+/// planner refuses it. A procedural `INTO`, which stores the rows in
+/// variables, is not one: it is the [`crate::ast::PlStatementInto`] around
+/// the query.
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub struct SelectInto {
+    /// The `INTO` keyword.
+    pub into_token: AttachedToken,
     pub temporary: bool,
+    /// `LOCAL` before `TEMPORARY`, a noise word.
+    pub local: bool,
+    /// `GLOBAL` before `TEMPORARY`: a deprecated noise word, kept as the
+    /// keyword's token so a host can report the deprecation where it was
+    /// written.
+    pub noise_global: Option<AttachedToken>,
     pub unlogged: bool,
     pub table: bool,
     pub name: ObjectName,
@@ -4291,10 +4349,12 @@ pub struct SelectInto {
 
 impl fmt::Display for SelectInto {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let local = if self.local { " LOCAL" } else { "" };
+        let global = if self.noise_global.is_some() { " GLOBAL" } else { "" };
         let temporary = if self.temporary { " TEMPORARY" } else { "" };
         let unlogged = if self.unlogged { " UNLOGGED" } else { "" };
         let table = if self.table { " TABLE" } else { "" };
-        write!(f, "INTO{temporary}{unlogged}{table} {}", self.name)
+        write!(f, "INTO{local}{global}{temporary}{unlogged}{table} {}", self.name)
     }
 }
 

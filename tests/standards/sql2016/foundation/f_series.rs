@@ -2705,8 +2705,10 @@ mod f591_derived_tables {
 
 #[cfg(test)]
 mod f850_f869_order_fetch_offset {
-    use crate::standards::common::verified_standard_stmt;
+    use crate::standards::common::{standard_dialect, verified_standard_stmt};
     use sqlparser::ast::{OrderByKind, Statement};
+    use sqlparser::dialect::OracleDialect;
+    use sqlparser::parser::Parser;
 
     #[test]
     fn f850_order_by_in_views() {
@@ -2788,18 +2790,18 @@ mod f850_f869_order_fetch_offset {
 
     #[test]
     fn f858_fetch_first_with_percent() {
-        // SQL:2016 F858: FETCH FIRST with PERCENT
-        verified_with_ast!(
-            "SELECT * FROM t FETCH FIRST 10 PERCENT ROWS ONLY",
-            |stmt: Statement| {
-                if let Statement::Query(q) = stmt {
-                    if let Some(fetch) = &q.fetch {
-                        assert!(!fetch.with_ties);
-                        assert!(fetch.percent, "Expected PERCENT flag to be true");
-                    }
-                }
-            }
-        );
+        // SQL:2016 F866: FETCH FIRST with PERCENT, which Oracle implements and
+        // PostgreSQL's grammar has not.
+        let sql = "SELECT * FROM t FETCH FIRST 10 PERCENT ROWS ONLY";
+        assert!(standard_dialect().parse_sql_statements(sql).is_err());
+
+        let statements = Parser::parse_sql(&OracleDialect {}, sql).unwrap();
+        let [Statement::Query(query)] = statements.as_slice() else {
+            panic!("expected one query, got {statements:?}");
+        };
+        let fetch = query.fetch.as_ref().unwrap();
+        assert!(fetch.percent, "Expected PERCENT flag to be true");
+        assert!(!fetch.with_ties);
     }
 
     #[test]

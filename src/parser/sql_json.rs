@@ -118,9 +118,12 @@ impl Parser<'_> {
         if !typed && !unquoted_single_name_is_one_of(name, ORACLE_CONVERSION_ERROR_FUNCTIONS) {
             return Ok(None);
         }
-        let start = self.index.get();
-        let Ok(first) = self.parse_expr() else {
-            self.index.set(start);
+        let clause = if typed { Keyword::AS } else { Keyword::DEFAULT };
+        if !self.group_contains_keyword(self.get_current_index(), clause) {
+            return Ok(None);
+        }
+        let start = self.bookmark();
+        let Some(first) = self.maybe_parse(|parser| parser.parse_expr())? else {
             return Ok(None);
         };
         let mut clauses = vec![];
@@ -142,7 +145,7 @@ impl Parser<'_> {
             )));
             first
         } else {
-            self.index.set(start);
+            self.go_back_to(&start);
             return Ok(None);
         };
         let mut args = vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(first))];
@@ -835,7 +838,7 @@ impl Parser<'_> {
     /// Parses `<behavior> ON {EMPTY | ERROR}`, restoring the parser position
     /// when the behavior is not followed by an `ON` clause.
     fn maybe_parse_json_on_clause(&self) -> Result<Option<FunctionArgumentClause>, ParserError> {
-        let start = self.index.get();
+        let start = self.bookmark();
         let Some(behavior) = self.maybe_parse_json_behavior()? else {
             return Ok(None);
         };
@@ -844,7 +847,7 @@ impl Parser<'_> {
         } else if self.parse_keywords(&[Keyword::ON, Keyword::ERROR]) {
             Ok(Some(FunctionArgumentClause::JsonOnError(behavior)))
         } else {
-            self.index.set(start);
+            self.go_back_to(&start);
             Ok(None)
         }
     }
@@ -852,14 +855,14 @@ impl Parser<'_> {
     /// Parses `<behavior> ON ERROR`, restoring the parser position when no
     /// such clause is present.
     fn maybe_parse_json_on_error(&self) -> Result<Option<JsonOnBehavior>, ParserError> {
-        let start = self.index.get();
+        let start = self.bookmark();
         let Some(behavior) = self.maybe_parse_json_behavior()? else {
             return Ok(None);
         };
         if self.parse_keywords(&[Keyword::ON, Keyword::ERROR]) {
             Ok(Some(behavior))
         } else {
-            self.index.set(start);
+            self.go_back_to(&start);
             Ok(None)
         }
     }
@@ -914,6 +917,7 @@ impl Parser<'_> {
     }
 
     fn parse_sql_json_table_columns(&self) -> Result<Vec<SqlJsonTableColumn>, ParserError> {
+        let _nested = self.enter_nested()?;
         self.expect_token(&BorrowedToken::LParen)?;
         let columns = self.parse_comma_separated(Parser::parse_sql_json_table_column)?;
         self.expect_token(&BorrowedToken::RParen)?;

@@ -21,7 +21,9 @@
 //! unit embeds (where `m(i)(j)` names the unit's own collection); its SQL
 //! refuses every such form with ORA-03001 at the second parenthesis.
 
-use sqlparser::ast::{AccessExpr, Expr, Statement, Subscript, SubscriptDelimiter};
+use sqlparser::ast::{
+    AccessExpr, Expr, Statement, StatementList, Subscript, SubscriptDelimiter,
+};
 use sqlparser::dialect::{OracleDialect, PostgreSqlDialect};
 use sqlparser::parser::{Parser, ParserError};
 
@@ -62,14 +64,14 @@ fn element_parts(sql: &str, expr: &Expr) -> (String, Vec<String>) {
 #[test]
 fn plsql_reads_the_element_of_a_call_result() {
     for (sql, call, accesses) in [
-        ("m(i)(j)", "m(i)", vec!["(j)"]),
-        ("m (1) (2)", "m(1)", vec!["(2)"]),
-        ("f()(2)", "f()", vec!["(2)"]),
-        ("m(1)(2)(3)", "m(1)", vec!["(2)", "(3)"]),
-        ("rr(1)(1).a", "rr(1)", vec!["(1)", ".a"]),
-        ("f(1)(i + 1)", "f(1)", vec!["(i + 1)"]),
-        ("pkg.f(1)(2)", "pkg.f(1)", vec!["(2)"]),
-        ("s.pkg.m(1)(2).b", "s.pkg.m(1)", vec!["(2)", ".b"]),
+        ("m(i)(j)", "M(I)", vec!["(J)"]),
+        ("m (1) (2)", "M(1)", vec!["(2)"]),
+        ("f()(2)", "F()", vec!["(2)"]),
+        ("m(1)(2)(3)", "M(1)", vec!["(2)", "(3)"]),
+        ("rr(1)(1).a", "RR(1)", vec!["(1)", ".A"]),
+        ("f(1)(i + 1)", "F(1)", vec!["(I + 1)"]),
+        ("pkg.f(1)(2)", "PKG.F(1)", vec!["(2)"]),
+        ("s.pkg.m(1)(2).b", "S.PKG.M(1)", vec!["(2)", ".B"]),
     ] {
         let expr = plsql_expr(sql);
         assert_eq!(element_parts(sql, &expr), parts(call, &accesses), "{sql}");
@@ -81,14 +83,14 @@ fn plsql_reads_the_element_of_a_call_result() {
     let Expr::BinaryOp { left, .. } = plsql_expr("m(1)(2) + 1") else {
         panic!("expected m(1)(2) + 1 to be a sum");
     };
-    assert_eq!(element_parts("m(1)(2) + 1", &left), parts("m(1)", &["(2)"]));
+    assert_eq!(element_parts("m(1)(2) + 1", &left), parts("M(1)", &["(2)"]));
     let expr = plsql_expr("m(n(1)(2))(3)");
-    assert_eq!(element_parts("m(n(1)(2))(3)", &expr), parts("m(n(1)(2))", &["(3)"]));
+    assert_eq!(element_parts("m(n(1)(2))(3)", &expr), parts("M(N(1)(2))", &["(3)"]));
     // A plain call and a call's field are unchanged.
     assert!(matches!(plsql_expr("f(1)"), Expr::Function(_)));
 }
 
-fn plsql_block(sql: &str) -> Vec<Statement> {
+fn plsql_block(sql: &str) -> StatementList {
     let mut statements =
         Parser::parse_sql(&OracleDialect {}, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
     assert_eq!(statements.len(), 1, "{sql}");
@@ -106,11 +108,11 @@ fn plsql_assigns_to_and_from_elements() {
         Statement::SqlPsmAssignment(assignment) => assignment.clone(),
         other => panic!("{sql}: expected an assignment at {index}, got {other:?}"),
     };
-    assert_eq!(element_parts(sql, &assignment(0).target), parts("m(1)", &["(2)"]));
-    assert_eq!(element_parts(sql, &assignment(1).value), parts("m(2)", &["(1)"]));
+    assert_eq!(element_parts(sql, &assignment(0).target), parts("M(1)", &["(2)"]));
+    assert_eq!(element_parts(sql, &assignment(1).value), parts("M(2)", &["(1)"]));
     let third = assignment(2);
-    assert_eq!(element_parts(sql, &third.target), parts("rr(1)", &["(1)", ".a"]));
-    assert_eq!(element_parts(sql, &third.value), parts("r2t1_o()", &["(2)", ".b"]));
+    assert_eq!(element_parts(sql, &third.target), parts("RR(1)", &["(1)", ".A"]));
+    assert_eq!(element_parts(sql, &third.value), parts("R2T1_O()", &["(2)", ".B"]));
 }
 
 fn parts(call: &str, accesses: &[&str]) -> (String, Vec<String>) {
@@ -138,9 +140,9 @@ fn sql_a_unit_embeds_reads_its_collection_elements() {
 #[test]
 fn plsql_selects_into_elements() {
     for (sql, target) in [
-        ("BEGIN SELECT 7 INTO m(1)(2) FROM dual; END;", "m(1)(2)"),
-        ("BEGIN SELECT 8 INTO rr(1)(1).a FROM dual; END;", "rr(1)(1).a"),
-        ("BEGIN SELECT 7, 8 INTO n, rr(i)(j).a FROM dual; END;", "rr(i)(j).a"),
+        ("BEGIN SELECT 7 INTO m(1)(2) FROM dual; END;", "M(1)(2)"),
+        ("BEGIN SELECT 8 INTO rr(1)(1).a FROM dual; END;", "RR(1)(1).A"),
+        ("BEGIN SELECT 7, 8 INTO n, rr(i)(j).a FROM dual; END;", "RR(I)(J).A"),
     ] {
         let printed = plsql_block(sql)[0].to_string();
         assert!(printed.contains(target), "{sql} printed as {printed}");
@@ -151,7 +153,7 @@ fn plsql_selects_into_elements() {
 /// parentheses, an array subscript in brackets.
 #[test]
 fn subscripts_print_as_written() {
-    for sql in ["m(1)(2)", "m(1)[2]", "m(1)(2).f", "m(1)(2)[3]"] {
+    for sql in ["M(1)(2)", "M(1)[2]", "M(1)(2).F", "M(1)(2)[3]"] {
         let expr = plsql_expr(sql);
         assert_eq!(expr.to_string(), sql);
         assert_eq!(plsql_expr(&expr.to_string()), expr, "{sql}");

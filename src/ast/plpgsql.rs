@@ -125,7 +125,7 @@ pub struct PlStatementInto {
 impl fmt::Display for PlStatementInto {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self.statement.as_ref() {
-            Statement::Query(query) => query.fmt_with_pl_into(f, &self.into),
+            Statement::Query(query) => query.fmt_with_into(f, &self.into),
             Statement::Insert(insert) => insert.fmt_with_pl_into(f, Some(&self.into)),
             Statement::Update(update) => update.fmt_with_pl_into(f, Some(&self.into)),
             Statement::Delete(delete) => delete.fmt_with_pl_into(f, Some(&self.into)),
@@ -184,7 +184,7 @@ impl fmt::Display for SqlPsmQueryAssignment {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub struct AtomicBlock {
-    pub statements: Vec<Statement>,
+    pub statements: StatementList,
 }
 
 impl fmt::Display for AtomicBlock {
