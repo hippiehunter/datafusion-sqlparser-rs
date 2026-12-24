@@ -10183,8 +10183,9 @@ pub enum OracleCreateDefinition {
         /// `IF NOT EXISTS`: creating a user that exists does nothing.
         if_not_exists: bool,
         name: ObjectName,
-        /// The clauses as written. One of them is `IDENTIFIED BY`, each kind
-        /// occurs once, and `QUOTA` once for each tablespace.
+        /// The clauses as written. Each kind occurs once, and `QUOTA` once
+        /// for each tablespace. A user without `IDENTIFIED BY` has no
+        /// password to log in with.
         clauses: Vec<OracleUserClause>,
     },
 }

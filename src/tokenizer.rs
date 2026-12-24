@@ -1888,9 +1888,17 @@ impl<'a> Tokenizer<'a> {
                     chars.next(); // consume
                     match chars.peek() {
                         Some('>') => self.consume_for_binop(chars, "=>", Token::RArrow),
-                        Some('=') => {
+                        // Oracle has no operator `==`: it reads two `=`, the
+                        // second where an operand belongs.
+                        Some('=') if !self.dialect.is::<OracleDialect>() => {
                             chars.next(); // consume the second '='
-                            self.start_binop(chars, "==", Token::DoubleEq)
+                            if self.dialect.is::<PostgreSqlDialect>() {
+                                // PostgreSQL declares no operator `==`; a
+                                // user's may take the name.
+                                self.start_binop_opt(chars, "==", None)
+                            } else {
+                                self.start_binop(chars, "==", Token::DoubleEq)
+                            }
                         }
                         _ => self.start_binop(chars, "=", Token::Eq),
                     }
@@ -5222,6 +5230,8 @@ mod tests {
             ("2!3", vec![Token::ExclamationMark]),
             ("2!!3", vec![Token::DoubleExclamationMark]),
             ("2*/3", vec![custom("*/")]),
+            ("2==3", vec![custom("==")]),
+            ("2==-3", vec![custom("=="), Token::Minus]),
             ("2*-3", vec![Token::Mul, Token::Minus]),
             ("2/-3", vec![Token::Div, Token::Minus]),
             ("2+-3", vec![Token::Plus, Token::Minus]),

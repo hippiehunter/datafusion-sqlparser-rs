@@ -5669,16 +5669,18 @@ fn parse_fetch() {
 
 #[test]
 fn parse_custom_operator() {
-    let select = pg().verified_only_select("SELECT 2 === 2");
-    assert_eq!(
-        expr_from_projection(&select.projection[0]),
-        &Expr::BinaryOp {
-            op_token: AttachedToken::empty(),
-            left: Box::new(Expr::Value(number("2").with_empty_span())),
-            op: BinaryOperator::Custom("===".into()),
-            right: Box::new(Expr::Value(number("2").with_empty_span())),
-        }
-    );
+    for operator in ["==", "==="] {
+        let select = pg().verified_only_select(&format!("SELECT 2 {operator} 2"));
+        assert_eq!(
+            expr_from_projection(&select.projection[0]),
+            &Expr::BinaryOp {
+                op_token: AttachedToken::empty(),
+                left: Box::new(Expr::Value(number("2").with_empty_span())),
+                op: BinaryOperator::Custom(operator.into()),
+                right: Box::new(Expr::Value(number("2").with_empty_span())),
+            }
+        );
+    }
 
     // operator with a database and schema
     let sql = r#"SELECT * FROM events WHERE relname OPERATOR(database.pg_catalog.~) '^(table)$'"#;
@@ -9845,6 +9847,18 @@ fn parse_alter_default_privileges() {
         "ALTER DEFAULT PRIVILEGES REVOKE GRANT OPTION FOR EXECUTE ON FUNCTIONS FROM reader CASCADE",
     ] {
         pg().one_statement_parses_to(sql, sql);
+    }
+    for (sql, canonical) in [
+        (
+            "ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON ROUTINES TO reader",
+            "ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO reader",
+        ),
+        (
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA app REVOKE EXECUTE ON ROUTINES FROM reader",
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA app REVOKE EXECUTE ON FUNCTIONS FROM reader RESTRICT",
+        ),
+    ] {
+        pg().one_statement_parses_to(sql, canonical);
     }
 }
 

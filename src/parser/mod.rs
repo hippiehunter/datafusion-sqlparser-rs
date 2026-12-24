@@ -3717,12 +3717,6 @@ impl<'a> Parser<'a> {
                 let name = self.parse_object_name(false)?;
                 let clauses = self.parse_oracle_user_clauses()?;
                 self.expect_oracle_clauses_end()?;
-                if !clauses
-                    .iter()
-                    .any(|clause| matches!(clause, OracleUserClause::IdentifiedBy(_)))
-                {
-                    return self.expected("IDENTIFIED BY", self.peek_token());
-                }
                 OracleCreateDefinition::User {
                     if_not_exists,
                     name,
@@ -7359,6 +7353,15 @@ impl<'a> Parser<'a> {
                     Precedence::PgOther,
                     span,
                 )
+            }
+            // Oracle's SQL reports the operand it is missing at the token that
+            // stands in its place, whatever the token; a PL/SQL unit reports
+            // the symbol it encountered.
+            _ if self.dialect.is::<OracleDialect>() && !self.in_plsql_expression() => {
+                Err(self.settle_failure(
+                    oracle_rejection(OracleErrorCode::Ora(936), "missing expression", span.start),
+                    span.start,
+                ))
             }
             _ => self.expected_at("an expression", next_token_index),
         }
@@ -21156,13 +21159,15 @@ impl<'a> Parser<'a> {
                 Keyword::TABLES,
                 Keyword::SEQUENCES,
                 Keyword::FUNCTIONS,
+                Keyword::ROUTINES,
                 Keyword::PROCEDURES,
                 Keyword::TYPES,
                 Keyword::SCHEMAS,
             ])? {
                 Keyword::TABLES => DefaultPrivilegeObject::Tables,
                 Keyword::SEQUENCES => DefaultPrivilegeObject::Sequences,
-                Keyword::FUNCTIONS => DefaultPrivilegeObject::Functions,
+                // PostgreSQL reads ROUTINES here as another word for FUNCTIONS.
+                Keyword::FUNCTIONS | Keyword::ROUTINES => DefaultPrivilegeObject::Functions,
                 Keyword::PROCEDURES => DefaultPrivilegeObject::Procedures,
                 Keyword::TYPES => DefaultPrivilegeObject::Types,
                 Keyword::SCHEMAS => DefaultPrivilegeObject::Schemas,
@@ -34057,7 +34062,6 @@ fn is_infix_operator_name(token: &BorrowedToken<'_>) -> bool {
     matches!(
         token,
         BorrowedToken::StringConcat
-            | BorrowedToken::DoubleEq
             | BorrowedToken::Spaceship
             | BorrowedToken::Ampersand
             | BorrowedToken::Pipe

@@ -466,6 +466,8 @@ fn oracle_quantified_comparison_accepts_a_value_list() {
     }
     // An empty list is no list (Oracle: ORA-00936).
     assert!(Parser::parse_sql(&OracleDialect {}, "SELECT 1 FROM t WHERE v = ANY ()").is_err());
+    // `==` is two operators, the second without its operand (ORA-00936).
+    assert!(Parser::parse_sql(&OracleDialect {}, "SELECT 1 FROM t WHERE v == 1").is_err());
 }
 
 #[test]
@@ -6771,6 +6773,42 @@ fn oracle_empty_expression_lists_miss_an_expression() {
     assert_oracle_round_trip("SELECT 1 FROM dual WHERE 3 = ANY (1, 2) AND 3 IN (3)");
 }
 
+/// SQL that lacks an operand is ORA-00936 at the token in its place, whatever
+/// that token is, and past the text where the text ends first. A PL/SQL unit
+/// reports the symbol it encountered instead.
+#[test]
+fn oracle_sql_reports_the_operand_it_is_missing() {
+    for (sql, column) in [
+        ("SELECT 1 FROM dual WHERE 1 == 1", Some(29)),
+        ("SELECT 1 FROM dual WHERE 1 = < 1", Some(30)),
+        ("SELECT 1 + / 2 FROM dual", Some(12)),
+        ("SELECT 1 || || 2 FROM dual", Some(13)),
+        ("SELECT (1 + ) FROM dual", Some(13)),
+        ("SELECT 1 + , 2 FROM dual", Some(12)),
+        ("SELECT 1 FROM dual WHERE 1 = )", Some(30)),
+        ("SELECT 1 FROM dual WHERE = 1", Some(26)),
+        ("SELECT 1 FROM dual WHERE 1 = , 1", Some(30)),
+        ("SELECT 1 FROM dual WHERE 1 + = 2", Some(30)),
+        ("SELECT nvl(, 1) FROM dual", Some(12)),
+        ("SELECT nvl(1, ) FROM dual", Some(15)),
+        ("SELECT 1 FROM dual WHERE", None),
+        ("SELECT 1 FROM dual WHERE 1 =", None),
+    ] {
+        let error = Parser::parse_sql(&OracleDialect {}, sql)
+            .expect_err(sql)
+            .to_string();
+        let at = column.map_or_else(String::new, |column| format!(" at Line: 1, Column: {column}"));
+        assert!(
+            error.ends_with(&format!("ORA-00936: missing expression{at}")),
+            "{sql}: {error}"
+        );
+    }
+    let error = Parser::parse_sql(&OracleDialect {}, "BEGIN IF 1 == 1 THEN NULL; END IF; END;")
+        .expect_err("a unit has no operator ==")
+        .to_string();
+    assert!(!error.contains("ORA-00936"), "{error}");
+}
+
 /// Oracle 23ai drops and creates every kind of object `IF [NOT] EXISTS`,
 /// and refuses `OR REPLACE` with `IF NOT EXISTS`: ORA-11541.
 #[test]
@@ -8937,9 +8975,12 @@ fn oracle_user_clauses_come_in_any_order_and_once() {
             "{sql}"
         );
     }
+    assert_eq!(user_clauses("CREATE USER u"), []);
+    assert_eq!(
+        user_clauses("CREATE USER u ACCOUNT LOCK"),
+        [OracleUserClause::Account { locked: true }]
+    );
     for sql in [
-        "CREATE USER u",
-        "CREATE USER u ACCOUNT LOCK",
         "CREATE USER u IDENTIFIED BY p QUOTA UNLIMITED x ON users",
         "CREATE USER u IDENTIFIED BY p QUOTA 1 x ON users",
         "CREATE USER u IDENTIFIED BY p QUOTA 1.5M ON users",
