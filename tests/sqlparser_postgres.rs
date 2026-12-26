@@ -6925,6 +6925,36 @@ fn parse_select_group_by_grouping_sets() {
     );
 }
 
+/// An element that begins with a parenthesis is a list of columns only if
+/// nothing follows it: a sub-select and `(a + b) * 2` are expressions.
+#[test]
+fn parse_group_by_elements_that_begin_with_a_parenthesis() {
+    let element = |grouping: &str| {
+        let sql = format!("SELECT count(*) FROM t GROUP BY {grouping}");
+        let select = pg().verified_only_select(&sql);
+        let GroupByExpr::Expressions(mut exprs, _) = select.group_by else {
+            panic!("{sql}: {:?}", select.group_by);
+        };
+        match exprs.remove(0) {
+            Expr::Rollup(sets, _) | Expr::Cube(sets, _) | Expr::GroupingSets(sets, _) => sets,
+            other => panic!("{sql}: {other:?}"),
+        }
+    };
+    for keyword in ["ROLLUP", "CUBE"] {
+        let sets = element(&format!(
+            "{keyword} ((SELECT 1), (a + b) * 2, (a, b), c, ())"
+        ));
+        assert!(matches!(sets[0][..], [Expr::Subquery(..)]), "{sets:?}");
+        assert!(matches!(sets[1][..], [Expr::BinaryOp { .. }]), "{sets:?}");
+        assert_eq!(sets[2].len(), 2);
+        assert!(matches!(sets[3][..], [Expr::Identifier(_)]), "{sets:?}");
+        assert!(sets[4].is_empty());
+    }
+    let sets = element("GROUPING SETS (((SELECT 1)), (a, b), ())");
+    assert!(matches!(sets[0][..], [Expr::Subquery(..)]), "{sets:?}");
+    assert_eq!(sets.iter().map(Vec::len).collect::<Vec<_>>(), [1, 2, 0]);
+}
+
 #[test]
 fn parse_select_group_by_rollup() {
     let select = pg_and_generic().verified_only_select(

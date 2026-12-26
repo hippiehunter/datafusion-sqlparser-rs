@@ -30,7 +30,7 @@ use sqlparser::ast::{
     TableSampleKind, Value, XmlRootStandalone, XmlRootVersion,
 };
 use sqlparser::dialect::{OracleDialect, PostgreSqlDialect};
-use sqlparser::parser::ParserError;
+use sqlparser::parser::{Parser, ParserError};
 use sqlparser::test_utils::TestedDialects;
 
 fn pg() -> TestedDialects {
@@ -1024,7 +1024,9 @@ fn a_clause_inside_and_after_the_parentheses_is_refused() {
             30,
         ),
     ] {
-        let error = pg().parse_sql_statements(sql).unwrap_err();
+        // Read from the text: the tokens a dialect test hands over have no
+        // locations.
+        let error = Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap_err();
         let ParserError::GrammarRejection(rejection) = &error else {
             panic!("expected a refusal in PostgreSQL's words of {sql}, got {error:?}");
         };

@@ -8325,12 +8325,12 @@ impl<'a> Parser<'a> {
                 self.parse_grouping_sets_body(start)
             } else if self.parse_keyword(Keyword::CUBE) {
                 self.expect_token(&BorrowedToken::LParen)?;
-                let result = self.parse_comma_separated(|p| p.parse_tuple(true, true))?;
+                let result = self.parse_comma_separated(Parser::parse_grouping_element)?;
                 self.expect_token(&BorrowedToken::RParen)?;
                 Ok(Expr::Cube(result, self.extent_from(start)))
             } else if self.parse_keyword(Keyword::ROLLUP) {
                 self.expect_token(&BorrowedToken::LParen)?;
-                let result = self.parse_comma_separated(|p| p.parse_tuple(true, true))?;
+                let result = self.parse_comma_separated(Parser::parse_grouping_element)?;
                 self.expect_token(&BorrowedToken::RParen)?;
                 Ok(Expr::Rollup(result, self.extent_from(start)))
             } else if self.consume_tokens(&[BorrowedToken::LParen, BorrowedToken::RParen]) {
@@ -8347,38 +8347,20 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse a tuple with `(` and `)`.
-    /// If `lift_singleton` is true, then a singleton tuple is lifted to a tuple of length 1, otherwise it will fail.
-    /// If `allow_empty` is true, then an empty tuple is allowed.
-    fn parse_tuple(
-        &self,
-        lift_singleton: bool,
-        allow_empty: bool,
-    ) -> Result<Vec<Expr>, ParserError> {
-        if lift_singleton {
-            if self.consume_token(&BorrowedToken::LParen) {
-                let result = if allow_empty && self.consume_token(&BorrowedToken::RParen) {
-                    vec![]
-                } else {
-                    let result = self.parse_comma_separated(Parser::parse_expr)?;
-                    self.expect_token(&BorrowedToken::RParen)?;
-                    result
-                };
-                Ok(result)
-            } else {
-                Ok(vec![self.parse_expr()?])
-            }
-        } else {
-            self.expect_token(&BorrowedToken::LParen)?;
-            let result = if allow_empty && self.consume_token(&BorrowedToken::RParen) {
-                vec![]
-            } else {
-                let result = self.parse_comma_separated(Parser::parse_expr)?;
-                self.expect_token(&BorrowedToken::RParen)?;
-                result
-            };
-            Ok(result)
+    /// Parse an element of `ROLLUP`, `CUBE` or a trailing `GROUPING SETS`: an
+    /// expression, the expressions of a parenthesized list, or none, `()`.
+    /// What begins with a parenthesis is a list only if nothing follows it:
+    /// `(a + b) * 2` and `(SELECT 1)` are expressions.
+    fn parse_grouping_element(&self) -> Result<Vec<Expr>, ParserError> {
+        if self.consume_tokens(&[BorrowedToken::LParen, BorrowedToken::RParen]) {
+            return Ok(vec![]);
         }
+        let parenthesized = self.peek_token_ref().token == BorrowedToken::LParen;
+        Ok(match self.parse_expr()? {
+            Expr::Tuple(exprs, _) if parenthesized => exprs,
+            Expr::Nested(inner, _) if parenthesized => vec![Box::into_inner(inner)],
+            expr => vec![expr],
+        })
     }
 
     pub fn parse_case_expr(&self) -> Result<Expr, ParserError> {
@@ -23327,13 +23309,7 @@ impl<'a> Parser<'a> {
             let grouping_start = self.peek_token_ref().span;
             if self.parse_keywords(&[Keyword::GROUPING, Keyword::SETS]) {
                 self.expect_token(&BorrowedToken::LParen)?;
-                let result = self.parse_comma_separated(|p| {
-                    if p.peek_token_ref().token == BorrowedToken::LParen {
-                        p.parse_tuple(true, true)
-                    } else {
-                        Ok(vec![p.parse_expr()?])
-                    }
-                })?;
+                let result = self.parse_comma_separated(Parser::parse_grouping_element)?;
                 self.expect_token(&BorrowedToken::RParen)?;
                 modifiers.push(GroupByWithModifier::GroupingSets(Expr::GroupingSets(
                     result,
