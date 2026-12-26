@@ -29,7 +29,8 @@ use sqlparser::ast::{
     ReturningRowVersion, Select, SelectItem, SetExpr, Statement, Subscript, TableFactor,
     TableSampleKind, Value, XmlRootStandalone, XmlRootVersion,
 };
-use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::dialect::{OracleDialect, PostgreSqlDialect};
+use sqlparser::parser::ParserError;
 use sqlparser::test_utils::TestedDialects;
 
 fn pg() -> TestedDialects {
@@ -909,11 +910,132 @@ fn parse_merge_joined_source() {
     }
 }
 
+#[test]
+fn parse_merge_insert_column_targets_with_indirection() {
+    // https://www.postgresql.org/docs/current/sql-merge.html
+    let stmt = pg().verified_stmt(
+        "MERGE INTO t USING s ON t.id = s.id \
+         WHEN NOT MATCHED THEN INSERT (id, f2[1], f2[2:3], f3.if1) OVERRIDING SYSTEM VALUE \
+         VALUES (s.id, 1, ARRAY[2, 3], DEFAULT)",
+    );
+    let MergeAction::Insert(insert) = merge_action(&stmt) else {
+        panic!("expected a MERGE INSERT, got {stmt:?}");
+    };
+    let columns: Vec<&str> = insert.columns.iter().map(|c| c.value.as_str()).collect();
+    assert_eq!(columns, ["id", "f2", "f2", "f3"]);
+    let targets = insert.column_targets.as_ref().expect("column targets");
+    assert!(targets[0].indirection.is_empty());
+    assert!(matches!(
+        targets[2].indirection[..],
+        [AccessExpr::Subscript(Subscript::Slice { .. })]
+    ));
+    assert!(matches!(targets[3].indirection[..], [AccessExpr::Dot(_)]));
+
+    let stmt = pg().verified_stmt(
+        "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, a) VALUES (1, 2)",
+    );
+    assert!(matches!(
+        merge_action(&stmt),
+        MergeAction::Insert(insert) if insert.column_targets.is_none()
+    ));
+}
+
 fn merge_action(stmt: &Statement) -> MergeAction {
     match stmt {
         Statement::Merge { clauses, .. } => clauses[0].action.clone(),
         other => panic!("expected a MERGE, got {other:?}"),
     }
+}
+
+/// The clauses written after a parenthesized query are that query's own, as
+/// PostgreSQL's grammar joins them, whatever the parentheses hold.
+#[test]
+fn clauses_after_a_parenthesized_query_join_it() {
+    for (sql, joined) in [
+        (
+            "(SELECT a FROM t LIMIT 1) ORDER BY a",
+            "SELECT a FROM t ORDER BY a LIMIT 1",
+        ),
+        (
+            "((SELECT a FROM t OFFSET 1)) ORDER BY a LIMIT 2",
+            "SELECT a FROM t ORDER BY a LIMIT 2 OFFSET 1",
+        ),
+        (
+            "(SELECT a FROM t ORDER BY a) FETCH FIRST 1 ROWS WITH TIES",
+            "SELECT a FROM t ORDER BY a FETCH FIRST 1 ROWS WITH TIES",
+        ),
+        (
+            "(SELECT a FROM t FOR UPDATE) ORDER BY a FOR SHARE",
+            "SELECT a FROM t ORDER BY a FOR UPDATE FOR SHARE",
+        ),
+        (
+            "(SELECT a FROM t UNION SELECT b FROM t LIMIT 1) ORDER BY a",
+            "SELECT a FROM t UNION SELECT b FROM t ORDER BY a LIMIT 1",
+        ),
+        ("(VALUES (2), (1) LIMIT 1) ORDER BY 1", "VALUES (2), (1) ORDER BY 1 LIMIT 1"),
+        (
+            "WITH q AS (SELECT 1) (SELECT a FROM t LIMIT 1) ORDER BY a",
+            "WITH q AS (SELECT 1) SELECT a FROM t ORDER BY a LIMIT 1",
+        ),
+        (
+            "SELECT * FROM ((SELECT a FROM t LIMIT 1) ORDER BY a) AS q",
+            "SELECT * FROM (SELECT a FROM t ORDER BY a LIMIT 1) AS q",
+        ),
+    ] {
+        pg().one_statement_parses_to(sql, joined);
+    }
+    // One operand of a set operation keeps its own clauses.
+    pg().verified_stmt("(SELECT a FROM t LIMIT 1) UNION SELECT b FROM t ORDER BY 1");
+    pg().verified_stmt("WITH q AS (SELECT 1) (SELECT a FROM t LIMIT 1)");
+    pg().verified_stmt("(SELECT a FROM t LIMIT 1)");
+}
+
+#[test]
+fn a_clause_inside_and_after_the_parentheses_is_refused() {
+    for (sql, message, column) in [
+        (
+            "(SELECT a FROM t ORDER BY a) ORDER BY b",
+            "multiple ORDER BY clauses not allowed",
+            39,
+        ),
+        (
+            "(SELECT a FROM t OFFSET 1) OFFSET 2",
+            "multiple OFFSET clauses not allowed",
+            35,
+        ),
+        (
+            "((SELECT a FROM t LIMIT 1)) LIMIT 2",
+            "multiple LIMIT clauses not allowed",
+            35,
+        ),
+        (
+            "(SELECT a FROM t LIMIT 1) FETCH FIRST 2 ROWS ONLY",
+            "multiple LIMIT clauses not allowed",
+            39,
+        ),
+        (
+            "WITH q AS (SELECT 1) (WITH r AS (SELECT 2) SELECT a FROM r)",
+            "multiple WITH clauses not allowed",
+            1,
+        ),
+        (
+            "(SELECT a FROM t FETCH FIRST 1 ROWS WITH TIES) ORDER BY a",
+            "WITH TIES cannot be specified without ORDER BY clause",
+            30,
+        ),
+    ] {
+        let error = pg().parse_sql_statements(sql).unwrap_err();
+        let ParserError::GrammarRejection(rejection) = &error else {
+            panic!("expected a refusal in PostgreSQL's words of {sql}, got {error:?}");
+        };
+        assert_eq!(rejection.message, message, "{sql}");
+        assert_eq!(rejection.location.column, column, "{sql}");
+    }
+    // Oracle's grammar nests the queries: the inner clauses apply first.
+    let oracle = TestedDialects::new(vec![std::boxed::Box::new(OracleDialect {})]);
+    oracle
+        .parse_sql_statements("(SELECT a FROM t ORDER BY a) ORDER BY b")
+        .unwrap();
 }
 
 /// The first projected string literal of `sql`, which is not required to

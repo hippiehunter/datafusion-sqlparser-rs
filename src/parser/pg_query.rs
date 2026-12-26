@@ -15,18 +15,19 @@
 #[cfg(not(feature = "std"))]
 use alloc::{string::ToString, vec, vec::Vec};
 
-use super::{Parser, ParserError};
+use super::{query_is_its_body, Parser, ParserError};
 use crate::arena::AstBox as Box;
 use crate::{
     ast::{
         helpers::attached_token::AttachedToken, AccessExpr, BinaryOperator, ColumnTarget,
         ConflictIndexElement, ConflictInference, ConflictTarget, DataType, Expr, Function,
-        FunctionArgumentList, FunctionArguments, Ident, ObjectName, ObjectNamePart, OrderByOptions,
-        OverridingKind, ReturningRowAlias, ReturningRowVersion, TableFactor, TableFunctionArgs,
+        FunctionArgumentList, FunctionArguments, Ident, LimitClause, ObjectName, ObjectNamePart,
+        OrderByOptions, OverridingKind, Query, ReturningRowAlias, ReturningRowVersion, SetExpr,
+        Spanned, TableFactor, TableFunctionArgs,
         TableFunctionColumnDef, TableFunctionItem, TrimWhereField, XmlRootStandalone,
         XmlRootVersion,
     },
-    dialect::is_oracle_reserved_qualifier,
+    dialect::{is_oracle_reserved_qualifier, OracleNamePosition},
     keywords::{get_keyword, Keyword, POSTGRES_RESERVED_KEYWORDS},
     tokenizer::{BorrowedToken, Span},
 };
@@ -331,19 +332,22 @@ impl Parser<'_> {
         }
     }
 
-    /// Parse the parenthesized `INSERT` column target list, returning the base
-    /// column names alongside the full targets when any of them writes into a
-    /// field or subscript of its column.
+    /// Parse the parenthesized `INSERT` column target list of a statement or
+    /// of a `MERGE` action, returning the base column names alongside the full
+    /// targets when any of them writes into a field or subscript of its
+    /// column. The column a target names, qualified or not, is no Oracle
+    /// reserved word; `first` is where Oracle's refusal places the first.
     pub(super) fn parse_insert_column_list(
         &self,
         optional: super::IsOptional,
         allow_empty: bool,
+        first: OracleNamePosition,
     ) -> Result<(Vec<Ident>, Option<Vec<ColumnTarget>>), ParserError> {
         let targets =
             self.parse_parenthesized_column_list_inner(optional, allow_empty, |parser| {
                 parser.parse_column_target()
             })?;
-        let columns = targets
+        let columns: Vec<Ident> = targets
             .iter()
             .filter_map(|target| {
                 target
@@ -354,6 +358,22 @@ impl Parser<'_> {
                     .cloned()
             })
             .collect();
+        for (index, (column, target)) in columns.iter().zip(&targets).enumerate() {
+            // A schema qualifier this dialect admits (`public.t.c`).
+            if !target.indirection.is_empty()
+                && !is_oracle_reserved_qualifier(&column.value, column.quote_style)
+            {
+                continue;
+            }
+            self.refuse_oracle_reserved_name(
+                column,
+                if index == 0 {
+                    first
+                } else {
+                    OracleNamePosition::Column
+                },
+            )?;
+        }
         let has_indirection = targets.iter().any(|target| !target.indirection.is_empty());
         Ok((columns, has_indirection.then_some(targets)))
     }
@@ -620,6 +640,145 @@ impl Parser<'_> {
         self.expect_token(&BorrowedToken::RParen)?;
         Ok(items)
     }
+}
+
+/// `query`, with the clauses written around a parenthesized query that is its
+/// whole body joined to that query, as PostgreSQL's grammar joins them:
+/// `(SELECT a FROM t LIMIT 1) ORDER BY a` is `SELECT a FROM t ORDER BY a LIMIT
+/// 1`. A clause written both inside the parentheses and outside is refused,
+/// except a row lock: those add up.
+pub(super) fn join_parenthesized_query(query: Query) -> Result<Query, ParserError> {
+    let adds_clauses = query.order_by.is_some()
+        || query.limit_clause.is_some()
+        || query.fetch.is_some()
+        || !query.locks.is_empty();
+    // A WITH clause alone reads the same before the parentheses.
+    if !adds_clauses && query.with.is_none() {
+        return Ok(query);
+    }
+    let SetExpr::Query(parenthesized) = query.body.as_ref() else {
+        return Ok(query);
+    };
+    let mut inner = parenthesized.as_ref();
+    while let (true, SetExpr::Query(nested)) = (query_is_its_body(inner), inner.body.as_ref()) {
+        inner = nested;
+    }
+    let (limit, offset) = written_limit(&query);
+    let (inner_limit, inner_offset) = written_limit(inner);
+    let unordered_ties =
+        inner.order_by.is_none() && inner.fetch.as_ref().is_some_and(|fetch| fetch.with_ties);
+    let refusal = if adds_clauses && unordered_ties {
+        Some((
+            "WITH TIES cannot be specified without ORDER BY clause",
+            inner_limit.unwrap_or(Span::empty()),
+        ))
+    } else if let (Some(order_by), Some(_)) = (&query.order_by, &inner.order_by) {
+        Some(("multiple ORDER BY clauses not allowed", order_by.span()))
+    } else if let (Some(offset), Some(_)) = (offset, inner_offset) {
+        Some(("multiple OFFSET clauses not allowed", offset))
+    } else if let (Some(limit), Some(_)) = (limit, inner_limit) {
+        Some(("multiple LIMIT clauses not allowed", limit))
+    } else if let (Some(with), Some(_)) = (&query.with, &inner.with) {
+        Some(("multiple WITH clauses not allowed", with.span()))
+    } else {
+        None
+    };
+    if let Some((message, span)) = refusal {
+        return Err(Parser::postgres_rejection(message, span.start));
+    }
+    if !adds_clauses {
+        return Ok(query);
+    }
+    let Query {
+        with,
+        mut body,
+        order_by,
+        limit_clause,
+        fetch,
+        locks,
+        for_clause,
+    } = query;
+    loop {
+        match Box::into_inner(body) {
+            SetExpr::Query(nested) if query_is_its_body(&nested) => {
+                body = Box::into_inner(nested).body;
+            }
+            SetExpr::Query(nested) => {
+                let nested = Box::into_inner(nested);
+                let mut joined_locks = nested.locks;
+                joined_locks.extend(locks);
+                return Ok(Query {
+                    with: with.or(nested.with),
+                    body: nested.body,
+                    order_by: order_by.or(nested.order_by),
+                    limit_clause: joined_limit(limit_clause, nested.limit_clause),
+                    fetch: fetch.or(nested.fetch),
+                    locks: joined_locks,
+                    for_clause: for_clause.or(nested.for_clause),
+                });
+            }
+            block => {
+                return Ok(Query {
+                    with,
+                    body: Box::new(block),
+                    order_by,
+                    limit_clause,
+                    fetch,
+                    locks,
+                    for_clause,
+                });
+            }
+        }
+    }
+}
+
+/// Where `query` writes a row count, by LIMIT or FETCH, and where an OFFSET.
+fn written_limit(query: &Query) -> (Option<Span>, Option<Span>) {
+    let (limit, offset) = match query.limit_clause.as_deref() {
+        Some(LimitClause::LimitOffset { limit, offset, .. }) => (
+            limit.as_ref().map(Spanned::span),
+            offset.as_ref().map(Spanned::span),
+        ),
+        Some(LimitClause::OffsetCommaLimit { offset, limit }) => {
+            (Some(limit.span()), Some(offset.span()))
+        }
+        None => (None, None),
+    };
+    (
+        limit.or_else(|| query.fetch.as_deref().map(Spanned::span)),
+        offset,
+    )
+}
+
+/// The LIMIT and OFFSET of two clauses that do not write the same one twice.
+fn joined_limit(
+    outer: Option<Box<LimitClause>>,
+    inner: Option<Box<LimitClause>>,
+) -> Option<Box<LimitClause>> {
+    let (outer, inner) = match (outer, inner) {
+        (Some(outer), Some(inner)) => (Box::into_inner(outer), Box::into_inner(inner)),
+        (outer, inner) => return outer.or(inner),
+    };
+    Some(Box::new(match (outer, inner) {
+        (
+            LimitClause::LimitOffset {
+                limit,
+                offset,
+                limit_by,
+            },
+            LimitClause::LimitOffset {
+                limit: inner_limit,
+                offset: inner_offset,
+                ..
+            },
+        ) => LimitClause::LimitOffset {
+            limit: limit.or(inner_limit),
+            offset: offset.or(inner_offset),
+            limit_by,
+        },
+        // `LIMIT offset, limit` writes both.
+        (outer, _) => outer,
+    }))
 }
 
 /// Rebuild the function call expression of a PostgreSQL table function from the

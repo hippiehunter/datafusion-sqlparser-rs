@@ -1357,6 +1357,7 @@ fn create_typed_table_with_element_list() {
     verified("CREATE TABLE persons OF person_type");
     verified("CREATE UNLOGGED TABLE persons OF person_type (a WITH OPTIONS NOT NULL) PARTITION BY RANGE (a)");
     verified("CREATE TABLE persons OF person_type (PRIMARY KEY (id)) WITH (fillfactor = 70) ON COMMIT DROP TABLESPACE fast");
+    verified("CREATE TABLE persons OF person_type PARTITION BY LIST (id) USING heap WITH (fillfactor = 70)");
 }
 
 // =============================================================================

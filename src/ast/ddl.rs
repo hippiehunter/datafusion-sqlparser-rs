@@ -4954,6 +4954,8 @@ pub struct CreateTypedTable {
     pub elements: Vec<TypedTableElement>,
     /// `PARTITION BY ...`
     pub partition_by: Option<PartitionByClause>,
+    /// `USING <method>`, the table access method
+    pub access_method: Option<Ident>,
     /// `WITH (<storage parameter>, ...)`
     pub with_options: Vec<SqlOption>,
     /// `ON COMMIT ...`
@@ -5144,6 +5146,9 @@ impl fmt::Display for CreateTypedTable {
         }
         if let Some(partition_by) = &self.partition_by {
             write!(f, " {partition_by}")?;
+        }
+        if let Some(access_method) = &self.access_method {
+            write!(f, " USING {access_method}")?;
         }
         if !self.with_options.is_empty() {
             write!(f, " WITH ({})", display_comma_separated(&self.with_options))?;

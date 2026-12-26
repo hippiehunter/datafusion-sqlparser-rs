@@ -17868,6 +17868,12 @@ pub struct MergeInsertExpr {
     /// INSERT (product, quantity) ROW
     /// ```
     pub columns: Vec<Ident>,
+    /// PostgreSQL column targets that select into a field or subscript of the
+    /// column, e.g. `INSERT (a[1], c.f) VALUES (1, 2)`. Set only when at least
+    /// one target carries an indirection; [`MergeInsertExpr::columns`] then
+    /// holds the base column names.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub column_targets: Option<Vec<ColumnTarget>>,
     /// `OVERRIDING { SYSTEM | USER } VALUE`
     #[cfg_attr(feature = "serde", serde(default))]
     pub overriding: Option<OverridingKind>,
@@ -17879,8 +17885,12 @@ pub struct MergeInsertExpr {
 
 impl Display for MergeInsertExpr {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        if !self.columns.is_empty() {
-            write!(f, "({}) ", display_comma_separated(self.columns.as_slice()))?;
+        match &self.column_targets {
+            Some(targets) => write!(f, "({}) ", display_comma_separated(targets))?,
+            None if !self.columns.is_empty() => {
+                write!(f, "({}) ", display_comma_separated(self.columns.as_slice()))?;
+            }
+            None => {}
         }
         if let Some(overriding) = &self.overriding {
             write!(f, "{overriding} ")?;

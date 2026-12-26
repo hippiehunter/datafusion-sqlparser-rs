@@ -71,7 +71,7 @@ mod table_ddl;
 
 pub use nesting::{Nesting, NestingCheck, ParseStop};
 
-use pg_query::table_function_call;
+use pg_query::{join_parenthesized_query, table_function_call};
 use role_options::RoleStatement;
 
 fn box_into_inner<T>(value: Box<T>) -> T {
@@ -125,13 +125,18 @@ enum QuantifiedOperand {
 /// Whether a parenthesized query is a set operation the parentheses only
 /// group: it has no clause of its own that the parentheses would scope.
 fn query_only_groups_set_operation(query: &Query) -> bool {
+    query_is_its_body(query) && matches!(query.body.as_ref(), SetExpr::SetOperation { .. })
+}
+
+/// Whether `query` writes nothing beside its body: no `WITH` before it, and no
+/// clause after it.
+fn query_is_its_body(query: &Query) -> bool {
     query.with.is_none()
         && query.order_by.is_none()
         && query.limit_clause.is_none()
         && query.fetch.is_none()
         && query.locks.is_empty()
         && query.for_clause.is_none()
-        && matches!(query.body.as_ref(), SetExpr::SetOperation { .. })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17891,6 +17896,11 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
+            let access_method = if self.parse_keyword(Keyword::USING) {
+                Some(self.parse_identifier()?)
+            } else {
+                None
+            };
             let with_options = self.parse_options(Keyword::WITH)?;
             let on_commit = if self.parse_keywords(&[Keyword::ON, Keyword::COMMIT]) {
                 Some(self.parse_create_table_on_commit()?)
@@ -17908,6 +17918,7 @@ impl<'a> Parser<'a> {
                 of_type,
                 elements,
                 partition_by,
+                access_method,
                 with_options,
                 on_commit,
                 tablespace,
@@ -24571,6 +24582,11 @@ impl<'a> Parser<'a> {
             locks,
             for_clause,
         };
+        let query = if self.dialect.is::<PostgreSqlDialect>() {
+            join_parenthesized_query(query)?
+        } else {
+            query
+        };
         Ok((query.into(), pl_into))
     }
 
@@ -29091,28 +29107,13 @@ impl<'a> Parser<'a> {
             (vec![], None, vec![], None, vec![], None)
         } else {
             let (columns, partitioned, after_columns) = if !self.peek_subquery_start() {
-                let (columns, targets) = self.parse_insert_column_list(Optional, is_mysql)?;
-                // The column a target names, qualified or not, is no Oracle
-                // reserved word: ORA-00928 for the first, which Oracle reads
-                // as the start of a subquery, ORA-03050 after it.
-                for (index, column) in columns.iter().enumerate() {
-                    // A schema qualifier this dialect admits (`public.t.c`).
-                    let qualifier = targets
-                        .as_ref()
-                        .is_some_and(|targets| !targets[index].indirection.is_empty());
-                    if qualifier && !is_oracle_reserved_qualifier(&column.value, column.quote_style)
-                    {
-                        continue;
-                    }
-                    self.refuse_oracle_reserved_name(
-                        column,
-                        if index == 0 {
-                            OracleNamePosition::InsertColumn
-                        } else {
-                            OracleNamePosition::Column
-                        },
-                    )?;
-                }
+                // ORA-00928 for the first column, which Oracle reads as the
+                // start of a subquery, ORA-03050 after it.
+                let (columns, targets) = self.parse_insert_column_list(
+                    Optional,
+                    is_mysql,
+                    OracleNamePosition::InsertColumn,
+                )?;
                 column_targets = targets;
 
                 let partitioned = self.parse_insert_partition()?;
@@ -31817,18 +31818,12 @@ impl<'a> Parser<'a> {
                     }
                     let is_mysql = dialect_of!(self is MySqlDialect);
 
-                    let columns = self.parse_parenthesized_column_list(Optional, is_mysql)?;
                     // ORA-00947 for the first column, ORA-03050 after it.
-                    for (index, column) in columns.iter().enumerate() {
-                        self.refuse_oracle_reserved_name(
-                            column,
-                            if index == 0 {
-                                OracleNamePosition::MergeInsertColumn
-                            } else {
-                                OracleNamePosition::Column
-                            },
-                        )?;
-                    }
+                    let (columns, column_targets) = self.parse_insert_column_list(
+                        Optional,
+                        is_mysql,
+                        OracleNamePosition::MergeInsertColumn,
+                    )?;
                     let overriding = self.parse_overriding_kind()?;
                     let kind = if self.parse_keywords(&[Keyword::DEFAULT, Keyword::VALUES]) {
                         MergeInsertKind::DefaultValues
@@ -31845,6 +31840,7 @@ impl<'a> Parser<'a> {
                     };
                     MergeAction::Insert(MergeInsertExpr {
                         columns,
+                        column_targets,
                         overriding,
                         kind,
                         where_clause,
