@@ -3878,11 +3878,13 @@ pub struct ForStatement {
     pub token: AttachedToken,
     /// Optional label before the FOR keyword
     pub label: Option<Ident>,
-    /// The loop variable name
-    pub loop_name: Ident,
+    /// The loop variable name. A PL/pgSQL loop also takes a qualified one, a
+    /// field of a record (`FOR rec.f IN query LOOP`) or a variable of a
+    /// labeled block.
+    pub loop_name: ObjectName,
     /// Additional loop variables for the PL/pgSQL scalar target list
-    /// `FOR a, b, c IN query LOOP`
-    pub additional_loop_names: Vec<Ident>,
+    /// `FOR a, rec.f, c IN query LOOP`
+    pub additional_loop_names: Vec<ObjectName>,
     /// The iteration variant
     pub variant: ForLoopVariant,
     /// The body of the loop (statements to execute for each iteration)
@@ -4048,11 +4050,12 @@ pub struct ForeachStatement {
     pub token: AttachedToken,
     /// Optional label before the FOREACH keyword
     pub label: Option<Ident>,
-    /// The loop variable name
-    pub loop_name: Ident,
+    /// The loop variable name, qualified for a field of a record
+    /// (`FOREACH rec.f IN ARRAY ...`) or a variable of a labeled block
+    pub loop_name: ObjectName,
     /// Additional scalar targets used when an array element is composite:
-    /// `FOREACH x, y IN ARRAY composite_array`.
-    pub additional_loop_names: Vec<Ident>,
+    /// `FOREACH x, rec.f IN ARRAY composite_array`.
+    pub additional_loop_names: Vec<ObjectName>,
     /// Optional SLICE number for multidimensional arrays
     pub slice: Option<u32>,
     /// The array expression to iterate over

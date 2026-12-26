@@ -190,10 +190,8 @@ impl Parser<'_> {
     /// them; a bind (`:b`) is a target too.
     pub(super) fn parse_pl_into_target(&self) -> Result<Expr, ParserError> {
         if self.features.supports_plpgsql {
-            let mut parts = vec![self.parse_identifier()?];
-            while self.consume_token(&BorrowedToken::Period) {
-                parts.push(self.parse_identifier()?);
-            }
+            let name = self.parse_identifier()?;
+            let mut parts = self.parse_plpgsql_variable_parts(name)?;
             return Ok(if parts.len() == 1 {
                 Expr::Identifier(parts.remove(0))
             } else {
@@ -208,6 +206,16 @@ impl Parser<'_> {
         } else {
             self.expected("a variable", start)
         }
+    }
+
+    /// The parts of the name of a PL/pgSQL variable that begins with `name`:
+    /// the name alone, or one that `.` qualifies (`rec.field`, `label.var`).
+    fn parse_plpgsql_variable_parts(&self, name: Ident) -> Result<Vec<Ident>, ParserError> {
+        let mut parts = vec![name];
+        while self.consume_token(&BorrowedToken::Period) {
+            parts.push(self.parse_identifier()?);
+        }
+        Ok(parts)
     }
 
     /// Parse a statement introduced by a PL/pgSQL `<<label>>`.
@@ -430,13 +438,24 @@ impl Parser<'_> {
         Ok(query)
     }
 
-    /// Parse the second and later scalar targets of `FOR a, b, c IN query LOOP`.
+    /// Parse the rest of the loop variable that begins with `name`. PL/pgSQL
+    /// takes the names a procedural `INTO` does: `FOR rec.field IN query LOOP`.
+    pub(super) fn parse_loop_variable(&self, name: Ident) -> Result<ObjectName, ParserError> {
+        Ok(ObjectName::from(if self.features.supports_plpgsql {
+            self.parse_plpgsql_variable_parts(name)?
+        } else {
+            vec![name]
+        }))
+    }
+
+    /// Parse the second and later scalar targets of `FOR a, rec.b, c IN query LOOP`.
     ///
     /// <https://www.postgresql.org/docs/current/plpgsql-control-structures.html#PLPGSQL-RECORDS-ITERATING>
-    pub(super) fn parse_plpgsql_for_targets(&self) -> Result<Vec<Ident>, ParserError> {
+    pub(super) fn parse_plpgsql_for_targets(&self) -> Result<Vec<ObjectName>, ParserError> {
         let mut targets = vec![];
         while self.consume_token(&BorrowedToken::Comma) {
-            targets.push(self.parse_identifier()?);
+            let name = self.parse_identifier()?;
+            targets.push(self.parse_loop_variable(name)?);
         }
         Ok(targets)
     }

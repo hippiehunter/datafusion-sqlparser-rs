@@ -5036,7 +5036,8 @@ impl<'a> Parser<'a> {
         // Parse loop_name (the variable that will hold the row/value)
         let loop_name = self.parse_identifier()?;
         self.refuse_plsql_reserved_name(&loop_name, true)?;
-        // PL/pgSQL allows a list of scalar targets: FOR a, b, c IN query LOOP
+        let loop_name = self.parse_loop_variable(loop_name)?;
+        // PL/pgSQL allows a list of scalar targets: FOR a, rec.b, c IN query LOOP
         let additional_loop_names = self.parse_plpgsql_for_targets()?;
 
         // Determine which variant based on AS or IN keyword
@@ -5073,8 +5074,7 @@ impl<'a> Parser<'a> {
                     None
                 };
                 ForLoopVariant::DynamicQuery { query_expr, using }
-            } else if !additional_loop_names.is_empty()
-                || self.peek_keyword(Keyword::SELECT)
+            } else if self.peek_keyword(Keyword::SELECT)
                 || self.peek_keyword(Keyword::WITH)
                 || self.peek_keyword(Keyword::TABLE)
                 || self.peek_keyword(Keyword::VALUES)
@@ -5237,8 +5237,9 @@ impl<'a> Parser<'a> {
 
         // Parse loop variable name
         let loop_name = self.parse_identifier()?;
+        let loop_name = self.parse_loop_variable(loop_name)?;
         // PostgreSQL permits a scalar target list when the array element is
-        // composite: FOREACH x, y IN ARRAY values.
+        // composite: FOREACH x, rec.y IN ARRAY values.
         let additional_loop_names = self.parse_plpgsql_for_targets()?;
 
         // Check for optional SLICE number

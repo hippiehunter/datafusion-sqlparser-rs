@@ -715,7 +715,7 @@ mod for_statements {
         );
         match stmt {
             Statement::For(for_stmt) => {
-                assert_eq!(for_stmt.loop_name.value, "r");
+                assert_eq!(for_stmt.loop_name.to_string(), "r");
                 match &for_stmt.variant {
                     ForLoopVariant::Query { cursor_name, .. } => {
                         assert!(cursor_name.is_none());
@@ -737,7 +737,7 @@ mod for_statements {
         );
         match stmt {
             Statement::For(for_stmt) => {
-                assert_eq!(for_stmt.loop_name.value, "row");
+                assert_eq!(for_stmt.loop_name.to_string(), "row");
                 match &for_stmt.variant {
                     ForLoopVariant::Query { cursor_name, .. } => {
                         assert_eq!(cursor_name.as_ref().unwrap().value, "cur");
@@ -759,7 +759,7 @@ mod for_statements {
         match stmt {
             Statement::For(for_stmt) => {
                 assert_eq!(for_stmt.label.as_ref().unwrap().value, "my_for");
-                assert_eq!(for_stmt.loop_name.value, "r");
+                assert_eq!(for_stmt.loop_name.to_string(), "r");
                 assert!(for_stmt.end_label.is_none());
             }
             _ => panic!("Expected For statement, got {:?}", stmt),
@@ -787,7 +787,7 @@ mod for_statements {
         match stmt {
             Statement::For(for_stmt) => {
                 assert_eq!(for_stmt.label.as_ref().unwrap().value, "my_for");
-                assert_eq!(for_stmt.loop_name.value, "row");
+                assert_eq!(for_stmt.loop_name.to_string(), "row");
                 match &for_stmt.variant {
                     ForLoopVariant::Query { cursor_name, .. } => {
                         assert_eq!(cursor_name.as_ref().unwrap().value, "cur");

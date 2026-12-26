@@ -862,16 +862,80 @@ fn test_for_over_scalar_target_list() {
     );
     match &block.statements[0] {
         Statement::For(statement) => {
-            assert_eq!(statement.loop_name.value, "a");
+            assert_eq!(statement.loop_name.to_string(), "a");
             let names: Vec<_> = statement
                 .additional_loop_names
                 .iter()
-                .map(|name| name.value.as_str())
+                .map(|name| name.to_string())
                 .collect();
             assert_eq!(names, vec!["b", "c"]);
             assert!(matches!(statement.variant, ForLoopVariant::InQuery(_)));
         }
         other => panic!("expected a FOR loop, got {other:?}"),
+    }
+}
+
+/// A loop variable is named as the target of an `INTO` is: a field of a
+/// record or a variable of a labeled block by its qualified name, alone or in
+/// the list, in every form of the loop. `FOR NEW.id IN 1..3` declares a
+/// variable of its own under that name (PostgreSQL 18).
+#[test]
+fn test_for_over_qualified_targets() {
+    for (names, source, targets) in [
+        ("NEW.id", "SELECT 40", vec!["new.id"]),
+        ("r.f", "EXECUTE 'SELECT 1'", vec!["r.f"]),
+        (
+            "blk.r.f",
+            "INSERT INTO t VALUES (1) RETURNING id",
+            vec!["blk.r.f"],
+        ),
+        ("a, r.f", "SELECT 1, 2", vec!["a", "r.f"]),
+        ("\"R\".f, a", "VALUES (1, 2)", vec!["\"R\".f", "a"]),
+        ("NEW.id", "1..3", vec!["new.id"]),
+        ("NEW.id", "REVERSE 3..1 BY 2", vec!["new.id"]),
+        ("r.f", "c", vec!["r.f"]),
+        ("a, r.f", "1..3", vec!["a", "r.f"]),
+        ("a, r.f", "c", vec!["a", "r.f"]),
+    ] {
+        let sql = format!(
+            "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql \
+             AS $$ BEGIN FOR {names} IN {source} LOOP NULL; END LOOP; END $$"
+        );
+        let block = function_block(&sql);
+        let Statement::For(statement) = &block.statements[0] else {
+            panic!("expected a FOR loop, got {:?}", block.statements[0]);
+        };
+        let read: Vec<_> = std::iter::once(&statement.loop_name)
+            .chain(&statement.additional_loop_names)
+            .map(|name| name.to_string())
+            .collect();
+        assert_eq!(read, targets, "{sql}");
+        assert!(
+            match source.split(' ').next() {
+                Some("1..3" | "REVERSE") =>
+                    matches!(statement.variant, ForLoopVariant::IntegerRange { .. }),
+                Some("c") => matches!(statement.variant, ForLoopVariant::CursorVariable { .. }),
+                Some("EXECUTE") => matches!(statement.variant, ForLoopVariant::DynamicQuery { .. }),
+                Some("INSERT") =>
+                    matches!(statement.variant, ForLoopVariant::StatementQuery { .. }),
+                _ => matches!(statement.variant, ForLoopVariant::InQuery(_)),
+            },
+            "{sql}"
+        );
+    }
+    // An element of an array is no loop variable.
+    for name in ["r[1]", "r[1].f"] {
+        assert!(
+            Parser::parse_sql(
+                &PostgreSqlDialect {},
+                &format!(
+                    "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql \
+                     AS $$ BEGIN FOR {name} IN SELECT 1 LOOP NULL; END LOOP; END $$"
+                ),
+            )
+            .is_err(),
+            "{name}"
+        );
     }
 }
 
@@ -1028,7 +1092,7 @@ fn test_foreach_over_array() {
     );
     match &block.statements[0] {
         Statement::Foreach(statement) => {
-            assert_eq!(statement.loop_name.value, "x");
+            assert_eq!(statement.loop_name.to_string(), "x");
             assert!(statement.slice.is_none());
         }
         other => panic!("expected FOREACH, got {other:?}"),
@@ -1043,12 +1107,30 @@ fn test_foreach_composite_element_target_list() {
     );
     match &block.statements[0] {
         Statement::Foreach(statement) => {
-            assert_eq!(statement.loop_name.value, "x");
+            assert_eq!(statement.loop_name.to_string(), "x");
             assert_eq!(statement.additional_loop_names.len(), 1);
-            assert_eq!(statement.additional_loop_names[0].value, "y");
+            assert_eq!(statement.additional_loop_names[0].to_string(), "y");
         }
         other => panic!("expected FOREACH, got {other:?}"),
     }
+}
+
+#[test]
+fn test_foreach_qualified_targets() {
+    let sql = "CREATE FUNCTION f(a pair_type[]) RETURNS void LANGUAGE plpgsql \
+         AS $$ DECLARE r pair_type; y INT; BEGIN \
+         FOREACH r.x, y IN ARRAY a LOOP NULL; END LOOP; \
+         FOREACH r.x SLICE 1 IN ARRAY a LOOP NULL; END LOOP; END $$";
+    let block = function_block(sql);
+    let targets = |statement: &Statement| match statement {
+        Statement::Foreach(statement) => std::iter::once(&statement.loop_name)
+            .chain(&statement.additional_loop_names)
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>(),
+        other => panic!("expected FOREACH, got {other:?}"),
+    };
+    assert_eq!(targets(&block.statements[0]), ["r.x", "y"]);
+    assert_eq!(targets(&block.statements[1]), ["r.x"]);
 }
 
 #[test]
