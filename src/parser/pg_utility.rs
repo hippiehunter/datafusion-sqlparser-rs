@@ -429,10 +429,14 @@ impl Parser<'_> {
         });
         let table_name = parts.next();
         let schema_name = parts.next();
+        let version = self
+            .maybe_parse_table_version()?
+            .map(crate::arena::AstBox::new);
         Ok(Table {
             table_name,
             schema_name,
             relation: Some(relation),
+            version,
         })
     }
 

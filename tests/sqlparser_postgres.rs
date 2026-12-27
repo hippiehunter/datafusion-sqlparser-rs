@@ -11451,3 +11451,21 @@ fn explain_takes_only_the_statements_postgresql_explains() {
         );
     }
 }
+
+#[test]
+fn table_command_names_a_version() {
+    for sql in [
+        "TABLE t AS OF SYSTEM TIME 7",
+        "TABLE ONLY s.t AS OF SYSTEM TIME 7 ORDER BY 1 LIMIT 2",
+        "TABLE t AS OF SYSTEM TIME 7 UNION TABLE t",
+        "TABLE t FOR UPDATE",
+    ] {
+        let rendered = pg().one_statement_parses_to(sql, "").to_string();
+        assert_eq!(
+            pg().verified_stmt(&rendered),
+            pg().one_statement_parses_to(sql, ""),
+            "{sql} printed as {rendered}"
+        );
+        assert_eq!(rendered.contains("7"), sql.contains("7"), "{rendered}");
+    }
+}

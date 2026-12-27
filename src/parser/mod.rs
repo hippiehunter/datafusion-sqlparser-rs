@@ -5429,8 +5429,18 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_diagnostics_assignment(&self) -> Result<DiagnosticsAssignment, ParserError> {
-        // Parse the target - a simple identifier or host variable (prefix expression only)
-        let target = self.parse_prefix()?;
+        // A variable, which its block's label may qualify, a field of a row or
+        // record, or a parameter by its number.
+        let target = match self.parse_prefix()? {
+            Expr::Identifier(first) if self.peek_token_ref().token == BorrowedToken::Period => {
+                let mut parts = vec![first];
+                while self.consume_token(&BorrowedToken::Period) {
+                    parts.push(self.parse_identifier()?);
+                }
+                Expr::CompoundIdentifier(parts)
+            }
+            target => target,
+        };
         if !self.consume_token(&Token::Assignment) {
             self.expect_token(&Token::Eq)?;
         }
@@ -17448,7 +17458,7 @@ impl<'a> Parser<'a> {
             None
         };
 
-        let name = self.parse_identifier()?;
+        let name = self.parse_simple_cursor_name()?;
 
         // PL/pgSQL's FETCH INTO takes a list of targets without STRICT:
         // `INTO STRICT a` is a syntax error at STRICT.
@@ -17477,8 +17487,21 @@ impl<'a> Parser<'a> {
         if self.dialect.is::<OracleDialect>() {
             self.parse_object_name(false)
         } else {
-            Ok(ObjectName::from(vec![self.parse_identifier()?]))
+            Ok(ObjectName::from(vec![self.parse_simple_cursor_name()?]))
         }
+    }
+
+    /// The simple name of a cursor. In a PL/pgSQL body it may be a parameter
+    /// of the routine by its number: `$1` is the name of a variable there.
+    fn parse_simple_cursor_name(&self) -> Result<Ident, ParserError> {
+        if self.features.supports_plpgsql && self.in_procedural_body() {
+            if let BorrowedToken::Placeholder(parameter) = &self.peek_token_ref().token {
+                let name = parameter.to_string();
+                let token = self.next_token();
+                return Ok(Ident::with_span(token.span, name));
+            }
+        }
+        self.parse_identifier()
     }
 
     fn parse_plsql_fetch(&self) -> Result<Statement, ParserError> {
@@ -17660,7 +17683,7 @@ impl<'a> Parser<'a> {
             None
         };
 
-        let name = self.parse_identifier()?;
+        let name = self.parse_simple_cursor_name()?;
 
         Ok(Statement::Move {
             direction,
@@ -32342,13 +32365,13 @@ impl<'a> Parser<'a> {
         token: AttachedToken,
     ) -> Result<Statement, ParserError> {
         let if_exists = self.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
-        let name = self.parse_object_name(false)?;
+        let names = self.parse_comma_separated(|p| p.parse_object_name(false))?;
         let drop_behavior = self.parse_optional_drop_behavior();
 
         Ok(Statement::DropForeignDataWrapper(
             DropForeignDataWrapperStatement {
                 token,
-                name,
+                names,
                 if_exists,
                 drop_behavior,
             },
@@ -32388,12 +32411,12 @@ impl<'a> Parser<'a> {
     /// Parse a `DROP SERVER` statement.
     pub fn parse_drop_server(&self, token: AttachedToken) -> Result<Statement, ParserError> {
         let if_exists = self.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
-        let name = self.parse_object_name(false)?;
+        let names = self.parse_comma_separated(|p| p.parse_object_name(false))?;
         let drop_behavior = self.parse_optional_drop_behavior();
 
         Ok(Statement::DropServer(DropServerStatement {
             token,
-            name,
+            names,
             if_exists,
             drop_behavior,
         }))

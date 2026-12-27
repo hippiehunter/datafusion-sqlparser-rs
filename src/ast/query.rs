@@ -800,21 +800,27 @@ pub struct Table {
     /// and PostgreSQL's `ONLY` / `*` inheritance markers. `table_name` and
     /// `schema_name` repeat its last two name parts.
     pub relation: Option<PgRelationExpr>,
+    /// The version of the relation to read, as `SELECT * FROM` names it.
+    pub version: Option<Box<TableVersion>>,
 }
 
 impl fmt::Display for Table {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         if let Some(relation) = &self.relation {
-            return write!(f, "TABLE {relation}");
-        }
-        f.write_str("TABLE")?;
-        if let Some(schema_name) = &self.schema_name {
-            write!(f, " {schema_name}.")?;
+            write!(f, "TABLE {relation}")?;
         } else {
-            f.write_str(" ")?;
+            f.write_str("TABLE")?;
+            if let Some(schema_name) = &self.schema_name {
+                write!(f, " {schema_name}.")?;
+            } else {
+                f.write_str(" ")?;
+            }
+            if let Some(table_name) = &self.table_name {
+                f.write_str(table_name)?;
+            }
         }
-        if let Some(table_name) = &self.table_name {
-            f.write_str(table_name)?;
+        if let Some(version) = &self.version {
+            write!(f, " {version}")?;
         }
         Ok(())
     }

@@ -16651,7 +16651,7 @@ impl fmt::Display for AlterServerOperation {
 pub struct DropServerStatement {
     #[cfg_attr(feature = "visitor", visit(with = "visit_token"))]
     pub token: AttachedToken,
-    pub name: ObjectName,
+    pub names: Vec<ObjectName>,
     pub if_exists: bool,
     pub drop_behavior: Option<DropBehavior>,
 }
@@ -16662,7 +16662,7 @@ impl fmt::Display for DropServerStatement {
         if self.if_exists {
             write!(f, "IF EXISTS ")?;
         }
-        write!(f, "{}", self.name)?;
+        write!(f, "{}", display_comma_separated(&self.names))?;
         if let Some(behavior) = &self.drop_behavior {
             write!(f, " {behavior}")?;
         }
@@ -16774,7 +16774,7 @@ impl fmt::Display for AlterForeignDataWrapperOperation {
 pub struct DropForeignDataWrapperStatement {
     #[cfg_attr(feature = "visitor", visit(with = "visit_token"))]
     pub token: AttachedToken,
-    pub name: ObjectName,
+    pub names: Vec<ObjectName>,
     pub if_exists: bool,
     pub drop_behavior: Option<DropBehavior>,
 }
@@ -16785,7 +16785,7 @@ impl fmt::Display for DropForeignDataWrapperStatement {
         if self.if_exists {
             write!(f, "IF EXISTS ")?;
         }
-        write!(f, "{}", self.name)?;
+        write!(f, "{}", display_comma_separated(&self.names))?;
         if let Some(behavior) = &self.drop_behavior {
             write!(f, " {behavior}")?;
         }

@@ -804,6 +804,45 @@ fn test_get_current_diagnostics_items() {
 }
 
 #[test]
+fn diagnostics_go_to_a_field_or_a_labelled_variable() {
+    for (target, parts) in [("n", 1), ("r.x", 2), ("l.n", 2), ("l.r.x", 3)] {
+        let statement = pl_statement("n INT;", &format!("GET DIAGNOSTICS {target} = ROW_COUNT"));
+        let Statement::GetDiagnostics(diagnostics) = &statement else {
+            panic!("expected GET DIAGNOSTICS, got {statement:?}");
+        };
+        let GetDiagnosticsKind::Statement(assignments) = &diagnostics.kind else {
+            panic!("expected the statement's diagnostics");
+        };
+        let named = match &assignments[0].target {
+            Expr::Identifier(_) => 1,
+            Expr::CompoundIdentifier(parts) => parts.len(),
+            other => panic!("unexpected target {other:?}"),
+        };
+        assert_eq!(named, parts, "{target}");
+        assert_eq!(assignments[0].target.to_string(), target);
+    }
+}
+
+#[test]
+fn a_parameter_names_a_cursor_by_its_number() {
+    for body in [
+        "OPEN $1 FOR SELECT 1",
+        "FETCH $1 INTO r",
+        "FETCH NEXT FROM $1 INTO r",
+        "MOVE $1",
+        "MOVE FORWARD 2 FROM $1",
+        "CLOSE $1",
+    ] {
+        let statement = pl_statement("r record;", body);
+        assert!(statement.to_string().contains("$1"), "{statement}");
+    }
+    // Outside a body, and in WHERE CURRENT OF, it is no name.
+    for sql in ["FETCH $1", "CLOSE $1", "UPDATE t SET a = 1 WHERE CURRENT OF $1"] {
+        assert!(Parser::parse_sql(&PostgreSqlDialect {}, sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn test_get_diagnostics_without_area_keyword() {
     let (stacked, items) = diagnostics_items(
         "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql \

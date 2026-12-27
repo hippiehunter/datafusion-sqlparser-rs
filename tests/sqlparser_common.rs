@@ -4527,6 +4527,7 @@ fn parse_create_table_as_table() {
             relation: Some(PgRelationExpr::new(ObjectName::from(vec![Ident::new(
                 "old_table",
             )]))),
+            version: None,
         }))),
         order_by: None,
         limit_clause: None,
@@ -4554,6 +4555,7 @@ fn parse_create_table_as_table() {
                 Ident::new("schema_name"),
                 Ident::new("old_table"),
             ]))),
+            version: None,
         }))),
         order_by: None,
         limit_clause: None,

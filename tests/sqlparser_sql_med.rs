@@ -338,18 +338,38 @@ fn parse_alter_foreign_data_wrapper_multiple_operations() {
     }
 }
 
+/// The list of the one object `name`.
+fn one(name: &str) -> Vec<ObjectName> {
+    vec![ObjectName::from(vec![Ident::new(name)])]
+}
+
+#[test]
+fn drop_server_and_wrapper_take_a_list() {
+    for sql in [
+        "DROP SERVER a, b",
+        "DROP SERVER IF EXISTS a, b, c CASCADE",
+        "DROP FOREIGN DATA WRAPPER a, b",
+        "DROP FOREIGN DATA WRAPPER IF EXISTS a, b RESTRICT",
+    ] {
+        pg_and_generic().verified_stmt(sql);
+    }
+    assert!(pg_and_generic()
+        .parse_sql_statements("DROP SERVER a,")
+        .is_err());
+}
+
 #[test]
 fn parse_drop_foreign_data_wrapper() {
     let sql = "DROP FOREIGN DATA WRAPPER postgres_fdw";
     let stmt = pg_and_generic().verified_stmt(sql);
     match stmt {
         Statement::DropForeignDataWrapper(DropForeignDataWrapperStatement {
-            name,
+            names,
             if_exists,
             drop_behavior,
             ..
         }) => {
-            assert_eq!(name.to_string(), "postgres_fdw");
+            assert_eq!(names, one("postgres_fdw"));
             assert!(!if_exists);
             assert!(drop_behavior.is_none());
         }
@@ -363,11 +383,11 @@ fn parse_drop_foreign_data_wrapper_if_exists() {
     let stmt = pg_and_generic().verified_stmt(sql);
     match stmt {
         Statement::DropForeignDataWrapper(DropForeignDataWrapperStatement {
-            name,
+            names,
             if_exists,
             ..
         }) => {
-            assert_eq!(name.to_string(), "my_fdw");
+            assert_eq!(names, one("my_fdw"));
             assert!(if_exists);
         }
         _ => unreachable!(),
@@ -410,12 +430,12 @@ fn parse_drop_foreign_data_wrapper_if_exists_cascade() {
     let stmt = pg_and_generic().verified_stmt(sql);
     match stmt {
         Statement::DropForeignDataWrapper(DropForeignDataWrapperStatement {
-            name,
+            names,
             if_exists,
             drop_behavior,
             ..
         }) => {
-            assert_eq!(name.to_string(), "my_fdw");
+            assert_eq!(names, one("my_fdw"));
             assert!(if_exists);
             assert_eq!(drop_behavior, Some(DropBehavior::Cascade));
         }
@@ -576,12 +596,12 @@ fn parse_drop_server() {
     let stmt = pg_and_generic().verified_stmt(sql);
     match stmt {
         Statement::DropServer(DropServerStatement {
-            name,
+            names,
             if_exists,
             drop_behavior,
             ..
         }) => {
-            assert_eq!(name.to_string(), "myserver");
+            assert_eq!(names, one("myserver"));
             assert!(!if_exists);
             assert!(drop_behavior.is_none());
         }
@@ -595,9 +615,9 @@ fn parse_drop_server_if_exists() {
     let stmt = pg_and_generic().verified_stmt(sql);
     match stmt {
         Statement::DropServer(DropServerStatement {
-            name, if_exists, ..
+            names, if_exists, ..
         }) => {
-            assert_eq!(name.to_string(), "myserver");
+            assert_eq!(names, one("myserver"));
             assert!(if_exists);
         }
         _ => unreachable!(),
