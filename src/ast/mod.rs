@@ -95,7 +95,7 @@ pub use self::ddl::{
     UserDefinedTypeStorage, ViewColumnDef,
 };
 pub use self::dml::{
-    Delete, ForPortionOf, Insert, OracleErrorLoggingClause, OracleMultiTableInsert,
+    Delete, ForPortionOf, Insert, InsertPartition, OracleErrorLoggingClause, OracleMultiTableInsert,
     OracleMultiTableInsertBranch, OracleMultiTableInsertMode, OracleMultiTableInsertTarget,
     OracleRejectLimit, OverridingKind, ReturningClause, Update,
 };
@@ -110,11 +110,11 @@ pub use self::query::{
     EdgeDirection, EdgePattern, EmptyMatchesMode, ExceptSelectItem, ExprWithAlias,
     ExprWithAliasAndOrderBy, Fetch, ForClause, ForJson, ForXml, GraphColumn, GraphColumnsClause,
     GraphMatchClause, GraphPattern, GraphPatternElement, GraphPatternExpr, GraphSubquery,
-    GroupByExpr, GroupByWithModifier, IdentWithAlias, IlikeSelectItem, Interpolate,
-    InterpolateExpr, Join, JoinConstraint, JoinOperator, JsonTableColumn,
-    JsonTableColumnErrorHandling, JsonTableNamedColumn, JsonTableNestedColumn, LabelExpression,
-    LimitClause, LimitValue, LockClause, LockType, MatchRecognizePattern, MatchRecognizeSymbol,
-    Measure, NamedWindowDefinition, NamedWindowExpr, NodePattern, NonBlock, Offset, OffsetRows,
+    GroupByExpr, GroupByWithModifier, IdentWithAlias, IlikeSelectItem, Interpolate, InterpolateExpr,
+    Join, JoinConstraint, JoinOperator, JsonTableColumn, JsonTableColumnErrorHandling,
+    JsonTableNamedColumn, JsonTableNestedColumn, LabelExpression, LimitClause, LimitValue,
+    LockClause, LockType, MatchRecognizePattern, MatchRecognizeSymbol, Measure,
+    NamedWindowDefinition, NamedWindowExpr, NodePattern, NonBlock, Offset, OffsetRows,
     OpenJsonTableColumn, OracleFlashbackBoundary, OracleFlashbackVersionKind,
     OracleModelCellReferenceOptions, OracleModelCellSelector, OracleModelClause,
     OracleModelForLoopAssignment, OracleModelForLoopDirection, OracleModelForLoopSelectors,
@@ -128,12 +128,13 @@ pub use self::query::{
     Select, SelectFlavor, SelectInto, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
     SetOperator, SetQuantifier, SubsetDefinition, SymbolDefinition, Table, TableAlias,
     TableAliasColumnDef, TableFactor, TableFunctionArgs, TableIndexHintForClause,
-    TableIndexHintType, TableIndexHints, TableIndexType, TableSample, TableSampleBucket,
-    TableSampleKind, TableSampleMethod, TableSampleModifier, TableSampleQuantity, TableSampleSeed,
-    TableSampleSeedModifier, TableSampleUnit, TableVersion, TableWithJoins, Top, TopQuantity,
-    UnpivotInEntry, UpdateTableFromKind, Values, WildcardAdditionalOptions, With, WithFill, XmlAttribute,
-    XmlDocumentOrContent, XmlForestElement, XmlNamespaceDefinition, XmlPassingArgument,
-    XmlPassingClause, XmlTableColumn, XmlTableColumnOption, XmlTableOnError, XmlWhitespace,
+    TableIndexHintType, TableIndexHints, TableIndexType, TablePartition, TablePartitionSelector,
+    TableSample, TableSampleBucket, TableSampleKind, TableSampleMethod, TableSampleModifier,
+    TableSampleQuantity, TableSampleSeed, TableSampleSeedModifier, TableSampleUnit, TableVersion,
+    TableWithJoins, Top, TopQuantity, UnpivotInEntry, UpdateTableFromKind, Values,
+    WildcardAdditionalOptions, With, WithFill, XmlAttribute, XmlDocumentOrContent, XmlForestElement,
+    XmlNamespaceDefinition, XmlPassingArgument, XmlPassingClause, XmlTableColumn,
+    XmlTableColumnOption, XmlTableOnError, XmlWhitespace,
 };
 
 pub use self::object_ddl::{

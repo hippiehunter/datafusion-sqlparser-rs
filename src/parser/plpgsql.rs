@@ -535,7 +535,7 @@ impl Parser<'_> {
                 statement: Box::new(statement),
             });
         }
-        Ok(ForLoopVariant::InQuery(self.parse_query()?))
+        Ok(ForLoopVariant::InQuery(self.parse_query_or_write()?))
     }
 
     /// Parse the `WHEN` arms of a PL/pgSQL `CASE` statement that has a search

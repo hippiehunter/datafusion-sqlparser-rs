@@ -195,7 +195,6 @@ fn parse_insert_default_values() {
 
     match insert_with_default_values {
         Statement::Insert(Insert {
-            after_columns,
             columns,
             on,
             partitioned,
@@ -205,7 +204,6 @@ fn parse_insert_default_values() {
             ..
         }) => {
             assert_eq!(columns, vec![]);
-            assert_eq!(after_columns, vec![]);
             assert_eq!(on, None);
             assert_eq!(partitioned, None);
             assert_eq!(returning, None);
@@ -223,7 +221,6 @@ fn parse_insert_default_values() {
 
     match insert_with_default_values_and_returning {
         Statement::Insert(Insert {
-            after_columns,
             columns,
             on,
             partitioned,
@@ -232,7 +229,6 @@ fn parse_insert_default_values() {
             table: table_name,
             ..
         }) => {
-            assert_eq!(after_columns, vec![]);
             assert_eq!(columns, vec![]);
             assert_eq!(on, None);
             assert_eq!(partitioned, None);
@@ -251,7 +247,6 @@ fn parse_insert_default_values() {
 
     match insert_with_default_values_and_on_conflict {
         Statement::Insert(Insert {
-            after_columns,
             columns,
             on,
             partitioned,
@@ -260,7 +255,6 @@ fn parse_insert_default_values() {
             table: table_name,
             ..
         }) => {
-            assert_eq!(after_columns, vec![]);
             assert_eq!(columns, vec![]);
             assert!(on.is_some());
             assert_eq!(partitioned, None);

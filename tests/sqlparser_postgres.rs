@@ -7251,7 +7251,6 @@ fn test_simple_postgres_insert_with_alias() {
             })),
             assignments: vec![],
             partitioned: None,
-            after_columns: vec![],
             has_table_keyword: false,
             on: None,
             returning: None,
@@ -7323,7 +7322,6 @@ fn test_simple_insert_with_quoted_alias() {
             })),
             assignments: vec![],
             partitioned: None,
-            after_columns: vec![],
             has_table_keyword: false,
             on: None,
             returning: None,
@@ -11467,5 +11465,38 @@ fn table_command_names_a_version() {
             "{sql} printed as {rendered}"
         );
         assert_eq!(rendered.contains("7"), sql.contains("7"), "{rendered}");
+    }
+}
+
+/// A query inside another construct writes nothing: the write there is a
+/// syntax error at the word PostgreSQL 18 reports. `WITH` items and `COPY`
+/// take one.
+#[test]
+fn write_inside_a_query_is_a_syntax_error() {
+    for (sql, word) in [
+        ("SELECT * FROM (DELETE FROM t RETURNING a) q", "FROM"),
+        ("SELECT * FROM (INSERT INTO t VALUES (1) RETURNING a) q", "INTO"),
+        ("SELECT * FROM (UPDATE public.t SET a = 1 RETURNING a) q", "SET"),
+        ("SELECT * FROM (MERGE INTO t USING s ON true WHEN MATCHED THEN DELETE) q", "INTO"),
+        ("SELECT * FROM t JOIN (DELETE FROM t RETURNING a) q ON true", "FROM"),
+        ("SELECT * FROM ((DELETE FROM t RETURNING a)) q", "FROM"),
+        ("SELECT 1 WHERE EXISTS (DELETE FROM t RETURNING a)", "DELETE"),
+        ("SELECT 1 WHERE EXISTS (WITH w AS (SELECT 1) DELETE FROM t RETURNING a)", "DELETE"),
+        ("(DELETE FROM t RETURNING a) UNION SELECT 1", "DELETE"),
+        ("CREATE TABLE u AS DELETE FROM t RETURNING a", "DELETE"),
+        ("CREATE VIEW v AS DELETE FROM t RETURNING a", "DELETE"),
+    ] {
+        let error = pg().parse_sql_statements(sql).expect_err(sql).to_string();
+        assert!(
+            error.contains(&format!("syntax error at or near \"{word}\"")),
+            "{sql}: {error}"
+        );
+    }
+    for sql in [
+        "WITH d AS (DELETE FROM t RETURNING a) SELECT * FROM d",
+        "WITH w AS (SELECT 1) DELETE FROM t RETURNING a",
+        "COPY (DELETE FROM t RETURNING a) TO STDOUT",
+    ] {
+        pg().parse_sql_statements(sql).expect(sql);
     }
 }

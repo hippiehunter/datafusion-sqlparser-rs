@@ -765,8 +765,8 @@ pub struct ParserOptions {
     /// unquoted, unqualified `NOW` or `SYSDATE` without parentheses is a call
     /// of that function. Opt-in, like the bracket identifiers.
     pub trifox_client_grammar: bool,
-    /// Leave the string body of `CREATE FUNCTION` and `CREATE PROCEDURE` the
-    /// string it is written as, whatever the `LANGUAGE` clause names. For a
+    /// Leave the string body of `CREATE FUNCTION`, `CREATE PROCEDURE` and `DO`
+    /// the string it is written as, whatever the `LANGUAGE` clause names. For a
     /// caller that knows the routine's language from elsewhere, as a catalog
     /// does, and reads the body itself ([`Parser::parse_pl_block`]).
     pub string_routine_bodies: bool,
@@ -5782,8 +5782,9 @@ impl<'a> Parser<'a> {
         let is_plpgsql = language
             .as_ref()
             .is_none_or(|language| Self::names_language(language, "plpgsql"));
+        let reads_block = is_plpgsql && !self.options.string_routine_bodies;
         let body = match Self::extract_string_body(&body_expr) {
-            Some(source) if is_plpgsql => DoBody::Block(self.parse_pl_block(source)?),
+            Some(source) if reads_block => DoBody::Block(self.parse_pl_block(source)?),
             _ => DoBody::RawBody(body_expr),
         };
 
@@ -12628,7 +12629,7 @@ impl<'a> Parser<'a> {
 
             // Parse FOR and query
             self.expect_keyword(Keyword::FOR)?;
-            let query = self.parse_query()?;
+            let query = self.parse_query_or_write()?;
 
             return Ok(SqlPsmDataType::Cursor(SqlPsmCursorDeclaration {
                 scroll,
@@ -21509,7 +21510,7 @@ impl<'a> Parser<'a> {
         let source;
         let mut options = vec![];
         if self.consume_token(&BorrowedToken::LParen) {
-            source = CopySource::Query(self.parse_query()?);
+            source = CopySource::Query(self.parse_query_or_write()?);
             self.expect_token(&BorrowedToken::RParen)?;
         } else {
             // PostgreSQL's pre-9.0 `COPY BINARY table`, `FORMAT binary`.
@@ -21768,7 +21769,7 @@ impl<'a> Parser<'a> {
                 Some(OpenFor::OracleDynamic { query_expr, using })
             } else {
                 // OPEN cursor_name FOR query
-                let query = self.parse_query()?;
+                let query = self.parse_query_or_write()?;
                 if self.dialect.is::<OracleDialect>() && self.parse_keyword(Keyword::USING) {
                     Some(OpenFor::OracleQuery {
                         query,
@@ -24429,11 +24430,89 @@ impl<'a> Parser<'a> {
     ///
     /// A procedural `INTO` is refused: it belongs to a statement of a
     /// procedural body ([`Statement::PlStatementInto`]), not to a query
-    /// inside another construct.
+    /// inside another construct. So is a write: `INSERT`, `UPDATE`, `DELETE`
+    /// and `MERGE` are statements or `WITH` items, and no query within
+    /// another construct is one.
     pub fn parse_query(&self) -> Result<Box<Query>, ParserError> {
+        let query = self.parse_query_or_write()?;
+        self.refuse_write(&query)?;
+        Ok(query)
+    }
+
+    /// A query where a write is run for the rows it returns as well: a
+    /// `WITH` item, the source of `COPY`, and PL/pgSQL's query of `RETURN
+    /// QUERY`, `OPEN`, `FOR` and a bound cursor.
+    fn parse_query_or_write(&self) -> Result<Box<Query>, ParserError> {
         let (query, pl_into) = self.parse_query_parts()?;
         refuse_pl_into(pl_into)?;
         Ok(query)
+    }
+
+    /// Refuse `query`, just read, when a write is its body.
+    fn refuse_write(&self, query: &Query) -> Result<(), ParserError> {
+        let (SetExpr::Insert(write)
+        | SetExpr::Update(write)
+        | SetExpr::Delete(write)
+        | SetExpr::Merge(write)) = query.body.as_ref()
+        else {
+            return Ok(());
+        };
+        let location = write.span().start;
+        if self.dialect.is::<OracleDialect>() {
+            return Err(oracle_rejection(
+                OracleErrorCode::Ora(928),
+                "SELECT keyword missing",
+                location,
+            ));
+        }
+        let keyword = (0..self.index())
+            .rev()
+            .map(|index| self.token_at(index))
+            .find(|token| token.span.start == location)
+            .unwrap_or(&EOF_TOKEN);
+        Err(Self::postgres_syntax_error(keyword))
+    }
+
+    /// Refuse a write that parentheses open where a table is due, as in
+    /// `FROM (DELETE FROM t)`. PostgreSQL reads the write's first keyword as
+    /// a table's name and refuses the word the write goes on with; Oracle
+    /// refuses the keyword. A table so named is followed by neither.
+    fn refuse_write_as_table(&self) -> Result<(), ParserError> {
+        let Some(write) = self.peek_one_of_keywords(&[
+            Keyword::INSERT,
+            Keyword::UPDATE,
+            Keyword::DELETE,
+            Keyword::MERGE,
+        ]) else {
+            return Ok(());
+        };
+        let goes_on_with = match write {
+            Keyword::DELETE => Keyword::FROM,
+            Keyword::UPDATE => Keyword::SET,
+            _ => Keyword::INTO,
+        };
+        let mut ahead = 1;
+        if write == Keyword::UPDATE {
+            // The target stands before SET.
+            while match &self.peek_nth_token_ref(ahead).token {
+                BorrowedToken::Word(word) => word.keyword != Keyword::SET,
+                token => *token == BorrowedToken::Period,
+            } {
+                ahead += 1;
+            }
+        }
+        let next = self.peek_nth_token_ref(ahead);
+        if !matches!(&next.token, BorrowedToken::Word(word) if word.keyword == goes_on_with) {
+            return Ok(());
+        }
+        if self.dialect.is::<OracleDialect>() {
+            return Err(oracle_rejection(
+                OracleErrorCode::Ora(903),
+                "invalid table name",
+                self.peek_token_ref().span.start,
+            ));
+        }
+        Err(Self::postgres_syntax_error(next))
     }
 
     /// A query statement, or what an `INTO` written in it makes of it: the
@@ -24717,7 +24796,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_token(&BorrowedToken::LParen)?;
-        let query = self.parse_query()?;
+        let query = self.parse_query_or_write()?;
         let closing_paren_token = self.expect_token(&BorrowedToken::RParen)?;
         // SEARCH and CYCLE belong to the item they follow, as in PostgreSQL's
         // `common_table_expr` and Oracle's subquery factoring clause.
@@ -24893,6 +24972,7 @@ impl<'a> Parser<'a> {
         } else if self.consume_token(&BorrowedToken::LParen) {
             // CTEs are not allowed here, but the parser currently accepts them
             let (subquery, subquery_into) = self.parse_query_parts()?;
+            self.refuse_write(&subquery)?;
             pl_into = subquery_into;
             self.expect_token(&BorrowedToken::RParen)?;
             // Parentheses around a bare set operation only group it: the
@@ -26666,6 +26746,7 @@ impl<'a> Parser<'a> {
             // A `(` that `SELECT` or `WITH` follows can only open a derived
             // table, so Oracle's refusal of the query inside it is the
             // statement's error rather than a reason to read a nested join.
+            self.refuse_write_as_table()?;
             let derived = if self.dialect.is::<OracleDialect>()
                 && self.peek_one_of_keywords(&[Keyword::SELECT, Keyword::WITH]).is_some()
             {
@@ -26829,10 +26910,20 @@ impl<'a> Parser<'a> {
                 _ => None,
             };
 
-            let partitions: Vec<Ident> = if dialect_of!(self is MySqlDialect | PostgreSqlDialect | OracleDialect)
+            let partitions: Vec<TablePartition> = if self.dialect.is::<OracleDialect>() {
+                self.maybe_parse_oracle_table_partition()?
+                    .into_iter()
+                    .collect()
+            } else if dialect_of!(self is MySqlDialect | PostgreSqlDialect)
                 && self.parse_keyword(Keyword::PARTITION)
             {
                 self.parse_parenthesized_identifiers()?
+                    .into_iter()
+                    .map(|name| TablePartition {
+                        subpartition: false,
+                        selector: TablePartitionSelector::Name(name),
+                    })
+                    .collect()
             } else {
                 vec![]
             };
@@ -28985,6 +29076,40 @@ impl<'a> Parser<'a> {
         Ok((Box::new(SetExpr::Insert(Box::new(insert))), pl_into))
     }
 
+    /// The partition an Oracle statement names after the name of a table:
+    /// `{ PARTITION | SUBPARTITION } { (name) | FOR (value, ...) }`. Neither
+    /// word is reserved: one that nothing of this follows is an alias, or
+    /// begins the `PARTITION BY` of a partitioned outer join.
+    fn maybe_parse_oracle_table_partition(&self) -> Result<Option<TablePartition>, ParserError> {
+        let subpartition = self.peek_oracle_words(&["SUBPARTITION"]);
+        if !subpartition && !self.peek_oracle_words(&["PARTITION"]) {
+            return Ok(None);
+        }
+        let holds_values = self.peek_nth_token_ref(1).token != BorrowedToken::LParen;
+        if holds_values {
+            let is_for = matches!(
+                &self.peek_nth_token_ref(1).token,
+                BorrowedToken::Word(word) if word.keyword == Keyword::FOR
+            );
+            if !is_for || self.peek_nth_token_ref(2).token != BorrowedToken::LParen {
+                return Ok(None);
+            }
+            self.advance_token();
+        }
+        self.advance_token();
+        self.expect_token(&BorrowedToken::LParen)?;
+        let selector = if holds_values {
+            TablePartitionSelector::For(self.parse_comma_separated(Parser::parse_expr)?)
+        } else {
+            TablePartitionSelector::Name(self.parse_identifier()?)
+        };
+        self.expect_token(&BorrowedToken::RParen)?;
+        Ok(Some(TablePartition {
+            subpartition,
+            selector,
+        }))
+    }
+
     /// Parse an INSERT statement
     /// The alias Oracle gives an INSERT's target, written without `AS`
     /// (`INSERT INTO t x VALUES (1)`, `INSERT INTO t x (x.a) ...`,
@@ -29085,6 +29210,12 @@ impl<'a> Parser<'a> {
         // Optional TABLE keyword for INSERT statements
         let table = self.parse_keyword(Keyword::TABLE);
         let table_object = self.parse_table_object()?;
+        let is_oracle = self.dialect.is::<OracleDialect>();
+        let oracle_partition = if is_oracle {
+            self.maybe_parse_oracle_table_partition()?
+        } else {
+            None
+        };
 
         let (table_alias, table_alias_implicit) =
             if dialect_of!(self is PostgreSqlDialect) && self.parse_keyword(Keyword::AS) {
@@ -29101,12 +29232,12 @@ impl<'a> Parser<'a> {
         // the PostgreSQL column list can produce.
         let mut column_targets = None;
 
-        let (columns, partitioned, after_columns, source, assignments, overriding) = if self
+        let (columns, hive_partition, source, assignments, overriding) = if self
             .parse_keywords(&[Keyword::DEFAULT, Keyword::VALUES])
         {
-            (vec![], None, vec![], None, vec![], None)
+            (vec![], None, None, vec![], None)
         } else {
-            let (columns, partitioned, after_columns) = if !self.peek_subquery_start() {
+            let (columns, hive_partition) = if !self.peek_subquery_start() {
                 // ORA-00928 for the first column, which Oracle reads as the
                 // start of a subquery, ORA-03050 after it.
                 let (columns, targets) = self.parse_insert_column_list(
@@ -29116,16 +29247,12 @@ impl<'a> Parser<'a> {
                 )?;
                 column_targets = targets;
 
-                let partitioned = self.parse_insert_partition()?;
-                let after_columns = if self.dialect.is::<OracleDialect>()
-                    && partitioned.is_some()
-                    && self.peek_token() == BorrowedToken::LParen
-                {
-                    self.parse_parenthesized_column_list(IsOptional::Mandatory, false)?
+                let hive_partition = if is_oracle {
+                    None
                 } else {
-                    vec![]
+                    self.parse_insert_partition()?
                 };
-                (columns, partitioned, after_columns)
+                (columns, hive_partition)
             } else {
                 Default::default()
             };
@@ -29154,15 +29281,11 @@ impl<'a> Parser<'a> {
                     (Some(self.parse_query()?), vec![])
                 };
 
-            (
-                columns,
-                partitioned,
-                after_columns,
-                source,
-                assignments,
-                overriding,
-            )
+            (columns, hive_partition, source, assignments, overriding)
         };
+        let partitioned = oracle_partition
+            .map(InsertPartition::Table)
+            .or_else(|| hive_partition.map(InsertPartition::Columns));
 
         let insert_alias = if dialect_of!(self is MySqlDialect | PostgreSqlDialect)
             && self.parse_keyword(Keyword::AS)
@@ -29237,7 +29360,6 @@ impl<'a> Parser<'a> {
             columns,
             column_targets,
             overriding,
-            after_columns,
             source,
             assignments,
             has_table_keyword: table,
@@ -29316,6 +29438,7 @@ impl<'a> Parser<'a> {
     ) -> Result<OracleMultiTableInsertTarget, ParserError> {
         self.expect_keyword(Keyword::INTO)?;
         let table = self.parse_object_name(false)?;
+        let partition = self.maybe_parse_oracle_table_partition()?;
         let columns = self.parse_parenthesized_column_list(Optional, false)?;
         // Without VALUES the target takes the subquery's select list.
         let values = if self.parse_keyword(Keyword::VALUES) {
@@ -29328,6 +29451,7 @@ impl<'a> Parser<'a> {
         };
         Ok(OracleMultiTableInsertTarget {
             table,
+            partition,
             columns,
             values,
         })
@@ -33640,7 +33764,7 @@ impl<'a> Parser<'a> {
                 Some(ReturnStatementValue::QueryExecute { query_expr, using })
             } else {
                 // RETURN QUERY query
-                Some(ReturnStatementValue::Query(self.parse_query()?))
+                Some(ReturnStatementValue::Query(self.parse_query_or_write()?))
             }
         } else {
             // RETURN [expression] or bare RETURN
@@ -35164,7 +35288,7 @@ mod tests {
     #[test]
     fn test_mysql_partition_selection() {
         let sql = "SELECT * FROM employees PARTITION (p0, p2)";
-        let expected = vec!["p0", "p2"];
+        let expected = vec!["PARTITION (p0)", "PARTITION (p2)"];
 
         let ast: Vec<Statement> = Parser::parse_sql(&MySqlDialect {}, sql).unwrap();
         assert_eq!(ast.len(), 1);
@@ -35174,13 +35298,11 @@ mod tests {
                 let from: &TableWithJoins = &select.from[0];
                 let table_factor = &from.relation;
                 if let TableFactor::Table { partitions, .. } = table_factor {
-                    let actual: Vec<&str> = partitions
-                        .iter()
-                        .map(|ident| ident.value.as_str())
-                        .collect();
+                    let actual: Vec<String> = partitions.iter().map(ToString::to_string).collect();
                     assert_eq!(expected, actual);
                 }
             }
+            assert_eq!(sql, ast[0].to_string());
         } else {
             panic!("fail to parse mysql partition selection");
         }

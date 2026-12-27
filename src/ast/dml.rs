@@ -32,7 +32,8 @@ use crate::optimizer_hints::{display_hint_block, OptimizerHint};
 use super::{
     display_comma_separated, helpers::attached_token::AttachedToken, Assignment, ColumnTarget,
     Expr, FromTable, Ident, InsertAliases, MysqlInsertPriority, ObjectName, OnInsert, OrderByExpr,
-    PlIntoTargets, Query, ReturningRowAlias, SelectItem, TableObject, TableWithJoins, UpdateTableFromKind,
+    PlIntoTargets, Query, ReturningRowAlias, SelectItem, TableObject, TablePartition,
+    TableWithJoins, UpdateTableFromKind,
 };
 
 /// FOR PORTION OF clause used in UPDATE and DELETE statements for temporal tables.
@@ -172,10 +173,8 @@ pub struct Insert {
     /// MySQL `INSERT INTO ... SET`
     /// See: <https://dev.mysql.com/doc/refman/8.4/en/insert.html>
     pub assignments: Vec<Assignment>,
-    /// PARTITION clause for partitioned insert
-    pub partitioned: Option<Vec<Expr>>,
-    /// Columns defined after PARTITION
-    pub after_columns: Vec<Ident>,
+    /// The `PARTITION` clause.
+    pub partitioned: Option<InsertPartition>,
     /// whether the insert has the TABLE keyword
     pub has_table_keyword: bool,
     pub on: Option<OnInsert>,
@@ -207,15 +206,17 @@ impl Insert {
         f: &mut fmt::Formatter<'_>,
         pl_into: Option<&PlIntoTargets>,
     ) -> fmt::Result {
-        let table_name = if let Some(alias) = &self.table_alias {
-            if self.table_alias_implicit {
-                format!("{0} {alias}", self.table)
+        let mut table_name = self.table.to_string();
+        if let Some(InsertPartition::Table(partition)) = &self.partitioned {
+            table_name = format!("{table_name} {partition}");
+        }
+        if let Some(alias) = &self.table_alias {
+            table_name = if self.table_alias_implicit {
+                format!("{table_name} {alias}")
             } else {
-                format!("{0} AS {alias}", self.table)
-            }
-        } else {
-            self.table.to_string()
-        };
+                format!("{table_name} AS {alias}")
+            };
+        }
 
         write!(
             f,
@@ -255,15 +256,11 @@ impl Insert {
             write!(f, "{overriding}")?;
             SpaceOrNewline.fmt(f)?;
         }
-        if let Some(ref parts) = self.partitioned {
+        if let Some(InsertPartition::Columns(parts)) = &self.partitioned {
             if !parts.is_empty() {
                 write!(f, "PARTITION ({})", display_comma_separated(parts))?;
                 SpaceOrNewline.fmt(f)?;
             }
-        }
-        if !self.after_columns.is_empty() {
-            write!(f, "({})", display_comma_separated(&self.after_columns))?;
-            SpaceOrNewline.fmt(f)?;
         }
 
         if let Some(source) = &self.source {
@@ -299,6 +296,19 @@ impl Insert {
         }
         Ok(())
     }
+}
+
+/// The `PARTITION` clause of an [`Insert`].
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum InsertPartition {
+    /// Hive's `PARTITION (column [= value], ...)`, written after the column
+    /// list.
+    Columns(Vec<Expr>),
+    /// The partition of the table Oracle's INSERT writes, written after the
+    /// table's name.
+    Table(TablePartition),
 }
 
 /// DELETE statement.
@@ -539,6 +549,7 @@ pub struct OracleMultiTableInsertBranch {
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub struct OracleMultiTableInsertTarget {
     pub table: ObjectName,
+    pub partition: Option<TablePartition>,
     pub columns: Vec<Ident>,
     /// The `VALUES (...)` clause; empty when the clause is omitted, and the
     /// target takes the subquery's select list.
@@ -548,6 +559,9 @@ pub struct OracleMultiTableInsertTarget {
 impl Display for OracleMultiTableInsertTarget {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "INTO {}", self.table)?;
+        if let Some(partition) = &self.partition {
+            write!(f, " {partition}")?;
+        }
         if !self.columns.is_empty() {
             write!(f, " ({})", display_comma_separated(&self.columns))?;
         }

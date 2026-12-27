@@ -1713,6 +1713,45 @@ impl fmt::Display for TableIndexHints {
     }
 }
 
+/// A partition a statement names after the name of its table.
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub struct TablePartition {
+    /// Whether it is a partition of a partition, which Oracle writes
+    /// `SUBPARTITION`.
+    pub subpartition: bool,
+    pub selector: TablePartitionSelector,
+}
+
+/// How a [`TablePartition`] is found among those of its table.
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum TablePartitionSelector {
+    /// `PARTITION (name)`
+    Name(Ident),
+    /// Oracle's `PARTITION FOR (value, ...)`: the partition that holds the key
+    /// these values make.
+    For(Vec<Expr>),
+}
+
+impl fmt::Display for TablePartition {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(if self.subpartition {
+            "SUBPARTITION "
+        } else {
+            "PARTITION "
+        })?;
+        match &self.selector {
+            TablePartitionSelector::Name(name) => write!(f, "({name})"),
+            TablePartitionSelector::For(values) => {
+                write!(f, "FOR ({})", display_comma_separated(values))
+            }
+        }
+    }
+}
+
 /// A table name or a parenthesized subquery with an optional alias
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -1744,8 +1783,10 @@ pub enum TableFactor {
         /// that inherit from `t`.
         /// See: <https://www.postgresql.org/docs/current/ddl-inherit.html>
         only: bool,
-        /// [Partition selection](https://dev.mysql.com/doc/refman/8.0/en/partitioning-selection.html), supported by MySQL.
-        partitions: Vec<Ident>,
+        /// The partitions the reference is confined to:
+        /// [any number of names](https://dev.mysql.com/doc/refman/8.0/en/partitioning-selection.html)
+        /// in MySQL, one partition in Oracle.
+        partitions: Vec<TablePartition>,
         /// Optional PartiQL JsonPath: <https://partiql.org/dql/from.html>
         json_path: Option<JsonPath>,
         /// Optional table sample modifier
@@ -3057,8 +3098,20 @@ impl fmt::Display for TableFactor {
                 if let Some(json_path) = json_path {
                     json_path.fmt(f)?;
                 }
-                if !partitions.is_empty() {
-                    write!(f, " PARTITION ({})", display_comma_separated(partitions))?;
+                match partitions.as_slice() {
+                    [] => {}
+                    [partition] => write!(f, " {partition}")?,
+                    // Only names make a list.
+                    partitions => {
+                        let names: Vec<&Ident> = partitions
+                            .iter()
+                            .filter_map(|partition| match &partition.selector {
+                                TablePartitionSelector::Name(name) => Some(name),
+                                TablePartitionSelector::For(_) => None,
+                            })
+                            .collect();
+                        write!(f, " PARTITION ({})", display_comma_separated(&names))?;
+                    }
                 }
                 if let Some(args) = args {
                     write!(f, "(")?;

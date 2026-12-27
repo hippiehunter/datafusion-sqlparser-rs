@@ -19,18 +19,18 @@ use sqlparser::ast::{
     AssignmentTarget, AstBox, BinaryOperator, CloseCursor, ColumnOption, ConnectBy, DataType,
     DefaultOnNullScope, Expr, ForLoopVariant, FunctionArg, FunctionArgExpr as Arg,
     FunctionArgumentClause, FunctionArguments, GeneratedAs, GrantObjects, GraphPropertiesClause,
-    GroupByExpr, HierarchicalPseudoColumn, Ident, IdentityColumnOption, IntervalFields,
-    JsonOnBehavior, JsonPredicateMode, JsonScalarNullPolicy, JsonScalarPolicy, ListQuantifier,
-    MatchRecognizePattern, MatchRecognizeSymbol, Measure, ObjectName, OracleAlterOperation,
-    OracleAlterPlSqlUnitAction, OracleCommand, OracleCreateDefinition, OracleDropObjectType,
-    OracleDropTarget, OracleIsPredicate, OracleObjectTypeElement, OracleObjectTypeMethodModifier,
-    OraclePlSqlAuthid, OracleQuota, OracleRoleIdentification, OracleSetRole, OracleSetRoleItem,
-    OracleSize, OracleSizeUnit, OracleSystemPrivilege, OracleTypeDefinition, OracleUserClause,
-    OracleVectorKeyword, PlSqlDeclaration, PlStatementInto, Privileges, Query, RaiseMessage,
-    RepetitionQuantifier, RowPatternSemantics, SelectItem, SetExpr, SetOperator, SetQuantifier,
-    SqlPsmDataType, Statement, StatementList, SymbolDefinition, UnaryOperator, Value,
-    VectorDistanceMetric, VectorDistanceOperator, VectorElementFormat, VectorFormat,
-    VectorUnconstrainedPosition,
+    GroupByExpr, HierarchicalPseudoColumn, Ident, IdentityColumnOption, InsertPartition,
+    IntervalFields, JsonOnBehavior, JsonPredicateMode, JsonScalarNullPolicy, JsonScalarPolicy,
+    ListQuantifier, MatchRecognizePattern, MatchRecognizeSymbol, Measure, ObjectName,
+    OracleAlterOperation, OracleAlterPlSqlUnitAction, OracleCommand, OracleCreateDefinition,
+    OracleDropObjectType, OracleDropTarget, OracleIsPredicate, OracleObjectTypeElement,
+    OracleObjectTypeMethodModifier, OraclePlSqlAuthid, OracleQuota, OracleRoleIdentification,
+    OracleSetRole, OracleSetRoleItem, OracleSize, OracleSizeUnit, OracleSystemPrivilege,
+    OracleTypeDefinition, OracleUserClause, OracleVectorKeyword, PlSqlDeclaration, PlStatementInto,
+    Privileges, Query, RaiseMessage, RepetitionQuantifier, RowPatternSemantics, SelectItem, SetExpr,
+    SetOperator, SetQuantifier, SqlPsmDataType, Statement, StatementList, SymbolDefinition,
+    TablePartition, TablePartitionSelector, UnaryOperator, Value, VectorDistanceMetric,
+    VectorDistanceOperator, VectorElementFormat, VectorFormat, VectorUnconstrainedPosition,
 };
 use sqlparser::dialect::{is_oracle_reserved_reference_part, OracleDialect, PostgreSqlDialect};
 use sqlparser::parser::{OracleErrorCode, Parser, ParserError};
@@ -831,19 +831,17 @@ fn oracle_partition_extensions_are_preserved() {
     let Statement::Insert(insert) = statement else {
         panic!("expected insert");
     };
+    let named = |name: &str| TablePartition {
+        subpartition: false,
+        selector: TablePartitionSelector::Name(Ident::new(name)),
+    };
     assert_eq!(
-        insert
-            .partitioned
-            .as_ref()
-            .expect("partition extension")
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>(),
-        ["SALES_Q3_2026"]
+        insert.partitioned,
+        Some(InsertPartition::Table(named("SALES_Q3_2026")))
     );
     assert_eq!(
         insert
-            .after_columns
+            .columns
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>(),
@@ -871,8 +869,68 @@ fn oracle_partition_extensions_are_preserved() {
         assert!(matches!(
             relation,
             sqlparser::ast::TableFactor::Table { partitions, .. }
-                if partitions == &[Ident::new("SALES_Q1_2026")]
+                if partitions == &[named("SALES_Q1_2026")]
         ));
+    }
+}
+
+/// Every form of a table with one of its partitions is printed as it is read,
+/// and `PARTITION` or `SUBPARTITION` that opens none of them stays the alias
+/// or the join clause it is.
+#[test]
+fn oracle_partition_extensions_print_as_they_are_written() {
+    for sql in [
+        "SELECT * FROM SALES PARTITION FOR (DATE '2026-07-01', 1 + 2)",
+        "SELECT * FROM SALES SUBPARTITION (P1_S1)",
+        "SELECT * FROM SALES SUBPARTITION FOR (1, 'a') S",
+        "UPDATE SALES PARTITION (P1) S SET S.AMOUNT = 1",
+        "UPDATE SALES PARTITION FOR (1) SET AMOUNT = 1",
+        "INSERT INTO SALES PARTITION (P1) S (S.AMOUNT) VALUES (1)",
+        "INSERT INTO SALES PARTITION FOR (1) VALUES (1)",
+        "INSERT INTO SALES SUBPARTITION (P1_S1) (AMOUNT) SELECT 1 FROM DUAL",
+        "INSERT ALL INTO SALES PARTITION (P1) (AMOUNT) VALUES (1) INTO SALES PARTITION FOR (2) SELECT 2 FROM DUAL",
+    ] {
+        let statement = parse_one(sql);
+        assert_eq!(parse_one(&statement.to_string()), statement, "{sql}");
+        for clause in ["PARTITION (P1)", "PARTITION FOR (1)", "SUBPARTITION (P1_S1)"] {
+            assert_eq!(
+                statement.to_string().contains(clause),
+                sql.contains(clause),
+                "{statement}"
+            );
+        }
+    }
+
+    for (sql, alias) in [
+        ("SELECT * FROM sales subpartition", "SUBPARTITION"),
+        ("SELECT * FROM sales subpartition FOR UPDATE", "SUBPARTITION"),
+    ] {
+        let Statement::Query(query) = parse_one(sql) else {
+            panic!("expected a query");
+        };
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            panic!("expected a select");
+        };
+        assert!(
+            matches!(
+                &select.from[0].relation,
+                sqlparser::ast::TableFactor::Table { partitions, alias: Some(given), .. }
+                    if partitions.is_empty() && given.name.value == alias
+            ),
+            "{sql}"
+        );
+    }
+
+    for sql in [
+        "SELECT * FROM sales PARTITION (p1, p2)",
+        "SELECT * FROM sales PARTITION ()",
+        "SELECT * FROM sales PARTITION FOR ()",
+        "INSERT INTO sales s PARTITION (p1) VALUES (1)",
+    ] {
+        assert!(
+            Parser::parse_sql(&OracleDialect {}, sql).is_err(),
+            "{sql}"
+        );
     }
 }
 
@@ -9195,5 +9253,24 @@ fn oracle_grants_read_columns_where_oracle_has_them() {
             (message.to_string(), column),
             "{sql}"
         );
+    }
+}
+
+/// A query inside another construct writes nothing, in the words Oracle
+/// refuses such a write with.
+#[test]
+fn write_inside_a_query_is_refused() {
+    for sql in [
+        "SELECT * FROM (DELETE FROM t)",
+        "SELECT * FROM (INSERT INTO t VALUES (1))",
+        "SELECT * FROM (UPDATE t SET a = 1)",
+    ] {
+        assert_oracle_refuses(sql, "ORA-00903: invalid table name at Line: 1, Column: 16");
+    }
+    for sql in [
+        "SELECT 1 FROM dual WHERE EXISTS (DELETE FROM t)",
+        "CREATE VIEW v AS DELETE FROM t",
+    ] {
+        assert_oracle_refuses(sql, "ORA-00928: SELECT keyword missing");
     }
 }

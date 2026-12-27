@@ -34,21 +34,22 @@ use super::{
     Delete, DoStatement, DoUpdate, ExceptSelectItem, Expr, ExprWithAlias, Fetch,
     ForPortionOf, FromTable, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
     FunctionArgumentList, FunctionArguments, GroupByExpr, HavingBound, IfStatement,
-    IlikeSelectItem, IndexColumn, Insert, Interpolate, InterpolateExpr, IterateStatement, Join,
-    JoinConstraint, JoinOperator, JsonOnBehavior, JsonPath, JsonPathElem, LeaveStatement,
-    LimitClause, LimitValue, LoopStatement, MatchRecognizePattern, MdArray, MdArrayDimension,
-    Measure, NamedParenthesizedList, NamedWindowDefinition, ObjectName, ObjectNamePart, Offset,
-    OnConflict, OnConflictAction, OnInsert, OpenStatement, OracleCreateLibrary,
-    OracleCreatePackage, OracleCreatePlSqlRoutine, OracleCreateTrigger, OracleCreateType,
-    OracleIsPredicate, OrderBy, OrderByExpr, OrderByKind, Partition, PerformStatement,
-    PivotValueSource, PlSqlCollectionKind, PlSqlDeclaration, PlSqlExecuteImmediate, PlSqlFetch,
-    PlSqlForAll, PlSqlForAllBounds, PlSqlUsingArgument, Pragma, Query, RaiseMessage,
-    RaiseStatement, RaiseUsingItem, ReferentialAction, RenameSelectItem, RepeatStatement,
-    ReplaceSelectElement, ReplaceSelectItem, ReturningClause, Select, SelectInto, SelectItem,
-    SetExpr, SqlOption, SqlPsmAssignment, SqlPsmDataType, SqlPsmDeclaration, SqlPsmQueryAssignment,
-    Statement, Subscript, SubsetDefinition, SymbolDefinition, TableAlias, TableAliasColumnDef,
-    TableConstraint, TableFactor, TableObject, TableOptionsClustered, TableWithJoins,
-    UnpivotInEntry, Update, UpdateTableFromKind, Use, Value, Values, ViewColumnDef, WhileStatement,
+    IlikeSelectItem, IndexColumn, Insert, InsertPartition, Interpolate, InterpolateExpr,
+    IterateStatement, Join, JoinConstraint, JoinOperator, JsonOnBehavior, JsonPath, JsonPathElem,
+    LeaveStatement, LimitClause, LimitValue, LoopStatement, MatchRecognizePattern, MdArray,
+    MdArrayDimension, Measure, NamedParenthesizedList, NamedWindowDefinition, ObjectName,
+    ObjectNamePart, Offset, OnConflict, OnConflictAction, OnInsert, OpenStatement,
+    OracleCreateLibrary, OracleCreatePackage, OracleCreatePlSqlRoutine, OracleCreateTrigger,
+    OracleCreateType, OracleIsPredicate, OrderBy, OrderByExpr, OrderByKind, Partition,
+    PerformStatement, PivotValueSource, PlSqlCollectionKind, PlSqlDeclaration,
+    PlSqlExecuteImmediate, PlSqlFetch, PlSqlForAll, PlSqlForAllBounds, PlSqlUsingArgument, Pragma,
+    Query, RaiseMessage, RaiseStatement, RaiseUsingItem, ReferentialAction, RenameSelectItem,
+    RepeatStatement, ReplaceSelectElement, ReplaceSelectItem, ReturningClause, Select, SelectInto,
+    SelectItem, SetExpr, SqlOption, SqlPsmAssignment, SqlPsmDataType, SqlPsmDeclaration,
+    SqlPsmQueryAssignment, Statement, Subscript, SubsetDefinition, SymbolDefinition, TableAlias,
+    TableAliasColumnDef, TableConstraint, TableFactor, TableObject, TableOptionsClustered,
+    TablePartition, TablePartitionSelector, TableWithJoins, UnpivotInEntry, Update,
+    UpdateTableFromKind, Use, Value, Values, ViewColumnDef, WhileStatement,
     WildcardAdditionalOptions, With, WithFill, XmlRootVersion,
 };
 
@@ -1628,7 +1629,6 @@ impl Spanned for Insert {
             overwrite: _,  // bool
             source,
             partitioned,
-            after_columns,
             has_table_keyword: _, // bool
             on,
             returning,
@@ -1646,11 +1646,30 @@ impl Spanned for Insert {
                 .chain(columns.iter().map(|i| i.span))
                 .chain(source.as_ref().map(|q| q.span()))
                 .chain(assignments.iter().map(|i| i.span()))
-                .chain(partitioned.iter().flat_map(|i| i.iter().map(|k| k.span())))
-                .chain(after_columns.iter().map(|i| i.span))
+                .chain(partitioned.iter().map(|i| i.span()))
                 .chain(on.as_ref().map(|i| i.span()))
                 .chain(returning.iter().map(|i| i.span())),
         )
+    }
+}
+
+impl Spanned for InsertPartition {
+    fn span(&self) -> Span {
+        match self {
+            InsertPartition::Columns(parts) => union_spans(parts.iter().map(|part| part.span())),
+            InsertPartition::Table(partition) => partition.span(),
+        }
+    }
+}
+
+impl Spanned for TablePartition {
+    fn span(&self) -> Span {
+        match &self.selector {
+            TablePartitionSelector::Name(name) => name.span,
+            TablePartitionSelector::For(values) => {
+                union_spans(values.iter().map(|value| value.span()))
+            }
+        }
     }
 }
 
