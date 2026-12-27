@@ -34,7 +34,8 @@ pub(super) enum FailedRule {
     /// the word is a name, so an expression that begins with it may still be
     /// read: `CASE` may be one before `WHEN`.
     ReservedWord,
-    Query,
+    /// Whether a statement returning rows is allowed in place of a query.
+    Query { allow_write: bool },
     /// The value after `INTERVAL`, an expression without infix operators.
     IntervalOperand,
 }

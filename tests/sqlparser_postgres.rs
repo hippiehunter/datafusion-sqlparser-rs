@@ -3213,6 +3213,14 @@ fn parse_pg_mixed_lock_clauses() {
     );
 }
 
+#[test]
+fn parse_pg_lock_target_list_scopes_the_wait_policy() {
+    pg().one_statement_parses_to(
+        "SELECT * FROM a, b, c FOR UPDATE OF a, b SKIP LOCKED FOR SHARE OF c NOWAIT",
+        "SELECT * FROM a, b, c FOR UPDATE OF a SKIP LOCKED FOR UPDATE OF b SKIP LOCKED FOR SHARE OF c NOWAIT",
+    );
+}
+
 fn test_operator(operator: &str, dialect: &TestedDialects, expected: BinaryOperator) {
     let operator_tokens =
         sqlparser::tokenizer::Tokenizer::new(&PostgreSqlDialect {}, &format!("a{operator}b"))
@@ -11481,6 +11489,9 @@ fn write_inside_a_query_is_a_syntax_error() {
         ("SELECT * FROM t JOIN (DELETE FROM t RETURNING a) q ON true", "FROM"),
         ("SELECT * FROM ((DELETE FROM t RETURNING a)) q", "FROM"),
         ("SELECT 1 WHERE EXISTS (DELETE FROM t RETURNING a)", "DELETE"),
+        ("SELECT 1 WHERE EXISTS (UPDATE t SET)", "UPDATE"),
+        ("SELECT 1 WHERE EXISTS (INSERT INTO)", "INSERT"),
+        ("SELECT 1 WHERE EXISTS (MERGE INTO)", "MERGE"),
         ("SELECT 1 WHERE EXISTS (WITH w AS (SELECT 1) DELETE FROM t RETURNING a)", "DELETE"),
         ("(DELETE FROM t RETURNING a) UNION SELECT 1", "DELETE"),
         ("CREATE TABLE u AS DELETE FROM t RETURNING a", "DELETE"),

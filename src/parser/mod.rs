@@ -24434,8 +24434,8 @@ impl<'a> Parser<'a> {
     /// and `MERGE` are statements or `WITH` items, and no query within
     /// another construct is one.
     pub fn parse_query(&self) -> Result<Box<Query>, ParserError> {
-        let query = self.parse_query_or_write()?;
-        self.refuse_write(&query)?;
+        let (query, pl_into) = self.parse_query_parts(false)?;
+        refuse_pl_into(pl_into)?;
         Ok(query)
     }
 
@@ -24443,47 +24443,24 @@ impl<'a> Parser<'a> {
     /// `WITH` item, the source of `COPY`, and PL/pgSQL's query of `RETURN
     /// QUERY`, `OPEN`, `FOR` and a bound cursor.
     fn parse_query_or_write(&self) -> Result<Box<Query>, ParserError> {
-        let (query, pl_into) = self.parse_query_parts()?;
+        let (query, pl_into) = self.parse_query_parts(true)?;
         refuse_pl_into(pl_into)?;
         Ok(query)
     }
 
-    /// Refuse `query`, just read, when a write is its body.
-    fn refuse_write(&self, query: &Query) -> Result<(), ParserError> {
-        let (SetExpr::Insert(write)
-        | SetExpr::Update(write)
-        | SetExpr::Delete(write)
-        | SetExpr::Merge(write)) = query.body.as_ref()
-        else {
-            return Ok(());
-        };
-        let location = write.span().start;
-        if self.dialect.is::<OracleDialect>() {
-            return Err(oracle_rejection(
-                OracleErrorCode::Ora(928),
-                "SELECT keyword missing",
-                location,
-            ));
-        }
-        let keyword = (0..self.index())
-            .rev()
-            .map(|index| self.token_at(index))
-            .find(|token| token.span.start == location)
-            .unwrap_or(&EOF_TOKEN);
-        Err(Self::postgres_syntax_error(keyword))
-    }
+    const WRITE_KEYWORDS: [Keyword; 4] = [
+        Keyword::INSERT,
+        Keyword::UPDATE,
+        Keyword::DELETE,
+        Keyword::MERGE,
+    ];
 
     /// Refuse a write that parentheses open where a table is due, as in
     /// `FROM (DELETE FROM t)`. PostgreSQL reads the write's first keyword as
     /// a table's name and refuses the word the write goes on with; Oracle
     /// refuses the keyword. A table so named is followed by neither.
     fn refuse_write_as_table(&self) -> Result<(), ParserError> {
-        let Some(write) = self.peek_one_of_keywords(&[
-            Keyword::INSERT,
-            Keyword::UPDATE,
-            Keyword::DELETE,
-            Keyword::MERGE,
-        ]) else {
+        let Some(write) = self.peek_one_of_keywords(&Self::WRITE_KEYWORDS) else {
             return Ok(());
         };
         let goes_on_with = match write {
@@ -24523,7 +24500,7 @@ impl<'a> Parser<'a> {
     /// Oracle has no SQL statement of the first kind: outside a PL/SQL body
     /// it expects `FROM` where the `INTO` stands.
     fn parse_query_statement(&self) -> Result<Statement, ParserError> {
-        let (mut query, pl_into) = self.parse_query_parts()?;
+        let (mut query, pl_into) = self.parse_query_parts(true)?;
         let Some(into) = query.take_select_into() else {
             return Ok(with_pl_into(Statement::Query(query), pl_into));
         };
@@ -24539,12 +24516,20 @@ impl<'a> Parser<'a> {
     }
 
     /// A query, and the procedural `INTO` written anywhere in it.
-    fn parse_query_parts(&self) -> Result<(Box<Query>, Option<PlIntoTargets>), ParserError> {
-        self.read_once(FailedRule::Query, Self::read_query_parts)
+    fn parse_query_parts(
+        &self,
+        allow_write: bool,
+    ) -> Result<(Box<Query>, Option<PlIntoTargets>), ParserError> {
+        self.read_once(FailedRule::Query { allow_write }, |parser| {
+            parser.read_query_parts(allow_write)
+        })
     }
 
     #[cfg_attr(feature = "recursive-protection", recursive::recursive)]
-    fn read_query_parts(&self) -> Result<(Box<Query>, Option<PlIntoTargets>), ParserError> {
+    fn read_query_parts(
+        &self,
+        allow_write: bool,
+    ) -> Result<(Box<Query>, Option<PlIntoTargets>), ParserError> {
         let _nested = self.enter_nested()?;
         let _sql = self.enter_sql_expressions();
         let with = if self.parse_keyword(Keyword::WITH) {
@@ -24588,16 +24573,31 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let dml = if self.parse_keyword(Keyword::INSERT) {
-            Some(self.parse_insert_setexpr_boxed(self.get_current_token().clone())?)
-        } else if self.parse_keyword(Keyword::UPDATE) {
-            Some(self.parse_update_setexpr_boxed(self.get_current_token().clone())?)
-        } else if self.parse_keyword(Keyword::DELETE) {
-            Some(self.parse_delete_setexpr_boxed(self.get_current_token().clone())?)
-        } else if self.parse_keyword(Keyword::MERGE) {
-            Some(self.parse_merge_setexpr_boxed()?)
-        } else {
-            None
+        // Refuse the verb before reading its operands. A later error in the
+        // write, even on a speculative parse, must not replace this refusal.
+        let dml = match self.parse_one_of_keywords(&Self::WRITE_KEYWORDS) {
+            Some(_) if !allow_write => {
+                let keyword = self.get_current_token();
+                if self.dialect.is::<OracleDialect>() {
+                    return Err(oracle_rejection(
+                        OracleErrorCode::Ora(928),
+                        "SELECT keyword missing",
+                        keyword.span.start,
+                    ));
+                }
+                return Err(Self::postgres_syntax_error(keyword));
+            }
+            Some(Keyword::INSERT) => {
+                Some(self.parse_insert_setexpr_boxed(self.get_current_token().clone())?)
+            }
+            Some(Keyword::UPDATE) => {
+                Some(self.parse_update_setexpr_boxed(self.get_current_token().clone())?)
+            }
+            Some(Keyword::DELETE) => {
+                Some(self.parse_delete_setexpr_boxed(self.get_current_token().clone())?)
+            }
+            Some(Keyword::MERGE) => Some(self.parse_merge_setexpr_boxed()?),
+            _ => None,
         };
         if let Some((body, pl_into)) = dml {
             let query = Query {
@@ -24635,7 +24635,7 @@ impl<'a> Parser<'a> {
                 for_clause = Some(parsed_for_clause);
                 break;
             } else {
-                locks.push(self.parse_lock()?);
+                self.parse_lock(&mut locks)?;
             }
         }
         self.parse_plpgsql_query_into(&mut pl_into)?;
@@ -24971,8 +24971,7 @@ impl<'a> Parser<'a> {
             }
         } else if self.consume_token(&BorrowedToken::LParen) {
             // CTEs are not allowed here, but the parser currently accepts them
-            let (subquery, subquery_into) = self.parse_query_parts()?;
-            self.refuse_write(&subquery)?;
+            let (subquery, subquery_into) = self.parse_query_parts(false)?;
             pl_into = subquery_into;
             self.expect_token(&BorrowedToken::RParen)?;
             // Parentheses around a bare set operation only group it: the
@@ -30830,8 +30829,9 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parse a FOR UPDATE/FOR SHARE/FOR NO KEY UPDATE/FOR KEY SHARE clause
-    pub fn parse_lock(&self) -> Result<LockClause, ParserError> {
+    /// Each target of a PostgreSQL OF list has the same strength and wait
+    /// policy, as if the clause had been repeated for each target.
+    fn parse_lock(&self, locks: &mut Vec<LockClause>) -> Result<(), ParserError> {
         let lock_type = if self.parse_keywords(&[Keyword::NO, Keyword::KEY, Keyword::UPDATE]) {
             LockType::NoKeyUpdate
         } else if self.parse_keywords(&[Keyword::KEY, Keyword::SHARE]) {
@@ -30843,11 +30843,26 @@ impl<'a> Parser<'a> {
                 _ => unreachable!(),
             }
         };
-        let of = if self.parse_keyword(Keyword::OF) {
-            Some(self.parse_object_name(false)?)
-        } else {
-            None
-        };
+        let first = locks.len();
+        let targeted = self.parse_keyword(Keyword::OF);
+        loop {
+            let of = if targeted {
+                Some(self.parse_object_name(false)?)
+            } else {
+                None
+            };
+            locks.push(LockClause {
+                lock_type,
+                of,
+                nonblock: None,
+            });
+            if !targeted
+                || !self.dialect.is::<PostgreSqlDialect>()
+                || !self.consume_token(&Token::Comma)
+            {
+                break;
+            }
+        }
         let nonblock = if self.parse_keyword(Keyword::NOWAIT) {
             Some(NonBlock::Nowait)
         } else if self.parse_keywords(&[Keyword::SKIP, Keyword::LOCKED]) {
@@ -30857,11 +30872,10 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(LockClause {
-            lock_type,
-            of,
-            nonblock,
-        })
+        for lock in &mut locks[first..] {
+            lock.nonblock = nonblock;
+        }
+        Ok(())
     }
 
     /// Parse Oracle `LOCK TABLE name [, ...] IN lockmode MODE [NOWAIT | WAIT n]`.
