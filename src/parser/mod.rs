@@ -2175,44 +2175,10 @@ impl<'a> Parser<'a> {
                             return Ok(assignment);
                         }
                         if self.dialect.is::<OracleDialect>() {
-                            if let Some(call) = self.maybe_parse(|parser| {
-                                let expr = parser.parse_expr()?;
-                                let function = match expr {
-                                    Expr::Function(function) => function,
-                                    Expr::Identifier(identifier) => Function {
-                                        name: ObjectName::from(vec![identifier]),
-                                        uses_odbc_syntax: false,
-                                        parameters: FunctionArguments::None,
-                                        args: FunctionArguments::None,
-                                        filter: None,
-                                        nth_value_order: None,
-                                        null_treatment: None,
-                                        over: None,
-                                        within_group: vec![],
-                                        extent: AttachedToken::empty(),
-                                    },
-                                    Expr::CompoundIdentifier(identifiers) => Function {
-                                        name: ObjectName::from(identifiers),
-                                        uses_odbc_syntax: false,
-                                        parameters: FunctionArguments::None,
-                                        args: FunctionArguments::None,
-                                        filter: None,
-                                        nth_value_order: None,
-                                        null_treatment: None,
-                                        over: None,
-                                        within_group: vec![],
-                                        extent: AttachedToken::empty(),
-                                    },
-                                    _ => {
-                                        return parser_err!(
-                                            "Not a PL/SQL procedure invocation",
-                                            parser.peek_token().span.start
-                                        );
-                                    }
-                                };
-                                Ok(Statement::PlSqlProcedureCall(function))
-                            })? {
-                                return Ok(call);
+                            if let Some(call) = self
+                                .maybe_parse(|parser| parser.parse_oracle_procedure_invocation())?
+                            {
+                                return Ok(Statement::PlSqlProcedureCall(call));
                             }
                         }
                         self.advance_token(); // Re-consume the token for error message
@@ -5086,38 +5052,26 @@ impl<'a> Parser<'a> {
                         Keyword::MERGE,
                     ])
                     .is_some()
-                || self.peek_token_ref().token == BorrowedToken::LParen
             {
                 // PL/pgSQL query loop over any row-returning command:
                 // FOR rec IN SELECT ... LOOP ... END LOOP
                 self.parse_plpgsql_for_in_query()?
+            } else if self.peek_token_ref().token == BorrowedToken::LParen {
+                // A parenthesized query can also be the first term of a
+                // scalar lower bound. Commit only at the range delimiter.
+                if let Some(lower) = self.maybe_parse(|parser| parser.parse_for_lower_bound())? {
+                    self.parse_for_range_tail(false, lower)?
+                } else {
+                    self.parse_plpgsql_for_in_query()?
+                }
             } else {
-                // Try to parse integer range:
-                // [REVERSE] lower..upper [BY step]
-                // [REVERSE] lower TO upper [BY step]   (compat form)
                 let reverse = self.parse_keyword(Keyword::REVERSE);
                 let lower = Box::new(self.parse_expr()?);
-
                 if self.peek_keyword(Keyword::LOOP) {
                     ForLoopVariant::CursorVariable { cursor: lower }
                 } else {
-                    if !self.parse_keyword(Keyword::TO) {
-                        self.expect_token(&BorrowedToken::DoubleDot)?;
-                    }
-
-                    let upper = Box::new(self.parse_expr()?);
-                    let step = if self.parse_keyword(Keyword::BY) {
-                        Some(Box::new(self.parse_expr()?))
-                    } else {
-                        None
-                    };
-
-                    ForLoopVariant::IntegerRange {
-                        reverse,
-                        lower,
-                        upper,
-                        step,
-                    }
+                    self.expect_for_range_separator()?;
+                    self.parse_for_range_tail(reverse, lower)?
                 }
             }
         } else {
@@ -6529,6 +6483,7 @@ impl<'a> Parser<'a> {
             | Keyword::CURRENT_ROLE
             | Keyword::CURRENT_SCHEMA
             | Keyword::SESSION_USER
+            | Keyword::SYSTEM_USER
             | Keyword::USER
                 if dialect_of!(self is PostgreSqlDialect) =>
             {
@@ -8560,7 +8515,16 @@ impl<'a> Parser<'a> {
         let expr = self.parse_expr()?;
         self.expect_keyword_is(Keyword::AS)?;
         let data_type = self.parse_data_type()?;
-        let format = self.parse_optional_cast_format()?;
+        let format = if kind == CastKind::Cast
+            && self.dialect.is::<OracleDialect>()
+            && self.parse_keyword(Keyword::DEFAULT)
+        {
+            let default = self.parse_expr()?;
+            self.expect_keywords(&[Keyword::ON, Keyword::CONVERSION, Keyword::ERROR])?;
+            Some(CastFormat::DefaultOnConversionError(Box::new(default)))
+        } else {
+            self.parse_optional_cast_format()?
+        };
         self.expect_token(&BorrowedToken::RParen)?;
         Ok(Expr::Cast {
             kind,
@@ -12685,10 +12649,19 @@ impl<'a> Parser<'a> {
                 let name = self.parse_identifier()?;
                 self.expect_keyword(Keyword::IS)?;
                 let data_type = self.parse_sql_psm_data_type()?;
+                let range = if self.parse_keyword(Keyword::RANGE) {
+                    let lower = self.parse_signed_integer()?;
+                    self.expect_token(&BorrowedToken::DoubleDot)?;
+                    let upper = self.parse_signed_integer()?;
+                    Some(PlSqlSubtypeRange { lower, upper })
+                } else {
+                    None
+                };
                 let not_null = self.parse_keywords(&[Keyword::NOT, Keyword::NULL]);
                 return Ok(PlSqlDeclaration::Subtype {
                     name,
                     data_type,
+                    range,
                     not_null,
                 });
             }
@@ -12831,6 +12804,32 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    fn parse_oracle_procedure_invocation(&self) -> Result<Function, ParserError> {
+        let name = match self.parse_expr()? {
+            Expr::Function(function) => return Ok(function),
+            Expr::Identifier(identifier) => ObjectName::from(vec![identifier]),
+            Expr::CompoundIdentifier(identifiers) => ObjectName::from(identifiers),
+            _ => {
+                return parser_err!(
+                    "Not a PL/SQL procedure invocation",
+                    self.peek_token().span.start
+                );
+            }
+        };
+        Ok(Function {
+            name,
+            uses_odbc_syntax: false,
+            parameters: FunctionArguments::None,
+            args: FunctionArguments::None,
+            filter: None,
+            nth_value_order: None,
+            null_treatment: None,
+            over: None,
+            within_group: vec![],
+            extent: AttachedToken::empty(),
+        })
+    }
+
     fn parse_oracle_create_trigger(
         &self,
         create_token: AttachedToken,
@@ -12966,6 +12965,7 @@ impl<'a> Parser<'a> {
             depth: &self.oracle_trigger_depth,
             previous,
         };
+        let body_token = AttachedToken::from(self.peek_token());
         let body = if self.parse_keywords(&[Keyword::COMPOUND, Keyword::TRIGGER]) {
             self.parse_oracle_compound_trigger_body()?
         } else if self.parse_keyword(Keyword::CALL) {
@@ -12975,7 +12975,7 @@ impl<'a> Parser<'a> {
                     self.peek_token().span.start
                 );
             }
-            OracleTriggerBody::Call(self.parse_expr()?)
+            OracleTriggerBody::Call(Expr::Function(self.parse_oracle_procedure_invocation()?))
         } else {
             OracleTriggerBody::Block(self.parse_sql_psm_block()?)
         };
@@ -12997,6 +12997,7 @@ impl<'a> Parser<'a> {
             ordering,
             enabled,
             when,
+            body_token,
             body,
         }))
     }
@@ -13729,6 +13730,7 @@ impl<'a> Parser<'a> {
         let parameters = if self.consume_token(&BorrowedToken::LParen) {
             let parameters = self.parse_comma_separated(|parser| {
                 let name = parser.parse_identifier()?;
+                let _ = parser.parse_keyword(Keyword::IN);
                 parser.parse_sql_psm_variable_declaration_after_name(name)
             })?;
             self.expect_token(&BorrowedToken::RParen)?;
@@ -13741,8 +13743,12 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        self.expect_keyword(Keyword::IS)?;
-        let query = self.parse_query()?;
+        let query = if return_type.is_some() && self.peek_token() == BorrowedToken::SemiColon {
+            None
+        } else {
+            self.expect_keyword(Keyword::IS)?;
+            Some(self.parse_query()?)
+        };
         Ok(PlSqlDeclaration::Cursor {
             name,
             parameters,
@@ -17980,6 +17986,50 @@ impl<'a> Parser<'a> {
                     (columns, constraints, likes, vec![])
                 }
             }
+        } else if self.dialect.is::<OracleDialect>()
+            && self.peek_token().token == BorrowedToken::LParen
+        {
+            // Like a partition's elements, these columns declare options but
+            // take their types from another row, here the query's output.
+            let elements = self.maybe_parse(|parser| {
+                let elements = parser.parse_typed_table_elements()?;
+                if !parser.peek_keyword(Keyword::AS)
+                    || !elements
+                        .iter()
+                        .any(|e| matches!(e, TypedTableElement::Column(_)))
+                {
+                    return parser.expected(
+                        "a column list followed by AS",
+                        parser.peek_token(),
+                    );
+                }
+                Ok(elements)
+            })?;
+            if let Some(elements) = elements {
+                let mut constraints = Vec::new();
+                for element in elements {
+                    match element {
+                        TypedTableElement::Column(column) => {
+                            self.refuse_oracle_reserved_name(
+                                &column.name,
+                                OracleNamePosition::Column,
+                            )?;
+                            if column.with_options {
+                                return self.expected(
+                                    "a query-derived column without WITH OPTIONS",
+                                    self.peek_token(),
+                                );
+                            }
+                            partition_columns.push(column);
+                        }
+                        TypedTableElement::Constraint(constraint) => constraints.push(constraint),
+                    }
+                }
+                (vec![], constraints, vec![], vec![])
+            } else {
+                let (columns, constraints) = self.parse_columns()?;
+                (columns, constraints, vec![], vec![])
+            }
         } else {
             let (columns, constraints) = self.parse_columns()?;
             (columns, constraints, vec![], vec![])
@@ -20364,6 +20414,32 @@ impl<'a> Parser<'a> {
             && self.parse_keywords(&[Keyword::SET, Keyword::UNUSED])
         {
             self.parse_oracle_set_unused_columns()?
+        } else if self.dialect.is::<OracleDialect>()
+            && (self.peek_keyword(Keyword::DROP) || self.peek_keyword(Keyword::TRUNCATE))
+            && self.nth_token_is_keyword(1, Keyword::PARTITION)
+        {
+            let drop_partition = self.peek_keyword(Keyword::DROP);
+            self.advance_token();
+            self.expect_keyword(Keyword::PARTITION)?;
+            let partition_name = self.parse_identifier()?;
+            let update_indexes = if self.parse_keyword(Keyword::UPDATE) {
+                let global = self.parse_keyword(Keyword::GLOBAL);
+                self.expect_keyword(Keyword::INDEXES)?;
+                Some(global)
+            } else {
+                None
+            };
+            if drop_partition {
+                AlterTableOperation::DropPartition {
+                    partition_name,
+                    update_indexes,
+                }
+            } else {
+                AlterTableOperation::TruncatePartition {
+                    partition_name,
+                    update_indexes,
+                }
+            }
         } else if self.parse_keyword(Keyword::DROP) {
             if self.parse_keywords(&[Keyword::IF, Keyword::EXISTS, Keyword::PARTITION]) {
                 self.expect_token(&BorrowedToken::LParen)?;
@@ -20753,6 +20829,17 @@ impl<'a> Parser<'a> {
     }
 
     pub fn parse_alter(&self) -> Result<Statement, ParserError> {
+        if self.parse_keyword(Keyword::EXTENSION) {
+            let token = self.get_alter_token();
+            let name = self.parse_identifier()?;
+            self.expect_keywords(&[Keyword::SET, Keyword::SCHEMA])?;
+            let new_schema = self.parse_identifier()?;
+            return Ok(Statement::AlterExtensionSetSchema {
+                token,
+                name,
+                new_schema,
+            });
+        }
         if self.parse_keywords(&[Keyword::LARGE, Keyword::OBJECT]) {
             let token = self.get_alter_token();
             let value = self.parse_literal_uint()?;
@@ -20983,6 +21070,10 @@ impl<'a> Parser<'a> {
             OracleAlterPlSqlUnitAction::Enable
         } else if self.parse_keyword(Keyword::DISABLE) {
             OracleAlterPlSqlUnitAction::Disable
+        } else if kind == OraclePlSqlUnitKind::Trigger
+            && self.parse_keywords(&[Keyword::RENAME, Keyword::TO])
+        {
+            OracleAlterPlSqlUnitAction::RenameTo(self.parse_identifier()?)
         } else if self.parse_keyword(Keyword::EDITIONABLE) {
             OracleAlterPlSqlUnitAction::Editionable(true)
         } else if self.parse_keyword(Keyword::NONEDITIONABLE) {
@@ -21053,7 +21144,7 @@ impl<'a> Parser<'a> {
             token,
             name,
             if_exists,
-            sequence_options: self.parse_sequence_options()?,
+            sequence_options: self.parse_standalone_sequence_options()?,
             operation: None,
         })
     }
@@ -29795,6 +29886,23 @@ impl<'a> Parser<'a> {
         // VARIADIC is a fully reserved word in PostgreSQL, so greedy
         // consumption cannot shadow an identifier there.
         if self.features.supports_variadic_function_args && self.parse_keyword(Keyword::VARIADIC) {
+            // The label precedes the whole named argument. Consume its name
+            // before parsing the expression so := cannot become an assignment.
+            if matches!(self.peek_token_ref().token, BorrowedToken::Word(_))
+                && matches!(
+                    self.peek_nth_token_ref(1).token,
+                    BorrowedToken::RArrow | BorrowedToken::Assignment
+                )
+            {
+                let name = self.parse_identifier()?;
+                let operator = self.parse_function_named_arg_operator()?;
+                let arg = self.parse_expr()?;
+                return Ok(FunctionArg::NamedVariadic {
+                    name,
+                    arg,
+                    operator,
+                });
+            }
             return Ok(FunctionArg::Variadic(self.parse_wildcard_expr()?.into()));
         }
 
@@ -32258,8 +32366,45 @@ impl<'a> Parser<'a> {
             unlogged,
             if_not_exists,
             name,
-            sequence_options: self.parse_sequence_options()?,
+            sequence_options: self.parse_standalone_sequence_options()?,
         })
+    }
+
+    /// Additional option spellings for standalone Oracle sequence
+    /// declarations. None of them reserves a new keyword.
+    fn parse_standalone_sequence_options(&self) -> Result<Vec<SequenceOptions>, ParserError> {
+        if !self.dialect.is::<OracleDialect>() {
+            return self.parse_sequence_options();
+        }
+        let mut options = vec![];
+        loop {
+            let option = if self.consume_oracle_words(&["KEEP"]) {
+                SequenceOptions::Keep
+            } else if self.consume_oracle_words(&["NOKEEP"]) {
+                SequenceOptions::NoKeep
+            } else if self.consume_oracle_words(&["SCALE"]) {
+                let extend = if self.consume_oracle_words(&["EXTEND"]) {
+                    Some(true)
+                } else if self.consume_oracle_words(&["NOEXTEND"]) {
+                    Some(false)
+                } else {
+                    None
+                };
+                SequenceOptions::Scale { extend }
+            } else if self.consume_oracle_words(&["NOSCALE"]) {
+                SequenceOptions::NoScale
+            } else if self.consume_oracle_words(&["SESSION"]) {
+                SequenceOptions::Session
+            } else if self.consume_oracle_words(&["GLOBAL"]) {
+                SequenceOptions::Global
+            } else if let Some(option) = self.parse_sequence_option()? {
+                option
+            } else {
+                break;
+            };
+            options.push(option);
+        }
+        Ok(options)
     }
 
     /// Parse the options of `CREATE SEQUENCE`, `ALTER SEQUENCE` or an identity
@@ -32649,6 +32794,81 @@ impl<'a> Parser<'a> {
 
     /// Parse `PARTITION BY { RANGE | LIST | HASH } ( key_def, ... )`
     fn parse_partition_by_clause(&self) -> Result<PartitionByClause, ParserError> {
+        let (strategy, columns) = self.parse_partition_key()?;
+        let oracle = self.dialect.is::<OracleDialect>();
+        let interval = if oracle
+            && strategy == PartitionStrategy::Range
+            && self.parse_keyword(Keyword::INTERVAL)
+        {
+            self.expect_token(&BorrowedToken::LParen)?;
+            let interval = self.parse_expr()?;
+            self.expect_token(&BorrowedToken::RParen)?;
+            Some(interval)
+        } else {
+            None
+        };
+        let subpartition_by = if oracle && self.consume_oracle_words(&["SUBPARTITION", "BY"]) {
+            let (strategy, columns) = self.parse_partition_key()?;
+            if strategy == PartitionStrategy::Reference {
+                return Err(self.error_at_last("expected RANGE, LIST or HASH for SUBPARTITION BY"));
+            }
+            let hash_partitions = self.parse_subpartition_count(&strategy)?;
+            let partitions = if hash_partitions.is_none()
+                && self.consume_oracle_words(&["SUBPARTITION", "TEMPLATE"])
+            {
+                self.parse_oracle_partition_definitions(&strategy, true, None)?
+            } else {
+                vec![]
+            };
+            Some(Box::new(PartitionByClause {
+                strategy,
+                columns,
+                interval: None,
+                hash_partitions,
+                partitions,
+                subpartition_by: None,
+            }))
+        } else {
+            None
+        };
+        let hash_partitions = if oracle
+            && strategy == PartitionStrategy::Hash
+            && self.parse_keyword(Keyword::PARTITIONS)
+        {
+            Some(self.parse_literal_uint()?)
+        } else {
+            None
+        };
+        let partitions = if oracle
+            && hash_partitions.is_none()
+            && strategy != PartitionStrategy::Reference
+            && (interval.is_some()
+                || subpartition_by.is_some()
+                || self.peek_token().token == BorrowedToken::LParen
+                    && matches!(
+                        &self.peek_nth_token(1).token,
+                        BorrowedToken::Word(word) if word.keyword == Keyword::PARTITION
+                    ))
+        {
+            self.parse_oracle_partition_definitions(
+                &strategy,
+                false,
+                subpartition_by.as_ref().map(|sub| &sub.strategy),
+            )?
+        } else {
+            vec![]
+        };
+        Ok(PartitionByClause {
+            strategy,
+            columns,
+            interval,
+            partitions,
+            hash_partitions,
+            subpartition_by,
+        })
+    }
+
+    fn parse_partition_key(&self) -> Result<(PartitionStrategy, Vec<PartitionKeyDef>), ParserError> {
         let strategy = if self.parse_keyword(Keyword::RANGE) {
             PartitionStrategy::Range
         } else if self.parse_keyword(Keyword::LIST) {
@@ -32725,81 +32945,91 @@ impl<'a> Parser<'a> {
         })?;
         self.expect_token(&BorrowedToken::RParen)?;
 
-        let interval = if self.dialect.is::<OracleDialect>()
-            && strategy == PartitionStrategy::Range
-            && self.parse_keyword(Keyword::INTERVAL)
-        {
-            self.expect_token(&BorrowedToken::LParen)?;
-            let interval = self.parse_expr()?;
-            self.expect_token(&BorrowedToken::RParen)?;
-            Some(interval)
-        } else {
-            None
-        };
-        let hash_partitions = if self.dialect.is::<OracleDialect>()
-            && strategy == PartitionStrategy::Hash
-            && self.parse_keyword(Keyword::PARTITIONS)
-        {
-            Some(self.parse_expr()?)
-        } else {
-            None
-        };
-        // An interval table lists its initial range partitions; any other
-        // Oracle range, list or hash table may list its partitions.
-        let lists_partitions = interval.is_some()
-            || self.dialect.is::<OracleDialect>()
-                && hash_partitions.is_none()
-                && strategy != PartitionStrategy::Reference
-                && self.peek_token().token == BorrowedToken::LParen
-                && matches!(
-                    self.peek_nth_token(1).token,
-                    BorrowedToken::Word(ref word) if word.keyword == Keyword::PARTITION
-                );
-        let partitions = if lists_partitions {
-            self.expect_token(&BorrowedToken::LParen)?;
-            let partitions = self.parse_comma_separated(|parser| {
-                parser.expect_keyword(Keyword::PARTITION)?;
-                let name = parser.parse_object_name(false)?;
-                let bound = match strategy {
-                    PartitionStrategy::Range => {
-                        parser.expect_keywords(&[Keyword::VALUES, Keyword::LESS, Keyword::THAN])?;
-                        parser.expect_token(&BorrowedToken::LParen)?;
-                        let values = parser.parse_comma_separated(Parser::parse_expr)?;
-                        parser.expect_token(&BorrowedToken::RParen)?;
-                        OraclePartitionBound::LessThan(values)
-                    }
-                    PartitionStrategy::List => {
-                        parser.expect_keyword(Keyword::VALUES)?;
-                        parser.expect_token(&BorrowedToken::LParen)?;
-                        let bound = if parser.parse_keyword(Keyword::DEFAULT) {
-                            OraclePartitionBound::Default
-                        } else {
-                            OraclePartitionBound::In(
-                                parser.parse_comma_separated(Parser::parse_expr)?,
-                            )
-                        };
-                        parser.expect_token(&BorrowedToken::RParen)?;
-                        bound
-                    }
-                    PartitionStrategy::Hash | PartitionStrategy::Reference => {
-                        OraclePartitionBound::Hash
-                    }
-                };
-                Ok(OraclePartitionDefinition { name, bound })
-            })?;
-            self.expect_token(&BorrowedToken::RParen)?;
-            partitions
-        } else {
-            vec![]
-        };
+        Ok((strategy, columns))
+    }
 
-        Ok(PartitionByClause {
-            strategy,
-            columns,
-            interval,
-            partitions,
-            hash_partitions,
-        })
+    fn parse_subpartition_count(
+        &self,
+        strategy: &PartitionStrategy,
+    ) -> Result<Option<u64>, ParserError> {
+        if *strategy == PartitionStrategy::Hash && self.consume_oracle_words(&["SUBPARTITIONS"]) {
+            Ok(Some(self.parse_literal_uint()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn parse_oracle_partition_definitions(
+        &self,
+        strategy: &PartitionStrategy,
+        subpartition: bool,
+        sub_strategy: Option<&PartitionStrategy>,
+    ) -> Result<Vec<OraclePartitionDefinition>, ParserError> {
+        self.expect_token(&BorrowedToken::LParen)?;
+        let partitions = self.parse_comma_separated(|parser| {
+            if subpartition {
+                parser.expect_oracle_words(&["SUBPARTITION"])?;
+            } else {
+                parser.expect_keyword(Keyword::PARTITION)?;
+            }
+            let name = parser.parse_object_name(false)?;
+            let bound = match strategy {
+                PartitionStrategy::Range => {
+                    parser.expect_keywords(&[Keyword::VALUES, Keyword::LESS, Keyword::THAN])?;
+                    parser.expect_token(&BorrowedToken::LParen)?;
+                    let values = parser.parse_comma_separated(Parser::parse_expr)?;
+                    parser.expect_token(&BorrowedToken::RParen)?;
+                    OraclePartitionBound::LessThan(values)
+                }
+                PartitionStrategy::List => {
+                    parser.expect_keyword(Keyword::VALUES)?;
+                    parser.expect_token(&BorrowedToken::LParen)?;
+                    let bound = if parser.parse_keyword(Keyword::DEFAULT) {
+                        OraclePartitionBound::Default
+                    } else {
+                        OraclePartitionBound::In(parser.parse_comma_separated(Parser::parse_expr)?)
+                    };
+                    parser.expect_token(&BorrowedToken::RParen)?;
+                    bound
+                }
+                PartitionStrategy::Hash | PartitionStrategy::Reference => OraclePartitionBound::Hash,
+            };
+            let mut tablespace = None;
+            let mut compress = None;
+            loop {
+                if tablespace.is_none() && parser.parse_keyword(Keyword::TABLESPACE) {
+                    tablespace = Some(parser.parse_identifier()?);
+                } else if compress.is_none() && parser.consume_oracle_words(&["COMPRESS"]) {
+                    compress = Some(true);
+                } else if compress.is_none() && parser.consume_oracle_words(&["NOCOMPRESS"]) {
+                    compress = Some(false);
+                } else {
+                    break;
+                }
+            }
+            let mut hash_subpartitions = None;
+            let mut subpartitions = vec![];
+            if let Some(strategy) = sub_strategy {
+                hash_subpartitions = parser.parse_subpartition_count(strategy)?;
+                if hash_subpartitions.is_none()
+                    && parser.peek_token().token == BorrowedToken::LParen
+                {
+                    subpartitions =
+                        parser.parse_oracle_partition_definitions(strategy, true, None)?;
+                }
+            }
+            Ok(OraclePartitionDefinition {
+                name,
+                bound,
+                subpartition,
+                tablespace,
+                compress,
+                hash_subpartitions,
+                subpartitions,
+            })
+        })?;
+        self.expect_token(&BorrowedToken::RParen)?;
+        Ok(partitions)
     }
 
     /// Parse a `ALTER FOREIGN TABLE` statement.

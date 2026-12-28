@@ -384,6 +384,18 @@ pub enum AlterTableOperation {
         concurrently: bool,
         finalize: bool,
     },
+    /// Oracle `DROP PARTITION name [UPDATE [GLOBAL] INDEXES]`.
+    DropPartition {
+        partition_name: Ident,
+        /// `Some(true)` for GLOBAL, `Some(false)` for UPDATE INDEXES.
+        update_indexes: Option<bool>,
+    },
+    /// Oracle `TRUNCATE PARTITION name [UPDATE [GLOBAL] INDEXES]`.
+    TruncatePartition {
+        partition_name: Ident,
+        /// `Some(true)` for GLOBAL, `Some(false)` for UPDATE INDEXES.
+        update_indexes: Option<bool>,
+    },
     /// `ALTER TABLE ... SPLIT PARTITION name INTO (...)`
     SplitPartition {
         partition_name: ObjectName,
@@ -915,6 +927,26 @@ impl fmt::Display for AlterTableOperation {
                     write!(f, " FINALIZE")?;
                 }
                 Ok(())
+            }
+            AlterTableOperation::DropPartition {
+                partition_name,
+                update_indexes,
+            }
+            | AlterTableOperation::TruncatePartition {
+                partition_name,
+                update_indexes,
+            } => {
+                let action = if matches!(self, AlterTableOperation::DropPartition { .. }) {
+                    "DROP"
+                } else {
+                    "TRUNCATE"
+                };
+                write!(f, "{action} PARTITION {partition_name}")?;
+                match update_indexes {
+                    Some(true) => f.write_str(" UPDATE GLOBAL INDEXES"),
+                    Some(false) => f.write_str(" UPDATE INDEXES"),
+                    None => Ok(()),
+                }
             }
             AlterTableOperation::SplitPartition {
                 partition_name,
@@ -3095,7 +3127,10 @@ pub struct PartitionByClause {
     /// interval table, or the partitions a range, list or hash table lists.
     pub partitions: Vec<OraclePartitionDefinition>,
     /// Oracle hash partitioning's `PARTITIONS n`.
-    pub hash_partitions: Option<Expr>,
+    pub hash_partitions: Option<u64>,
+    /// Oracle composite partitioning. The inner clause's definitions are
+    /// its SUBPARTITION TEMPLATE, its count is the default SUBPARTITIONS.
+    pub subpartition_by: Option<Box<PartitionByClause>>,
 }
 
 impl fmt::Display for PartitionByClause {
@@ -3108,6 +3143,24 @@ impl fmt::Display for PartitionByClause {
         )?;
         if let Some(interval) = &self.interval {
             write!(f, " INTERVAL ({interval})")?;
+        }
+        if let Some(sub) = &self.subpartition_by {
+            write!(
+                f,
+                " SUBPARTITION BY {} ({})",
+                sub.strategy,
+                display_comma_separated(&sub.columns)
+            )?;
+            if let Some(count) = sub.hash_partitions {
+                write!(f, " SUBPARTITIONS {count}")?;
+            }
+            if !sub.partitions.is_empty() {
+                write!(
+                    f,
+                    " SUBPARTITION TEMPLATE ({})",
+                    display_comma_separated(&sub.partitions)
+                )?;
+            }
         }
         if let Some(count) = &self.hash_partitions {
             write!(f, " PARTITIONS {count}")?;
@@ -3146,10 +3199,18 @@ impl fmt::Display for PartitionStrategy {
 pub struct OraclePartitionDefinition {
     pub name: ObjectName,
     pub bound: OraclePartitionBound,
+    pub subpartition: bool,
+    pub tablespace: Option<Ident>,
+    pub compress: Option<bool>,
+    pub hash_subpartitions: Option<u64>,
+    pub subpartitions: Vec<OraclePartitionDefinition>,
 }
 
 impl fmt::Display for OraclePartitionDefinition {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if self.subpartition {
+            f.write_str("SUB")?;
+        }
         write!(f, "PARTITION {}", self.name)?;
         match &self.bound {
             OraclePartitionBound::LessThan(values) => {
@@ -3160,7 +3221,20 @@ impl fmt::Display for OraclePartitionDefinition {
             }
             OraclePartitionBound::Default => write!(f, " VALUES (DEFAULT)"),
             OraclePartitionBound::Hash => Ok(()),
+        }?;
+        if let Some(tablespace) = &self.tablespace {
+            write!(f, " TABLESPACE {tablespace}")?;
         }
+        if let Some(compress) = self.compress {
+            f.write_str(if compress { " COMPRESS" } else { " NOCOMPRESS" })?;
+        }
+        if let Some(count) = self.hash_subpartitions {
+            write!(f, " SUBPARTITIONS {count}")?;
+        }
+        if !self.subpartitions.is_empty() {
+            write!(f, " ({})", display_comma_separated(&self.subpartitions))?;
+        }
+        Ok(())
     }
 }
 
@@ -3298,9 +3372,9 @@ pub struct CreateTable {
     pub access_method: Option<Ident>,
     /// PostgreSQL `PARTITION OF parent_table`
     pub partition_of: Option<ObjectName>,
-    /// The columns a `PARTITION OF` element list names: each is a column of
-    /// the parent the partition attaches options to. Its table constraints
-    /// are in `constraints`.
+    /// Columns with options whose types another row supplies: the parent's
+    /// columns for `PARTITION OF`, or the query's columns in order for
+    /// Oracle `CREATE TABLE ... AS`. Table constraints are in `constraints`.
     pub partition_columns: Vec<TypedTableColumn>,
     /// PostgreSQL partition bound spec (`FOR VALUES ...` or `DEFAULT`)
     pub partition_bound: Option<PartitionBoundSpec>,

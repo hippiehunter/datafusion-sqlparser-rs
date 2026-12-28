@@ -247,8 +247,19 @@ fn oracle_table_organization_clause_parses() {
     ));
 }
 
-/// Oracle-only argument syntax that the engine refuses by name must reach it
-/// as a call of the named function rather than fail to parse.
+#[test]
+fn oracle_conversion_defaults_round_trip_only_in_oracle() {
+    for sql in [
+        "SELECT CAST(x AS NUMBER DEFAULT 0 ON CONVERSION ERROR) FROM dual",
+        "SELECT TO_DATE(x DEFAULT '2024-01-01' ON CONVERSION ERROR, 'YYYY-MM-DD') FROM dual",
+    ] {
+        let parsed = parse_one(sql);
+        assert_eq!(parse_one(&parsed.to_string()), parsed);
+        assert!(Parser::parse_sql(&PostgreSqlDialect {}, sql).is_err());
+    }
+}
+
+/// Oracle-only argument syntax reaches the planner as a call of the named function.
 #[test]
 fn oracle_conversion_transform_and_xml_query_calls_parse_as_their_functions() {
     for (sql, function) in [
@@ -1091,7 +1102,7 @@ fn oracle_plsql_type_and_cursor_declarations_are_typed() {
         PlSqlDeclaration::Cursor {
             parameters,
             return_type: Some(sqlparser::ast::SqlPsmDataType::RowTypeOf(_)),
-            query,
+            query: Some(query),
             ..
         } if parameters.len() == 1 && matches!(query.body.as_ref(), SetExpr::Select(_))
     ));
@@ -4895,6 +4906,15 @@ fn oracle_range_list_and_hash_partition_definitions_are_typed() {
     for sql in [
         "CREATE TABLE t (id NUMBER) PARTITION BY RANGE(id) (PARTITION p1 VALUES LESS THAN(10))",
         "CREATE TABLE t (g VARCHAR2(5)) PARTITION BY LIST(g) (PARTITION p1 VALUES('a'), PARTITION p2 VALUES(DEFAULT))",
+        "CREATE TABLE t (id NUMBER, d NUMBER) PARTITION BY RANGE (id) SUBPARTITION BY HASH (d) SUBPARTITIONS 2 (PARTITION p VALUES LESS THAN (10) TABLESPACE users COMPRESS, PARTITION q VALUES LESS THAN (MAXVALUE) SUBPARTITIONS 3)",
+        "CREATE TABLE t (id NUMBER, d NUMBER) PARTITION BY LIST (id, d) SUBPARTITION BY LIST (d) (PARTITION p VALUES ((1, 2), (2, 1)) (SUBPARTITION s VALUES (2), SUBPARTITION r VALUES (DEFAULT)))",
+        "CREATE TABLE t (id NUMBER, d NUMBER) PARTITION BY HASH (id) SUBPARTITION BY RANGE (d) SUBPARTITION TEMPLATE (SUBPARTITION s VALUES LESS THAN (MAXVALUE)) PARTITIONS 2",
+        "ALTER TABLE t DROP PARTITION p UPDATE INDEXES",
+        "ALTER TABLE t DROP PARTITION \"CaseSensitive\" UPDATE GLOBAL INDEXES",
+        "ALTER TABLE t DROP PARTITION p",
+        "ALTER TABLE t TRUNCATE PARTITION p UPDATE INDEXES",
+        "ALTER TABLE t TRUNCATE PARTITION p UPDATE GLOBAL INDEXES",
+        "ALTER TABLE t TRUNCATE PARTITION p",
         "CREATE TABLE t (id NUMBER) PARTITION BY HASH(id) PARTITIONS 2",
     ] {
         let statement = parse_one(sql);

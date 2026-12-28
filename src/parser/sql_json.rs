@@ -47,19 +47,6 @@ use crate::{
     tokenizer::BorrowedToken,
 };
 
-/// Oracle conversion functions that take `DEFAULT <value> ON CONVERSION ERROR`
-/// after their first argument.
-const ORACLE_CONVERSION_ERROR_FUNCTIONS: &[&str] = &[
-    "TO_NUMBER",
-    "TO_BINARY_FLOAT",
-    "TO_BINARY_DOUBLE",
-    "TO_DATE",
-    "TO_TIMESTAMP",
-    "TO_TIMESTAMP_TZ",
-    "TO_DSINTERVAL",
-    "TO_YMINTERVAL",
-];
-
 /// An Oracle vector function whose arguments after the first include
 /// keywords ([`Parser::parse_oracle_vector_function_arguments`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,7 +102,7 @@ impl Parser<'_> {
             return Ok(None);
         }
         let typed = unquoted_single_name_is_one_of(name, ORACLE_TYPED_ARGUMENT_FUNCTIONS);
-        if !typed && !unquoted_single_name_is_one_of(name, ORACLE_CONVERSION_ERROR_FUNCTIONS) {
+        if !typed && !name.is_oracle_conversion() {
             return Ok(None);
         }
         let clause = if typed { Keyword::AS } else { Keyword::DEFAULT };

@@ -460,6 +460,38 @@ impl Parser<'_> {
         Ok(targets)
     }
 
+    pub(super) fn parse_for_lower_bound(&self) -> Result<Box<Expr>, ParserError> {
+        let lower = Box::new(self.parse_expr()?);
+        self.expect_for_range_separator()?;
+        Ok(lower)
+    }
+
+    pub(super) fn expect_for_range_separator(&self) -> Result<(), ParserError> {
+        if !self.parse_keyword(Keyword::TO) {
+            self.expect_token(&BorrowedToken::DoubleDot)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn parse_for_range_tail(
+        &self,
+        reverse: bool,
+        lower: Box<Expr>,
+    ) -> Result<ForLoopVariant, ParserError> {
+        let upper = Box::new(self.parse_expr()?);
+        let step = if self.parse_keyword(Keyword::BY) {
+            Some(Box::new(self.parse_expr()?))
+        } else {
+            None
+        };
+        Ok(ForLoopVariant::IntegerRange {
+            reverse,
+            lower,
+            upper,
+            step,
+        })
+    }
+
     /// Parse the query of `FOR target IN query LOOP`.
     ///
     /// The query is any SQL command that returns rows, so `INSERT`, `UPDATE`,
@@ -478,6 +510,7 @@ impl Parser<'_> {
         let parser = self.sub_parser(self.take_tokens_before_loop_body()?);
         parser
             .parse_plpgsql_for_query_source()
+            .and_then(|source| parser.expect_token(&BorrowedToken::EOF).map(|_| source))
             .map_err(|error| parser.settle_error(error))
     }
 

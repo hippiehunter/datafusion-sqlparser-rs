@@ -1048,6 +1048,27 @@ fn test_open_scroll_option_requires_for() {
 }
 
 #[test]
+fn parenthesized_for_bounds_require_a_range_separator() {
+    let block = function_block(
+        "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql \
+         AS $$ DECLARE r record; BEGIN FOR i IN (SELECT 1) + 2 .. 9 BY 3 LOOP NULL; END LOOP; \
+         FOR r IN (SELECT 1) LOOP NULL; END LOOP; END $$",
+    );
+    let [Statement::For(range), Statement::For(query)] = &block.statements[..] else {
+        panic!("expected two FOR loops");
+    };
+    assert!(matches!(
+        range.variant,
+        ForLoopVariant::IntegerRange { step: Some(_), .. }
+    ));
+    assert!(matches!(query.variant, ForLoopVariant::InQuery(_)));
+    assert!(try_parse_pg(
+        "DO $$ DECLARE r record; BEGIN FOR r IN (SELECT 1) + 2 LOOP NULL; END LOOP; END $$"
+    )
+    .is_err());
+}
+
+#[test]
 fn test_for_over_query() {
     let block = function_block(
         "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql \

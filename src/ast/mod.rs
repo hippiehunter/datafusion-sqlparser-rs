@@ -665,6 +665,8 @@ impl fmt::Display for StructField {
 pub enum CastFormat {
     Value(Value),
     ValueAtTimeZone(Value, Value),
+    /// Oracle's recovery expression, evaluated only on a conversion failure.
+    DefaultOnConversionError(Box<Expr>),
 }
 
 /// An element of a JSON path.
@@ -2180,6 +2182,9 @@ impl fmt::Display for CastFormat {
         match self {
             CastFormat::Value(v) => write!(f, "{v}"),
             CastFormat::ValueAtTimeZone(v, tz) => write!(f, "{v} AT TIME ZONE {tz}"),
+            CastFormat::DefaultOnConversionError(value) => {
+                write!(f, "DEFAULT {value} ON CONVERSION ERROR")
+            }
         }
     }
 }
@@ -2613,7 +2618,11 @@ impl fmt::Display for Expr {
             } => match kind {
                 CastKind::Cast => {
                     if let Some(format) = format {
-                        write!(f, "CAST({expr} AS {data_type} FORMAT {format})")
+                        let prefix = match format {
+                            CastFormat::DefaultOnConversionError(_) => "",
+                            _ => "FORMAT ",
+                        };
+                        write!(f, "CAST({expr} AS {data_type} {prefix}{format})")
                     } else {
                         write!(f, "CAST({expr} AS {data_type})")
                     }
@@ -4696,6 +4705,7 @@ pub enum OracleAlterPlSqlUnitAction {
     },
     Enable,
     Disable,
+    RenameTo(Ident),
     Editionable(bool),
 }
 
@@ -4756,6 +4766,8 @@ pub struct OracleCreateTrigger {
     pub ordering: Option<OracleTriggerOrdering>,
     pub enabled: Option<bool>,
     pub when: Option<Expr>,
+    /// Oracle reports compiler positions relative to the trigger body.
+    pub body_token: AttachedToken,
     pub body: OracleTriggerBody,
 }
 
@@ -5003,11 +5015,20 @@ pub struct OracleCreateLibrary {
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub struct PlSqlSubtypeRange {
+    pub lower: i64,
+    pub upper: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub enum PlSqlDeclaration {
     Variable(SqlPsmDeclaration),
     Subtype {
         name: Ident,
         data_type: SqlPsmDataType,
+        range: Option<PlSqlSubtypeRange>,
         not_null: bool,
     },
     RecordType {
@@ -5028,7 +5049,8 @@ pub enum PlSqlDeclaration {
         name: Ident,
         parameters: Vec<SqlPsmDeclaration>,
         return_type: Option<SqlPsmDataType>,
-        query: Box<Query>,
+        /// A heading in a package specification leaves the query to its body.
+        query: Option<Box<Query>>,
     },
     Exception {
         name: Ident,
@@ -5442,6 +5464,7 @@ impl fmt::Display for OracleAlterPlSqlUnit {
             }
             OracleAlterPlSqlUnitAction::Enable => write!(f, "ENABLE"),
             OracleAlterPlSqlUnitAction::Disable => write!(f, "DISABLE"),
+            OracleAlterPlSqlUnitAction::RenameTo(name) => write!(f, "RENAME TO {name}"),
             OracleAlterPlSqlUnitAction::Editionable(value) => {
                 f.write_str(if *value { "EDITIONABLE" } else { "NONEDITIONABLE" })
             }
@@ -5838,9 +5861,13 @@ impl fmt::Display for PlSqlDeclaration {
             Self::Subtype {
                 name,
                 data_type,
+                range,
                 not_null,
             } => {
                 write!(f, "SUBTYPE {name} IS {data_type}")?;
+                if let Some(range) = range {
+                    write!(f, " RANGE {}..{}", range.lower, range.upper)?;
+                }
                 if *not_null {
                     write!(f, " NOT NULL")?;
                 }
@@ -5883,7 +5910,10 @@ impl fmt::Display for PlSqlDeclaration {
                 if let Some(return_type) = return_type {
                     write!(f, " RETURN {return_type}")?;
                 }
-                write!(f, " IS {query}")
+                if let Some(query) = query {
+                    write!(f, " IS {query}")?;
+                }
+                Ok(())
             }
             Self::Exception { name } => write!(f, "{name} EXCEPTION"),
             Self::Pragma(pragma) => pragma.fmt(f),
@@ -9642,6 +9672,13 @@ pub enum Statement {
     /// ```
     /// [PostgreSQL](https://www.postgresql.org/docs/current/sql-reset.html)
     Reset(ResetStatement),
+    /// PostgreSQL `ALTER EXTENSION name SET SCHEMA new_schema`.
+    AlterExtensionSetSchema {
+        #[cfg_attr(feature = "visitor", visit(with = "visit_token"))]
+        token: AttachedToken,
+        name: Ident,
+        new_schema: Ident,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
@@ -12745,6 +12782,11 @@ impl fmt::Display for Statement {
             } => write!(f, "LOAD '{}'", value::escape_single_quote_string(filename)),
             Statement::CreateIndex(create_index) => create_index.fmt(f),
             Statement::CreateExtension(create_extension) => write!(f, "{create_extension}"),
+            Statement::AlterExtensionSetSchema {
+                name, new_schema, ..
+            } => {
+                write!(f, "ALTER EXTENSION {name} SET SCHEMA {new_schema}")
+            }
             Statement::DropExtension(drop_extension) => write!(f, "{drop_extension}"),
             Statement::CreateRole(create_role) => write!(f, "{create_role}"),
             Statement::CreateServer(stmt) => write!(f, "{stmt}"),
@@ -14205,6 +14247,15 @@ pub enum SequenceOptions {
     Order,
     /// Oracle `NOORDER`
     NoOrder,
+    /// Oracle replay, scaling, and sequence lifetime options.
+    Keep,
+    NoKeep,
+    Scale {
+        extend: Option<bool>,
+    },
+    NoScale,
+    Session,
+    Global,
     /// `OWNED BY table_name.column_name`, or `OWNED BY NONE` without a name.
     OwnedBy(Option<ObjectName>),
     /// PostgreSQL identity column option naming the backing sequence:
@@ -14262,6 +14313,16 @@ impl fmt::Display for SequenceOptions {
             SequenceOptions::NoCycle => write!(f, " NO CYCLE"),
             SequenceOptions::Order => write!(f, " ORDER"),
             SequenceOptions::NoOrder => write!(f, " NOORDER"),
+            SequenceOptions::Keep => write!(f, " KEEP"),
+            SequenceOptions::NoKeep => write!(f, " NOKEEP"),
+            SequenceOptions::Scale { extend } => f.write_str(match extend {
+                Some(true) => " SCALE EXTEND",
+                Some(false) => " SCALE NOEXTEND",
+                None => " SCALE",
+            }),
+            SequenceOptions::NoScale => write!(f, " NOSCALE"),
+            SequenceOptions::Session => write!(f, " SESSION"),
+            SequenceOptions::Global => write!(f, " GLOBAL"),
             SequenceOptions::OwnedBy(Some(column)) => write!(f, " OWNED BY {column}"),
             SequenceOptions::OwnedBy(None) => write!(f, " OWNED BY NONE"),
             SequenceOptions::Logged => write!(f, " LOGGED"),
@@ -15483,6 +15544,19 @@ pub enum FunctionArg {
     Descriptor(Descriptor),
     /// SQL:2016 PTF COLUMNS clause
     Columns(Vec<PtfColumn>),
+    /// PostgreSQL `VARIADIC name => array` or `VARIADIC name := array`.
+    NamedVariadic {
+        name: Ident,
+        arg: Expr,
+        operator: FunctionArgOperator,
+    },
+}
+
+impl FunctionArg {
+    /// Whether this argument explicitly supplies the variadic array.
+    pub fn is_variadic(&self) -> bool {
+        matches!(self, Self::Variadic(_) | Self::NamedVariadic { .. })
+    }
 }
 
 impl fmt::Display for FunctionArg {
@@ -15500,6 +15574,13 @@ impl fmt::Display for FunctionArg {
             } => write!(f, "{name} {operator} {arg}"),
             FunctionArg::Unnamed(unnamed_arg) => write!(f, "{unnamed_arg}"),
             FunctionArg::Variadic(arg) => write!(f, "VARIADIC {arg}"),
+            FunctionArg::NamedVariadic {
+                name,
+                arg,
+                operator,
+            } => {
+                write!(f, "VARIADIC {name} {operator} {arg}")
+            }
             FunctionArg::Table(table_arg) => write!(f, "{table_arg}"),
             FunctionArg::Descriptor(descriptor) => write!(f, "{descriptor}"),
             FunctionArg::Columns(columns) => {
@@ -15705,13 +15786,35 @@ pub struct Function {
     pub extent: AttachedToken,
 }
 
+impl ObjectName {
+    pub(crate) fn is_oracle_conversion(&self) -> bool {
+        matches!(self.0.as_slice(), [ObjectNamePart::Identifier(name)]
+            if name.quote_style.is_none() && [
+                "TO_NUMBER", "TO_BINARY_FLOAT", "TO_BINARY_DOUBLE", "TO_DATE",
+                "TO_TIMESTAMP", "TO_TIMESTAMP_TZ", "TO_DSINTERVAL", "TO_YMINTERVAL",
+            ].iter().any(|candidate| name.value.eq_ignore_ascii_case(candidate)))
+    }
+}
+
 impl fmt::Display for Function {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         if self.uses_odbc_syntax {
             write!(f, "{{fn ")?;
         }
 
-        write!(f, "{}{}{}", self.name, self.parameters, self.args)?;
+        if let Some((args, default)) = self.oracle_conversion_default() {
+            write!(
+                f,
+                "{}{}({} DEFAULT {default} ON CONVERSION ERROR",
+                self.name, self.parameters, args[0]
+            )?;
+            for arg in &args[1..] {
+                write!(f, ", {arg}")?;
+            }
+            f.write_str(")")?;
+        } else {
+            write!(f, "{}{}{}", self.name, self.parameters, self.args)?;
+        }
 
         if !self.within_group.is_empty() {
             write!(
@@ -15793,6 +15896,23 @@ impl fmt::Display for OracleDecodeArgumentsError {
 impl std::error::Error for OracleDecodeArgumentsError {}
 
 impl Function {
+    /// The positional arguments and error default of an Oracle conversion.
+    /// SQL/JSON shares the clause representation but not the syntax.
+    pub fn oracle_conversion_default(&self) -> Option<(&[FunctionArg], &Expr)> {
+        let FunctionArguments::List(list) = &self.args else {
+            return None;
+        };
+        let [FunctionArgumentClause::JsonOnError(JsonOnBehavior::Default(value))] =
+            list.clauses.as_slice()
+        else {
+            return None;
+        };
+        if list.args.is_empty() || !self.name.is_oracle_conversion() {
+            return None;
+        }
+        Some((&list.args, value))
+    }
+
     /// Return the typed Oracle `DECODE` argument shape when this is an
     /// unqualified, unquoted, Oracle-folded `DECODE` call.
     ///

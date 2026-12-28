@@ -389,7 +389,8 @@ impl Spanned for Statement {
             Statement::AlterType(alter_type) => alter_type.token.0,
             Statement::AlterRole { token, .. } => token.0,
             Statement::AlterSystem { token, .. } => token.0,
-            Statement::AlterLargeObject { token, .. } => token.0,
+            Statement::AlterLargeObject { token, .. }
+            | Statement::AlterExtensionSetSchema { token, .. } => token.0,
             Statement::AlterDatabase { token, .. } => token.0,
             Statement::AlterSequence { token, .. } => token.0,
             Statement::Drop { drop_token, .. } => drop_token.0,
@@ -1498,6 +1499,8 @@ impl Spanned for AlterTableOperation {
             }
             AlterTableOperation::AttachPartition { partition_name, .. } => partition_name.span(),
             AlterTableOperation::DetachPartition { partition_name, .. } => partition_name.span(),
+            AlterTableOperation::DropPartition { partition_name, .. }
+            | AlterTableOperation::TruncatePartition { partition_name, .. } => partition_name.span(),
             AlterTableOperation::SplitPartition { partition_name, .. } => partition_name.span(),
             AlterTableOperation::MergePartitions { partitions, into } => union_spans(
                 partitions
@@ -2988,6 +2991,7 @@ impl Spanned for FunctionArg {
             } => name.span.union(&arg.span()),
             FunctionArg::Unnamed(arg) => arg.span(),
             FunctionArg::Variadic(arg) => arg.span(),
+            FunctionArg::NamedVariadic { name, arg, .. } => name.span.union(&arg.span()),
             FunctionArg::ExprNamed {
                 name,
                 arg,
@@ -3356,9 +3360,7 @@ impl Spanned for PlSqlDeclaration {
         match self {
             Self::Variable(declaration) => declaration.span(),
             Self::Subtype {
-                name,
-                data_type,
-                not_null: _,
+                name, data_type, ..
             } => name.span().union(&data_type.span()),
             Self::RecordType { name, fields } => union_spans(
                 core::iter::once(name.span()).chain(fields.iter().map(|field| field.span())),
@@ -3392,7 +3394,7 @@ impl Spanned for PlSqlDeclaration {
                 core::iter::once(name.span())
                     .chain(parameters.iter().map(|parameter| parameter.span()))
                     .chain(return_type.iter().map(|data_type| data_type.span()))
-                    .chain(core::iter::once(query.span())),
+                    .chain(query.iter().map(|query| query.span())),
             ),
             Self::Exception { name } => name.span(),
             Self::Pragma(pragma) => pragma.span(),
