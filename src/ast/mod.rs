@@ -7076,8 +7076,8 @@ pub enum CreatePolicyCommand {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub struct PublicationTable {
-    /// Table name
-    pub name: ObjectName,
+    /// Relation and its inheritance scope.
+    pub relation: PgRelationExpr,
     /// Optional column list
     pub columns: Option<Vec<Ident>>,
     /// Optional row filter expression
@@ -7107,7 +7107,7 @@ impl PublicationTable {
 
 impl fmt::Display for PublicationTable {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}", self.name)?;
+        write!(f, "{}", self.relation)?;
         if let Some(ref columns) = self.columns {
             write!(f, " ({})", display_comma_separated(columns))?;
         }
@@ -7132,7 +7132,7 @@ impl fmt::Display for PublicationTable {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub enum PublicationObject {
-    /// `TABLE name [(col, ...)] [WHERE (expr)]`
+    /// `TABLE [ONLY] name [*] [(col, ...)] [WHERE (expr)]`
     Table(PublicationTable),
     /// `TABLES IN SCHEMA name`
     TablesInSchema(Ident),

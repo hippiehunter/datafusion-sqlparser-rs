@@ -9341,9 +9341,9 @@ fn parse_create_publication() {
         Statement::CreatePublication { for_object, .. } => {
             let tables = publication_tables(&for_object);
             assert_eq!(tables.len(), 2);
-            assert_eq!(tables[0].name.to_string(), "t1");
+            assert_eq!(tables[0].relation.to_string(), "t1");
             assert!(tables[0].columns.is_none());
-            assert_eq!(tables[1].name.to_string(), "t2");
+            assert_eq!(tables[1].relation.to_string(), "t2");
             assert!(tables[1].columns.is_none());
         }
         _ => panic!("Expected CreatePublication with Tables"),
@@ -9375,13 +9375,13 @@ fn parse_create_publication() {
         Statement::CreatePublication { for_object, .. } => {
             let tables = publication_tables(&for_object);
             assert_eq!(tables.len(), 2);
-            assert_eq!(tables[0].name.to_string(), "t1");
+            assert_eq!(tables[0].relation.to_string(), "t1");
             assert_eq!(
                 tables[0].columns,
                 Some(vec![Ident::new("col1"), Ident::new("col2")])
             );
             assert!(tables[0].row_filter.is_none());
-            assert_eq!(tables[1].name.to_string(), "t2");
+            assert_eq!(tables[1].relation.to_string(), "t2");
             assert!(tables[1].columns.is_none());
             assert!(tables[1].row_filter.is_none());
         }
@@ -9396,7 +9396,7 @@ fn parse_create_publication() {
         Statement::CreatePublication { for_object, .. } => {
             let tables = publication_tables(&for_object);
             assert_eq!(tables.len(), 2);
-            assert_eq!(tables[0].name.to_string(), "t1");
+            assert_eq!(tables[0].relation.to_string(), "t1");
             assert!(tables[0].columns.is_none());
             assert_eq!(
                 tables[0]
@@ -9406,7 +9406,7 @@ fn parse_create_publication() {
                     .as_deref(),
                 Some("a > 5")
             );
-            assert_eq!(tables[1].name.to_string(), "t2");
+            assert_eq!(tables[1].relation.to_string(), "t2");
             assert_eq!(
                 tables[1].columns,
                 Some(vec![Ident::new("col1"), Ident::new("col2")])
@@ -9458,7 +9458,7 @@ fn parse_create_publication_object_list() {
     // keyword-once spelling, and prints canonically.
     let stmt = pg_and_generic().one_statement_parses_to(
         "CREATE PUBLICATION my_pub FOR TABLE t1, TABLE t2 (id, x), TABLE ONLY t3",
-        "CREATE PUBLICATION my_pub FOR TABLE t1, t2 (id, x), t3",
+        "CREATE PUBLICATION my_pub FOR TABLE t1, t2 (id, x), ONLY t3",
     );
     match stmt {
         Statement::CreatePublication { for_object, .. } => {
@@ -9466,7 +9466,7 @@ fn parse_create_publication_object_list() {
             assert_eq!(
                 tables
                     .iter()
-                    .map(|table| table.name.to_string())
+                    .map(|table| table.relation.name.to_string())
                     .collect::<Vec<_>>(),
                 vec!["t1", "t2", "t3"]
             );
@@ -9474,6 +9474,7 @@ fn parse_create_publication_object_list() {
                 tables[1].columns,
                 Some(vec![Ident::new("id"), Ident::new("x")])
             );
+            assert!(tables[2].relation.only);
         }
         _ => panic!("Expected CreatePublication"),
     }
@@ -9489,10 +9490,10 @@ fn parse_create_publication_object_list() {
         } => {
             assert_eq!(objects.len(), 5);
             assert!(
-                matches!(&objects[0], PublicationObject::Table(table) if table.name.to_string() == "t1")
+                matches!(&objects[0], PublicationObject::Table(table) if table.relation.to_string() == "t1")
             );
             assert!(
-                matches!(&objects[1], PublicationObject::Table(table) if table.name.to_string() == "t2")
+                matches!(&objects[1], PublicationObject::Table(table) if table.relation.to_string() == "t2")
             );
             assert_eq!(
                 objects[2],
@@ -9500,7 +9501,7 @@ fn parse_create_publication_object_list() {
             );
             assert_eq!(objects[3], PublicationObject::TablesInCurrentSchema);
             assert!(
-                matches!(&objects[4], PublicationObject::Table(table) if table.name.to_string() == "t3")
+                matches!(&objects[4], PublicationObject::Table(table) if table.relation.to_string() == "t3")
             );
         }
         _ => panic!("Expected CreatePublication with a mixed object list"),
@@ -9516,6 +9517,7 @@ fn parse_create_publication_object_list() {
     );
 
     // ALTER PUBLICATION takes the same list.
+    pg_and_generic().verified_stmt("ALTER PUBLICATION my_pub DROP TABLE ONLY t1, t2 *");
     let stmt = pg_and_generic().one_statement_parses_to(
         "ALTER PUBLICATION my_pub ADD TABLE t1, TABLE t2, TABLES IN SCHEMA s1",
         "ALTER PUBLICATION my_pub ADD TABLE t1, t2, TABLES IN SCHEMA s1",

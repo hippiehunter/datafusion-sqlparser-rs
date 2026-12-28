@@ -16610,10 +16610,9 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse a single publication table object:
-    /// `relation_expr [(col, ...)] [WHERE (expr)]`. `ONLY` (partition-inheritance
-    /// control) is accepted and ignored; publications treat the relation uniformly.
+    /// `relation_expr [(col, ...)] [WHERE (expr)]`.
     fn parse_publication_table(&self) -> Result<PublicationTable, ParserError> {
-        let name = self.parse_pg_relation_expr()?.name;
+        let relation = self.parse_pg_relation_expr()?;
         let columns = if self.consume_token(&BorrowedToken::LParen) {
             let cols = self.parse_comma_separated(|p| p.parse_identifier())?;
             self.expect_token(&BorrowedToken::RParen)?;
@@ -16631,7 +16630,7 @@ impl<'a> Parser<'a> {
                 (None, AttachedToken::empty(), AttachedToken::empty())
             };
         Ok(PublicationTable {
-            name,
+            relation,
             columns,
             row_filter,
             row_filter_open_paren,
