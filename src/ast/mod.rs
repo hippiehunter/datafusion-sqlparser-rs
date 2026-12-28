@@ -11323,6 +11323,13 @@ pub enum OracleAlterOperation {
     RebuildIndex {
         online: bool,
     },
+    /// `ALTER INDEX index COALESCE [ CLEANUP [ ONLY ] ]`. `CLEANUP` removes
+    /// the entries of partitions the table no longer has from a global index,
+    /// and `ONLY` leaves the blocks of the index as they are.
+    CoalesceIndex {
+        cleanup: bool,
+        only: bool,
+    },
     SetMetadata {
         data_type: Ident,
         value: Expr,
@@ -11630,6 +11637,16 @@ impl fmt::Display for OracleAlterStatement {
                 write!(f, " REBUILD")?;
                 if *online {
                     write!(f, " ONLINE")?;
+                }
+                Ok(())
+            }
+            OracleAlterOperation::CoalesceIndex { cleanup, only } => {
+                write!(f, " COALESCE")?;
+                if *cleanup {
+                    write!(f, " CLEANUP")?;
+                }
+                if *only {
+                    write!(f, " ONLY")?;
                 }
                 Ok(())
             }

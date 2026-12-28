@@ -4122,9 +4122,17 @@ impl<'a> Parser<'a> {
                 OracleAlterOperation::AddJoinColumns { table, columns }
             }
             OracleAlterObjectType::Index => {
-                self.expect_oracle_words(&["REBUILD"])?;
-                OracleAlterOperation::RebuildIndex {
-                    online: self.consume_oracle_words(&["ONLINE"]),
+                if self.consume_oracle_words(&["COALESCE"]) {
+                    let cleanup = self.consume_oracle_words(&["CLEANUP"]);
+                    OracleAlterOperation::CoalesceIndex {
+                        cleanup,
+                        only: cleanup && self.consume_oracle_words(&["ONLY"]),
+                    }
+                } else {
+                    self.expect_oracle_words(&["REBUILD"])?;
+                    OracleAlterOperation::RebuildIndex {
+                        online: self.consume_oracle_words(&["ONLINE"]),
+                    }
                 }
             }
             OracleAlterObjectType::JsonRelationalDualityView => {

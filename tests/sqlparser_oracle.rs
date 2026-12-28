@@ -2421,6 +2421,26 @@ fn oracle_index_families_are_typed() {
         })
     ));
 
+    for (sql, cleanup, only) in [
+        ("ALTER INDEX employees_name_ix COALESCE", false, false),
+        ("ALTER INDEX employees_name_ix COALESCE CLEANUP", true, false),
+        ("ALTER INDEX employees_name_ix COALESCE CLEANUP ONLY", true, true),
+    ] {
+        let coalesced = parse_one(sql);
+        assert!(matches!(
+            &coalesced,
+            Statement::OracleAlter(sqlparser::ast::OracleAlterStatement {
+                object_type: sqlparser::ast::OracleAlterObjectType::Index,
+                operation: sqlparser::ast::OracleAlterOperation::CoalesceIndex {
+                    cleanup: parsed_cleanup,
+                    only: parsed_only,
+                },
+                ..
+            }) if (*parsed_cleanup, *parsed_only) == (cleanup, only)
+        ));
+        assert_eq!(parse_one(&coalesced.to_string()), coalesced);
+    }
+
     let renamed = parse_one(r#"ALTER INDEX hr.employees_name_ix RENAME TO "New Name""#);
     assert!(matches!(
         &renamed,
