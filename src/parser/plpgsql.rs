@@ -49,8 +49,9 @@ type CaseWhenArms = (Vec<ConditionalStatementBlock>, Vec<Option<Vec<Expr>>>);
 /// Whether `target` names something a PL/SQL `INTO` can store in: a
 /// variable or bind, a field of one, an element of a collection
 /// (`c(i)`, `r.c(i)`), an element of a collection of collections
-/// (`m(i)(j)`, which only an Oracle PL/SQL unit reads) and a field of an
-/// element (`c(i).f`, `rr(i)(j).f`).
+/// (`m(i)(j)`, which only an Oracle PL/SQL unit reads), a field of an
+/// element (`c(i).f`, `rr(i)(j).f`) and an element of a collection in one
+/// (`c(i).l(j)`, `c(i).l(j).f`), which reads as a call.
 fn is_plsql_into_target(target: &Expr) -> bool {
     match target {
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
@@ -77,6 +78,9 @@ fn is_plsql_into_target(target: &Expr) -> bool {
                                 delimiter: SubscriptDelimiter::Parentheses,
                                 ..
                             })
+                    ) || matches!(
+                        access,
+                        AccessExpr::Dot(element @ Expr::Function(_)) if is_plsql_into_target(element)
                     )
                 })
         }

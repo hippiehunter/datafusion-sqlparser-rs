@@ -149,6 +149,43 @@ fn plsql_selects_into_elements() {
     }
 }
 
+/// An element can hold a collection itself, whose element and whose methods are
+/// written behind a dot as calls: `f(1).l(3).y`, `f(1).l.EXISTS(2)`. `EXISTS` and
+/// `TRIM` are methods there, not the constructs of SQL.
+#[test]
+fn plsql_reaches_a_collection_in_an_element() {
+    for sql in ["SELECT v INTO f(1).l(3) FROM t", "SELECT v INTO f(1).l(3).y FROM t"] {
+        let block = plsql_block(&format!("BEGIN {sql}; END;"));
+        assert_eq!(block.len(), 1, "{sql}");
+        let Statement::PlStatementInto(statement) = &block[0] else {
+            panic!("{sql}: expected a statement with INTO, got {:?}", block[0]);
+        };
+        let [Expr::CompoundFieldAccess { access_chain, .. }] = statement.into.targets.as_slice()
+        else {
+            panic!("{sql}: expected one part of an element, got {:?}", statement.into.targets);
+        };
+        assert!(
+            matches!(access_chain.first(), Some(AccessExpr::Dot(Expr::Function(element)))
+                if element.name.to_string() == "L"),
+            "{sql}: {access_chain:?}"
+        );
+    }
+    for method in ["EXISTS", "TRIM", "PRIOR", "NEXT"] {
+        let sql = format!("f(1).l.{method}(2)");
+        let read = plsql_expr(&sql);
+        let Expr::CompoundFieldAccess { access_chain, .. } = &read else {
+            panic!("{sql}: expected a method of a part of an element, got {read:?}");
+        };
+        assert!(
+            matches!(access_chain.last(), Some(AccessExpr::Dot(Expr::Function(call)))
+                if call.name.to_string() == method),
+            "{sql}: {access_chain:?}"
+        );
+    }
+    let sql = "BEGIN SELECT v INTO f(1).l + 1 FROM t; END;";
+    assert!(Parser::parse_sql(&OracleDialect {}, sql).is_err(), "{sql}");
+}
+
 /// Each subscript prints as it was written: Oracle's element in
 /// parentheses, an array subscript in brackets.
 #[test]

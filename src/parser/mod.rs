@@ -7483,9 +7483,11 @@ impl<'a> Parser<'a> {
                     // special argument syntax of `SUBSTRING (x FROM y)` and
                     // its kin, the subquery operand of `EXISTS (...)`, and the
                     // `INTERVAL(p) 'value'` literal belong to the unqualified
-                    // keyword.
+                    // keyword. In Oracle they are the methods of what a
+                    // collection's element holds too (`c(1).l.EXISTS(2)`).
                     BorrowedToken::Word(word)
-                        if Self::is_all_ident(&root, &chain)
+                        if (self.dialect.is::<OracleDialect>()
+                            || Self::is_all_ident(&root, &chain))
                             && self.peek_nth_token_ref(1).token == BorrowedToken::LParen
                             && matches!(
                                 word.keyword,
