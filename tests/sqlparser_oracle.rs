@@ -23,10 +23,11 @@ use sqlparser::ast::{
     IntervalFields, JsonOnBehavior, JsonPredicateMode, JsonScalarNullPolicy, JsonScalarPolicy,
     ListQuantifier, MatchRecognizePattern, MatchRecognizeSymbol, Measure, ObjectName,
     OracleAlterOperation, OracleAlterPlSqlUnitAction, OracleCommand, OracleCreateDefinition,
-    OracleDropObjectType, OracleDropTarget, OracleIsPredicate, OracleObjectTypeElement,
+    OracleDropObjectType, OracleDropTarget, OracleIndexAttribute, OracleIndexCompression,
+    OracleIndexOptions, OracleIsPredicate, OracleLogging, OracleObjectTypeElement,
     OracleObjectTypeMethodModifier, OraclePlSqlAuthid, OracleQuota, OracleRoleIdentification,
-    OracleSetRole, OracleSetRoleItem, OracleSize, OracleSizeUnit, OracleSystemPrivilege,
-    OracleTypeDefinition, OracleUserClause, OracleVectorKeyword, PlSqlDeclaration, PlStatementInto,
+    OracleSetRole, OracleSetRoleItem, OracleSize, OracleSizeUnit, OracleStorageOption,
+    OracleStorageValue, OracleSystemPrivilege, OracleTypeDefinition, OracleUserClause, OracleVectorKeyword, PlSqlDeclaration, PlStatementInto,
     Privileges, Query, RaiseMessage, RepetitionQuantifier, RowPatternSemantics, SelectItem, SetExpr,
     SetOperator, SetQuantifier, SqlPsmDataType, Statement, StatementList, SymbolDefinition,
     TablePartition, TablePartitionSelector, UnaryOperator, Value, VectorDistanceMetric,
@@ -4898,6 +4899,133 @@ fn oracle_create_index_records_invisible() {
     assert_eq!(create.index_options, vec![sqlparser::ast::IndexOption::Invisible]);
     assert_eq!(create.to_string(), "CREATE INDEX CA_IDX ON CA_T(GRP) INVISIBLE");
     assert!(Parser::parse_sql(&PostgreSqlDialect {}, "CREATE INDEX i ON t(c) INVISIBLE").is_err());
+}
+
+/// `index_attributes` in any order, each at most once. The first statement is
+/// what Oracle's DBMS_METADATA prints for an ordinary index.
+#[test]
+fn oracle_index_attributes_come_in_any_order_and_once() {
+    let options = |sql: &str| -> OracleIndexOptions {
+        let statement = parse_one(sql);
+        assert_eq!(parse_one(&statement.to_string()), statement, "{sql}");
+        let Statement::OracleCreate(create) = statement else {
+            panic!("expected Oracle's CREATE INDEX: {sql}");
+        };
+        let OracleCreateDefinition::Index { options, .. } = create.definition else {
+            panic!("expected an index: {sql}");
+        };
+        options
+    };
+    let storage = |name: &str, value: Option<OracleStorageValue>| OracleStorageOption {
+        name: name.to_string(),
+        value,
+    };
+    let word = |word: &str| Some(OracleStorageValue::Word(word.to_string()));
+    let size = |value, unit| Some(OracleStorageValue::Size(OracleSize { value, unit }));
+
+    let described = options(
+        "CREATE UNIQUE INDEX \"HR\".\"EMP_PK\" ON \"HR\".\"EMP\" (\"ID\", \"DEPT\") \n  \
+         PCTFREE 10 INITRANS 2 MAXTRANS 255 COMPUTE STATISTICS \n  \
+         STORAGE(INITIAL 65536 NEXT 1M MINEXTENTS 1 MAXEXTENTS UNLIMITED MAXSIZE UNLIMITED\n  \
+         PCTINCREASE 0 FREELISTS 1 FREELIST GROUPS 1\n  \
+         BUFFER_POOL DEFAULT FLASH_CACHE KEEP CELL_FLASH_CACHE NONE)\n  \
+         TABLESPACE \"USERS\" ",
+    );
+    assert_eq!(
+        described.attributes,
+        vec![
+            OracleIndexAttribute::PctFree(10),
+            OracleIndexAttribute::IniTrans(2),
+            OracleIndexAttribute::MaxTrans(255),
+            OracleIndexAttribute::ComputeStatistics,
+            OracleIndexAttribute::Storage(vec![
+                storage("INITIAL", size(65536, None)),
+                storage("NEXT", size(1, Some(OracleSizeUnit::Megabyte))),
+                storage("MINEXTENTS", Some(OracleStorageValue::Number(1))),
+                storage("MAXEXTENTS", word("UNLIMITED")),
+                storage("MAXSIZE", word("UNLIMITED")),
+                storage("PCTINCREASE", Some(OracleStorageValue::Number(0))),
+                storage("FREELISTS", Some(OracleStorageValue::Number(1))),
+                storage("FREELIST GROUPS", Some(OracleStorageValue::Number(1))),
+                storage("BUFFER_POOL", word("DEFAULT")),
+                storage("FLASH_CACHE", word("KEEP")),
+                storage("CELL_FLASH_CACHE", word("NONE")),
+            ]),
+        ]
+    );
+    assert_eq!(
+        described.tablespace.map(|name| name.value),
+        Some("USERS".to_string())
+    );
+
+    let mixed = options(
+        "CREATE INDEX i ON t (a, b) NOLOGGING ONLINE COMPRESS ADVANCED LOW PARALLEL 4 LOCAL \
+         REVERSE VISIBLE NOSORT INDEXING FULL TABLESPACE DEFAULT",
+    );
+    assert!(mixed.online && mixed.local && !mixed.invisible && mixed.tablespace.is_none());
+    assert_eq!(
+        mixed.attributes,
+        vec![
+            OracleIndexAttribute::Logging(OracleLogging::NoLogging),
+            OracleIndexAttribute::Compression(OracleIndexCompression::AdvancedLow),
+            OracleIndexAttribute::Parallel(Some(4)),
+            OracleIndexAttribute::Reverse,
+            OracleIndexAttribute::Sort(false),
+            OracleIndexAttribute::Indexing { partial: false },
+        ]
+    );
+    for (written, attribute) in [
+        ("LOGGING", OracleIndexAttribute::Logging(OracleLogging::Logging)),
+        (
+            "FILESYSTEM_LIKE_LOGGING",
+            OracleIndexAttribute::Logging(OracleLogging::FilesystemLike),
+        ),
+        ("NOCOMPRESS", OracleIndexAttribute::Compression(OracleIndexCompression::None)),
+        ("COMPRESS", OracleIndexAttribute::Compression(OracleIndexCompression::Prefix(None))),
+        ("COMPRESS 1", OracleIndexAttribute::Compression(OracleIndexCompression::Prefix(Some(1)))),
+        ("COMPRESS ADVANCED", OracleIndexAttribute::Compression(OracleIndexCompression::Advanced)),
+        (
+            "COMPRESS ADVANCED HIGH",
+            OracleIndexAttribute::Compression(OracleIndexCompression::AdvancedHigh),
+        ),
+        ("SORT", OracleIndexAttribute::Sort(true)),
+        ("INDEXING PARTIAL", OracleIndexAttribute::Indexing { partial: true }),
+        ("PARALLEL", OracleIndexAttribute::Parallel(None)),
+        ("NOPARALLEL", OracleIndexAttribute::NoParallel),
+    ] {
+        let options = options(&format!("CREATE INDEX i ON t (a, b) {written}"));
+        assert_eq!(options.attributes, vec![attribute], "{written}");
+    }
+
+    // A tablespace alone leaves the index an ordinary one.
+    let Statement::CreateIndex(placed) = parse_one("CREATE INDEX i ON t (a) TABLESPACE users")
+    else {
+        panic!("expected CREATE INDEX");
+    };
+    assert_eq!(placed.tablespace.map(|name| name.value), Some("USERS".to_string()));
+
+    for (attributes, message) in [
+        ("NOLOGGING LOGGING", "LOGGING is specified after NOLOGGING"),
+        ("PCTFREE 5 ONLINE PCTFREE 5", "PCTFREE 5 is specified after PCTFREE 5"),
+        ("PARALLEL 2 NOPARALLEL", "NOPARALLEL is specified after PARALLEL 2"),
+        ("ONLINE ONLINE", "ONLINE is specified more than once"),
+        ("TABLESPACE a TABLESPACE b", "TABLESPACE is specified more than once"),
+        ("VISIBLE INVISIBLE", "VISIBLE or INVISIBLE is specified more than once"),
+        ("PCTFREE 100", "ORA-02211: invalid value for PCTFREE or PCTUSED"),
+        ("INITRANS 0", "ORA-02207: invalid INITRANS option value"),
+        ("STORAGE (NEXT 1M NEXT 2M)", "ORA-02217: duplicate storage option specification"),
+        ("STORAGE (NEXT 1M", "a STORAGE option"),
+        // An index has no PCTUSED.
+        ("PCTUSED 40", "end of Oracle CREATE statement"),
+    ] {
+        let error = Parser::parse_sql(
+            &OracleDialect {},
+            &format!("CREATE INDEX i ON t (a) {attributes}"),
+        )
+        .expect_err(attributes)
+        .to_string();
+        assert!(error.contains(message), "{attributes}: {error}");
+    }
 }
 
 #[test]

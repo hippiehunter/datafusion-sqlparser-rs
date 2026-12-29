@@ -2597,6 +2597,199 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// What follows the key of Oracle's `CREATE INDEX`: `LOCAL`, and the
+    /// `index_attributes` in any order, each at most once.
+    fn parse_oracle_index_attributes(
+        &self,
+        kind: OracleIndexKind,
+        options: &mut OracleIndexOptions,
+    ) -> Result<(), ParserError> {
+        let once = |repeated: bool, clause: &str| {
+            if repeated {
+                Err(self.error_at_last(format!("{clause} is specified more than once")))
+            } else {
+                Ok(())
+            }
+        };
+        let vector = matches!(kind, OracleIndexKind::Vector);
+        let mut tablespace_read = false;
+        let mut visibility_read = false;
+        loop {
+            if !vector && self.consume_oracle_words(&["LOCAL"]) {
+                once(options.local, "LOCAL")?;
+                options.local = true;
+            } else if !vector && self.consume_oracle_words(&["ONLINE"]) {
+                once(options.online, "ONLINE")?;
+                options.online = true;
+            } else if self.consume_oracle_words(&["TABLESPACE"]) {
+                once(tablespace_read, "TABLESPACE")?;
+                tablespace_read = true;
+                // `DEFAULT` is the tablespace an index has without the clause.
+                if !self.consume_oracle_words(&["DEFAULT"]) {
+                    options.tablespace = Some(self.parse_identifier()?);
+                }
+            } else if self.consume_oracle_words(&["VISIBLE"]) {
+                once(visibility_read, "VISIBLE or INVISIBLE")?;
+                visibility_read = true;
+            } else if self.consume_oracle_words(&["INVISIBLE"]) {
+                once(visibility_read, "VISIBLE or INVISIBLE")?;
+                visibility_read = true;
+                options.invisible = true;
+            } else {
+                let start = self.peek_token_ref().span.start;
+                let Some(attribute) = self.parse_oracle_index_attribute()? else {
+                    return Ok(());
+                };
+                if let Some(earlier) = options
+                    .attributes
+                    .iter()
+                    .find(|earlier| earlier.excludes(&attribute))
+                {
+                    return parser_err!(format!("{attribute} is specified after {earlier}"), start);
+                }
+                options.attributes.push(attribute);
+            }
+        }
+    }
+
+    /// The [`OracleIndexAttribute`] the parser is at, if it is at one.
+    fn parse_oracle_index_attribute(&self) -> Result<Option<OracleIndexAttribute>, ParserError> {
+        let within = |least: u64, most: u64, number: u32, text: &str| {
+            let start = self.peek_token_ref().span.start;
+            let value = self.parse_literal_uint()?;
+            if (least..=most).contains(&value) {
+                Ok(value)
+            } else {
+                Err(oracle_rejection(OracleErrorCode::Ora(number), text, start))
+            }
+        };
+        Ok(Some(if self.consume_oracle_words(&["PCTFREE"]) {
+            OracleIndexAttribute::PctFree(within(
+                0,
+                99,
+                2211,
+                "invalid value for PCTFREE or PCTUSED",
+            )?)
+        } else if self.consume_oracle_words(&["INITRANS"]) {
+            OracleIndexAttribute::IniTrans(within(1, 255, 2207, "invalid INITRANS option value")?)
+        } else if self.consume_oracle_words(&["MAXTRANS"]) {
+            OracleIndexAttribute::MaxTrans(within(1, 255, 2209, "invalid MAXTRANS option value")?)
+        } else if self.consume_oracle_words(&["STORAGE"]) {
+            OracleIndexAttribute::Storage(self.parse_oracle_storage_options()?)
+        } else if self.consume_oracle_words(&["LOGGING"]) {
+            OracleIndexAttribute::Logging(OracleLogging::Logging)
+        } else if self.consume_oracle_words(&["NOLOGGING"]) {
+            OracleIndexAttribute::Logging(OracleLogging::NoLogging)
+        } else if self.consume_oracle_words(&["FILESYSTEM_LIKE_LOGGING"]) {
+            OracleIndexAttribute::Logging(OracleLogging::FilesystemLike)
+        } else if self.consume_oracle_words(&["NOCOMPRESS"]) {
+            OracleIndexAttribute::Compression(OracleIndexCompression::None)
+        } else if self.consume_oracle_words(&["COMPRESS", "ADVANCED"]) {
+            OracleIndexAttribute::Compression(if self.consume_oracle_words(&["LOW"]) {
+                OracleIndexCompression::AdvancedLow
+            } else if self.consume_oracle_words(&["HIGH"]) {
+                OracleIndexCompression::AdvancedHigh
+            } else {
+                OracleIndexCompression::Advanced
+            })
+        } else if self.consume_oracle_words(&["COMPRESS"]) {
+            let columns = match self.peek_token_ref().token {
+                BorrowedToken::Number(_, _) => Some(self.parse_literal_uint()?),
+                _ => None,
+            };
+            OracleIndexAttribute::Compression(OracleIndexCompression::Prefix(columns))
+        } else if self.consume_oracle_words(&["SORT"]) {
+            OracleIndexAttribute::Sort(true)
+        } else if self.consume_oracle_words(&["NOSORT"]) {
+            OracleIndexAttribute::Sort(false)
+        } else if self.consume_oracle_words(&["REVERSE"]) {
+            OracleIndexAttribute::Reverse
+        } else if self.consume_oracle_words(&["INDEXING"]) {
+            let partial = self.consume_oracle_words(&["PARTIAL"]);
+            if !partial && !self.consume_oracle_words(&["FULL"]) {
+                return self.expected("FULL or PARTIAL after INDEXING", self.peek_token());
+            }
+            OracleIndexAttribute::Indexing { partial }
+        } else if self.consume_oracle_words(&["COMPUTE", "STATISTICS"]) {
+            OracleIndexAttribute::ComputeStatistics
+        } else if self.consume_oracle_words(&["PARALLEL"]) {
+            OracleIndexAttribute::Parallel(match self.peek_token_ref().token {
+                BorrowedToken::Number(_, _) => Some(self.parse_literal_uint()?),
+                _ => None,
+            })
+        } else if self.consume_oracle_words(&["NOPARALLEL"]) {
+            OracleIndexAttribute::NoParallel
+        } else {
+            return Ok(None);
+        }))
+    }
+
+    /// The parenthesized options of Oracle's `storage_clause`.
+    fn parse_oracle_storage_options(&self) -> Result<Vec<OracleStorageOption>, ParserError> {
+        self.expect_token(&BorrowedToken::LParen)?;
+        let mut options: Vec<OracleStorageOption> = vec![];
+        while !self.consume_token(&BorrowedToken::RParen) {
+            let start = self.peek_token_ref().span.start;
+            let named = |name: &'static [&'static str]| {
+                self.consume_oracle_words(name).then(|| name.join(" "))
+            };
+            let word = |words: &[&str]| {
+                words
+                    .iter()
+                    .find(|word| self.consume_oracle_words(&[**word]))
+                    .map(|word| OracleStorageValue::Word(word.to_string()))
+            };
+            let number = || self.parse_literal_uint().map(OracleStorageValue::Number);
+            let size = || self.parse_oracle_size().map(OracleStorageValue::Size);
+            let (name, value) = if let Some(name) =
+                named(&["INITIAL"]).or_else(|| named(&["NEXT"]))
+            {
+                (name, Some(size()?))
+            } else if let Some(name) = named(&["MAXSIZE"]) {
+                (name, Some(word(&["UNLIMITED"]).map_or_else(size, Ok)?))
+            } else if let Some(name) = named(&["OPTIMAL"]) {
+                let value = match self.peek_token_ref().token {
+                    BorrowedToken::Number(_, _) => Some(size()?),
+                    _ => word(&["NULL"]),
+                };
+                (name, value)
+            } else if let Some(name) = named(&["MAXEXTENTS"]) {
+                (name, Some(word(&["UNLIMITED"]).map_or_else(number, Ok)?))
+            } else if let Some(name) = named(&["MINEXTENTS"])
+                .or_else(|| named(&["PCTINCREASE"]))
+                .or_else(|| named(&["FREELISTS"]))
+                .or_else(|| named(&["FREELIST", "GROUPS"]))
+            {
+                (name, Some(number()?))
+            } else if let Some(name) = named(&["BUFFER_POOL"]) {
+                let Some(pool) = word(&["KEEP", "RECYCLE", "DEFAULT"]) else {
+                    return self.expected("KEEP, RECYCLE or DEFAULT", self.peek_token());
+                };
+                (name, Some(pool))
+            } else if let Some(name) =
+                named(&["FLASH_CACHE"]).or_else(|| named(&["CELL_FLASH_CACHE"]))
+            {
+                let Some(cache) = word(&["KEEP", "NONE", "DEFAULT"]) else {
+                    return self.expected("KEEP, NONE or DEFAULT", self.peek_token());
+                };
+                (name, Some(cache))
+            } else if let Some(name) = named(&["ENCRYPT"]) {
+                (name, None)
+            } else {
+                return self.expected("a STORAGE option", self.peek_token());
+            };
+            if options.iter().any(|option| option.name == name) {
+                return Err(oracle_rejection(
+                    OracleErrorCode::Ora(2217),
+                    "duplicate storage option specification",
+                    start,
+                ));
+            }
+            options.push(OracleStorageOption { name, value });
+        }
+        Ok(options)
+    }
+
     /// One `<name> <value>` entry of a vector index `PARAMETERS (...)` list.
     /// Oracle spells some parameter names with several words — `neighbor
     /// partitions 32` — so the name runs to the last word before the value.
@@ -3275,8 +3468,9 @@ impl<'a> Parser<'a> {
                     vector_distance: None,
                     target_accuracy: None,
                     vector_parameters: vec![],
-                    parallel: None,
+                    tablespace: None,
                     invisible: false,
+                    attributes: vec![],
                 };
                 if matches!(kind, OracleIndexKind::Vector) {
                     options.vector_organization = Some(self.parse_vector_index_organization()?);
@@ -3307,34 +3501,15 @@ impl<'a> Parser<'a> {
                         }
                         break;
                     }
-                } else {
-                    if self.consume_oracle_words(&["INDEXTYPE", "IS"]) {
-                        options.indextype = Some(self.parse_object_name(false)?);
-                        if self.consume_oracle_words(&["PARAMETERS"]) {
-                            self.expect_token(&BorrowedToken::LParen)?;
-                            options.parameters = Some(self.parse_expr()?);
-                            self.expect_token(&BorrowedToken::RParen)?;
-                        }
+                } else if self.consume_oracle_words(&["INDEXTYPE", "IS"]) {
+                    options.indextype = Some(self.parse_object_name(false)?);
+                    if self.consume_oracle_words(&["PARAMETERS"]) {
+                        self.expect_token(&BorrowedToken::LParen)?;
+                        options.parameters = Some(self.parse_expr()?);
+                        self.expect_token(&BorrowedToken::RParen)?;
                     }
-                    options.local = self.consume_oracle_words(&["LOCAL"]);
-                    options.online = self.consume_oracle_words(&["ONLINE"]);
                 }
-                // The trailing index attributes come in any order, each at
-                // most once.
-                loop {
-                    if options.parallel.is_none() && self.consume_oracle_words(&["PARALLEL"]) {
-                        options.parallel = Some(match self.peek_token().token {
-                            BorrowedToken::Number(_, _) => Some(self.parse_expr()?),
-                            _ => None,
-                        });
-                        continue;
-                    }
-                    if !options.invisible && self.consume_oracle_words(&["INVISIBLE"]) {
-                        options.invisible = true;
-                        continue;
-                    }
-                    break;
-                }
+                self.parse_oracle_index_attributes(kind, &mut options)?;
                 OracleCreateDefinition::Index {
                     kind,
                     unique,
@@ -3728,13 +3903,13 @@ impl<'a> Parser<'a> {
                 && options.vector_distance.is_none()
                 && options.target_accuracy.is_none()
                 && options.vector_parameters.is_empty()
-                && options.parallel.is_none()
+                && options.attributes.is_empty()
             {
                 return Ok(Statement::CreateIndex(CreateIndex {
                     name: Some(name.clone()),
                     table_name: table.clone(),
                     only: false,
-                    tablespace: None,
+                    tablespace: options.tablespace.clone(),
                     using: None,
                     columns: columns.clone(),
                     unique: *unique,

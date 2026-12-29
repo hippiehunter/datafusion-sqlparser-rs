@@ -9929,10 +9929,175 @@ pub struct OracleIndexOptions {
     pub vector_distance: Option<Ident>,
     pub target_accuracy: Option<Expr>,
     pub vector_parameters: Vec<OracleIndexParameter>,
-    /// `PARALLEL [<degree>]`. `Some(None)` is the bare keyword.
-    pub parallel: Option<Option<Expr>>,
+    /// `TABLESPACE name`. `TABLESPACE DEFAULT` names none.
+    pub tablespace: Option<Ident>,
     /// `INVISIBLE`: the index is maintained but the optimizer ignores it.
     pub invisible: bool,
+    /// The attributes that say how the index is built and laid out, as
+    /// written, each at most once.
+    pub attributes: Vec<OracleIndexAttribute>,
+}
+
+/// An attribute of Oracle's `CREATE INDEX` about the segment of the index or
+/// the work of building it.
+///
+/// [Oracle](https://docs.oracle.com/en/database/oracle/oracle-database/23/sqlrf/CREATE-INDEX.html)
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum OracleIndexAttribute {
+    /// `PCTFREE integer`
+    PctFree(u64),
+    /// `INITRANS integer`
+    IniTrans(u64),
+    /// `MAXTRANS integer`
+    MaxTrans(u64),
+    /// `STORAGE (option ...)`
+    Storage(Vec<OracleStorageOption>),
+    /// `LOGGING`, `NOLOGGING` or `FILESYSTEM_LIKE_LOGGING`
+    Logging(OracleLogging),
+    /// `COMPRESS ...` or `NOCOMPRESS`
+    Compression(OracleIndexCompression),
+    /// `SORT` or, for rows that are stored in the order of the key, `NOSORT`
+    Sort(bool),
+    /// `REVERSE`: the bytes of a key are stored backwards.
+    Reverse,
+    /// `INDEXING FULL` or `INDEXING PARTIAL`, which leaves out the partitions
+    /// that are declared `INDEXING OFF`
+    Indexing { partial: bool },
+    /// `COMPUTE STATISTICS`
+    ComputeStatistics,
+    /// `PARALLEL [degree]`
+    Parallel(Option<u64>),
+    /// `NOPARALLEL`
+    NoParallel,
+}
+
+impl OracleIndexAttribute {
+    /// Whether an index has only one of `self` and `other`: they are the same
+    /// attribute, or alternatives of one clause.
+    pub fn excludes(&self, other: &Self) -> bool {
+        let parallel = |attribute: &Self| matches!(attribute, Self::Parallel(_) | Self::NoParallel);
+        core::mem::discriminant(self) == core::mem::discriminant(other)
+            || (parallel(self) && parallel(other))
+    }
+}
+
+impl fmt::Display for OracleIndexAttribute {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::PctFree(percent) => write!(f, "PCTFREE {percent}"),
+            Self::IniTrans(entries) => write!(f, "INITRANS {entries}"),
+            Self::MaxTrans(entries) => write!(f, "MAXTRANS {entries}"),
+            Self::Storage(options) => write!(f, "STORAGE ({})", display_separated(options, " ")),
+            Self::Logging(logging) => write!(f, "{logging}"),
+            Self::Compression(compression) => write!(f, "{compression}"),
+            Self::Sort(true) => write!(f, "SORT"),
+            Self::Sort(false) => write!(f, "NOSORT"),
+            Self::Reverse => write!(f, "REVERSE"),
+            Self::Indexing { partial: true } => write!(f, "INDEXING PARTIAL"),
+            Self::Indexing { partial: false } => write!(f, "INDEXING FULL"),
+            Self::ComputeStatistics => write!(f, "COMPUTE STATISTICS"),
+            Self::Parallel(None) => write!(f, "PARALLEL"),
+            Self::Parallel(Some(degree)) => write!(f, "PARALLEL {degree}"),
+            Self::NoParallel => write!(f, "NOPARALLEL"),
+        }
+    }
+}
+
+/// Oracle's `logging_clause`.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum OracleLogging {
+    Logging,
+    NoLogging,
+    FilesystemLike,
+}
+
+impl fmt::Display for OracleLogging {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Self::Logging => "LOGGING",
+            Self::NoLogging => "NOLOGGING",
+            Self::FilesystemLike => "FILESYSTEM_LIKE_LOGGING",
+        })
+    }
+}
+
+/// Oracle's `index_compression`.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum OracleIndexCompression {
+    /// `NOCOMPRESS`
+    None,
+    /// `COMPRESS [columns]`: the leading columns whose repeated values are
+    /// stored once.
+    Prefix(Option<u64>),
+    /// `COMPRESS ADVANCED`
+    Advanced,
+    /// `COMPRESS ADVANCED LOW`
+    AdvancedLow,
+    /// `COMPRESS ADVANCED HIGH`
+    AdvancedHigh,
+}
+
+impl fmt::Display for OracleIndexCompression {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::None => write!(f, "NOCOMPRESS"),
+            Self::Prefix(None) => write!(f, "COMPRESS"),
+            Self::Prefix(Some(columns)) => write!(f, "COMPRESS {columns}"),
+            Self::Advanced => write!(f, "COMPRESS ADVANCED"),
+            Self::AdvancedLow => write!(f, "COMPRESS ADVANCED LOW"),
+            Self::AdvancedHigh => write!(f, "COMPRESS ADVANCED HIGH"),
+        }
+    }
+}
+
+/// One option of Oracle's `STORAGE (...)` clause.
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub struct OracleStorageOption {
+    /// The words of the option, in upper case, such as `FREELIST GROUPS`.
+    pub name: String,
+    /// Absent for `ENCRYPT` and for a bare `OPTIMAL`.
+    pub value: Option<OracleStorageValue>,
+}
+
+impl fmt::Display for OracleStorageOption {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}", self.name)?;
+        match &self.value {
+            Some(value) => write!(f, " {value}"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The value of an [`OracleStorageOption`].
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum OracleStorageValue {
+    /// A number of extents, lists or percent.
+    Number(u64),
+    /// The size of an extent or a segment.
+    Size(OracleSize),
+    /// A word in upper case, such as `UNLIMITED` or `KEEP`.
+    Word(String),
+}
+
+impl fmt::Display for OracleStorageValue {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Number(number) => write!(f, "{number}"),
+            Self::Size(size) => write!(f, "{size}"),
+            Self::Word(word) => write!(f, "{word}"),
+        }
+    }
 }
 
 /// The two vector index access structures Oracle exposes: an in-memory
@@ -10691,11 +10856,11 @@ impl fmt::Display for OracleCreateStatement {
                         write!(f, ")")?;
                     }
                 }
-                if let Some(degree) = &options.parallel {
-                    write!(f, " PARALLEL")?;
-                    if let Some(degree) = degree {
-                        write!(f, " {degree}")?;
-                    }
+                for attribute in &options.attributes {
+                    write!(f, " {attribute}")?;
+                }
+                if let Some(tablespace) = &options.tablespace {
+                    write!(f, " TABLESPACE {tablespace}")?;
                 }
                 if options.invisible {
                     write!(f, " INVISIBLE")?;
