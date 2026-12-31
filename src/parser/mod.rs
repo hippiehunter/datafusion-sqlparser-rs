@@ -26045,10 +26045,12 @@ impl<'a> Parser<'a> {
         loop {
             let value = if let Some(query) = self.try_parse_expr_sub_query()? {
                 Expr::Subquery(query, AttachedToken::empty())
-            } else if let Ok(expr) = self.parse_expr() {
-                expr
             } else {
-                self.expected("variable value", self.peek_token())?
+                match self.parse_expr() {
+                    Ok(expr) => expr,
+                    Err(stopped @ ParserError::Stopped(_)) => return Err(stopped),
+                    Err(_) => self.expected("variable value", self.peek_token())?,
+                }
             };
 
             values.push(value);

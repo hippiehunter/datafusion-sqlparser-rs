@@ -11718,11 +11718,17 @@ fn refuse_deep_constructs() {
             "{sql}"
         );
     }
-    let sql = format!("SELECT {}1", "ARRAY[".repeat(1000));
-    assert_eq!(
-        Parser::parse_sql(&PostgreSqlDialect {}, &sql),
-        Err(ParserError::Stopped(ParseStop::TooDeep))
-    );
+    for sql in [
+        format!("SELECT {}1", "ARRAY[".repeat(1000)),
+        format!("SET x = {}1", "+".repeat(1000)),
+        format!("SET x = 'a', {}1", "ARRAY[".repeat(1000)),
+    ] {
+        assert_eq!(
+            Parser::parse_sql(&PostgreSqlDialect {}, &sql),
+            Err(ParserError::Stopped(ParseStop::TooDeep)),
+            "{sql}"
+        );
+    }
 }
 
 /// A data type that holds itself nests as an expression does.
