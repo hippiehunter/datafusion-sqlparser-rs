@@ -21861,32 +21861,16 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let values = if let CopyTarget::Stdin = target {
-            if !self.in_procedural_body()
-                && self.consume_token(&BorrowedToken::SemiColon)
-                && self.peek_token_ref().token != BorrowedToken::EOF
-            {
-                // A COPY statement embedded in a SQL script owns the inline
-                // tab-separated payload that follows its terminator.  The
-                // PostgreSQL wire protocol, however, sends only the COPY
-                // command here and carries its rows in later CopyData
-                // messages.  In that form the semicolon is followed by EOF;
-                // entering parse_tsv() would consume the EOF token and make
-                // the top-level statement span end at Location(0, 0).
-                self.parse_tsv()
-            } else {
-                vec![]
-            }
-        } else {
-            vec![]
-        };
         Ok(Statement::Copy {
             source,
             to,
             target,
             options,
             selection,
-            values,
+            // The rows of a `COPY ... FROM STDIN` arrive behind the whole text,
+            // in messages of their own. What stands behind its semicolon is the
+            // next statement.
+            values: vec![],
         })
     }
 
@@ -22348,43 +22332,6 @@ impl<'a> Parser<'a> {
             return parser_err!(format!("Expect a char, found {s:?}"), loc);
         }
         Ok(s.chars().next().unwrap())
-    }
-
-    /// Parse a tab separated values in
-    /// COPY payload
-    pub fn parse_tsv(&self) -> Vec<Option<String>> {
-        self.parse_tab_value()
-    }
-
-    pub fn parse_tab_value(&self) -> Vec<Option<String>> {
-        let mut values = vec![];
-        let mut content = String::from("");
-        while let Some(t) = self.next_token_no_skip().map(|t| &t.token) {
-            match t {
-                BorrowedToken::Whitespace(Whitespace::Tab) => {
-                    values.push(Some(content.to_string()));
-                    content.clear();
-                }
-                BorrowedToken::Whitespace(Whitespace::Newline) => {
-                    values.push(Some(content.to_string()));
-                    content.clear();
-                }
-                BorrowedToken::Backslash => {
-                    if self.consume_token(&BorrowedToken::Period) {
-                        return values;
-                    }
-                    if let BorrowedToken::Word(w) = self.next_token().token {
-                        if w.value == "N" {
-                            values.push(None);
-                        }
-                    }
-                }
-                _ => {
-                    content.push_str(&t.to_string());
-                }
-            }
-        }
-        values
     }
 
     /// Parse a literal value (numbers, strings, date/time, booleans)

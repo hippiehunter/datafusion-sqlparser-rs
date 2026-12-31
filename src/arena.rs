@@ -1252,15 +1252,20 @@ mod document {
         }
 
         #[test]
-        fn protocol_copy_from_stdin_keeps_exact_source_at_semicolon_eof() {
-            for sql in [
-                "COPY copy_probe FROM STDIN BINARY;",
-                "COPY copy_probe FROM STDIN WITH (FORMAT BINARY);",
+        fn a_copy_from_stdin_has_the_source_of_any_statement() {
+            for copy in [
+                "COPY copy_probe FROM STDIN BINARY",
+                "COPY copy_probe FROM STDIN WITH (FORMAT BINARY)",
             ] {
-                let document =
-                    ParsedSql::parse(&PostgreSqlDialect {}, Arc::<str>::from(sql)).unwrap();
-                assert_eq!(document.statements().len(), 1);
-                assert_eq!(document.statement(0).unwrap().source(), Some(sql));
+                for (sql, statements) in [
+                    (format!("{copy};"), 1),
+                    (format!("{copy}; SELECT 1"), 2),
+                ] {
+                    let document =
+                        ParsedSql::parse(&PostgreSqlDialect {}, Arc::<str>::from(sql)).unwrap();
+                    assert_eq!(document.statements().len(), statements);
+                    assert_eq!(document.statement(0).unwrap().source(), Some(copy));
+                }
             }
         }
 
