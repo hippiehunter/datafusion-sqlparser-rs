@@ -57,6 +57,7 @@ use sqlparser::parser::ParserState::ColumnDefinition;
 
 mod alter;
 mod alter_objects;
+mod db2z;
 mod failed_reads;
 mod graph;
 mod lookahead;
@@ -1737,6 +1738,9 @@ impl<'a> Parser<'a> {
 
         // allow the dialect to override statement parsing
         if let Some(statement) = self.dialect.parse_statement(self) {
+            return statement;
+        }
+        if let Some(statement) = self.maybe_parse_db2z_statement() {
             return statement;
         }
 
@@ -6274,6 +6278,14 @@ impl<'a> Parser<'a> {
         // Let the vector allocate on the first actual access instead of paying
         // for an unused allocation on every expression.
         let expr = self.parse_compound_expr(prefix, Vec::new())?;
+        let expr = if let Some(unit) = self.maybe_parse_db2z_duration_unit() {
+            Expr::Db2zLabeledDuration {
+                value: Box::new(expr),
+                unit,
+            }
+        } else {
+            expr
+        };
 
         debug!("prefix: {expr:?}");
         self.parse_infix_operators(expr, precedence)
@@ -6660,6 +6672,15 @@ impl<'a> Parser<'a> {
                     cursor_name,
                     extent: self.extent_from(w_span),
                 }))
+            }
+            _ if self.dialect.is::<Db2zDialect>()
+                && w.quote_style.is_none()
+                && matches!(
+                    w.value.to_ascii_uppercase().as_str(),
+                    "CURRENT" | "PREVIOUS" | "ROW" | "DATA"
+                ) =>
+            {
+                self.maybe_parse_db2z_prefix_expr(w_span, w.value.as_ref())
             }
             Keyword::CURRENT_CATALOG
             | Keyword::CURRENT_USER
@@ -7236,6 +7257,11 @@ impl<'a> Parser<'a> {
         // allow the dialect to override prefix parsing
         if let Some(prefix) = self.dialect.parse_prefix(self) {
             return prefix;
+        }
+        if self.dialect.is::<Db2zDialect>()
+            && self.peek_token_ref().token == BorrowedToken::Colon
+        {
+            return self.parse_db2z_host_var_or_expr();
         }
 
         // PostgreSQL's `qual_Op a_expr` with a qualified operator name:
@@ -8118,6 +8144,9 @@ impl<'a> Parser<'a> {
     }
 
     pub fn parse_function(&self, name: ObjectName) -> Result<Expr, ParserError> {
+        if let Some(expr) = self.maybe_parse_db2z_special_function_expr(&name)? {
+            return Ok(expr);
+        }
         let aggregate = Expr::Function(self.parse_function_call(name)?);
         if self.dialect.is::<OracleDialect>() && self.parse_keyword(Keyword::KEEP) {
             self.expect_token(&BorrowedToken::LParen)?;
@@ -8179,6 +8208,8 @@ impl<'a> Parser<'a> {
                 parser.parse_oracle_json_transform_arguments()
             } else if parser.is_oracle_xmlquery(&name) {
                 parser.parse_oracle_xmlquery_arguments()
+            } else if let Some(arguments) = parser.maybe_parse_db2z_special_function_args(&name)? {
+                Ok(arguments)
             } else if let Some(arguments) = parser.maybe_parse_oracle_conversion_arguments(&name)? {
                 Ok(arguments)
             } else if parser.peek_json_array_query(&name) {
@@ -18366,7 +18397,17 @@ impl<'a> Parser<'a> {
             None
         };
 
-        Ok(CreateTableBuilder::new(table_name)
+        if self.dialect.is::<Db2zDialect>()
+            && columns.is_empty()
+            && constraints.is_empty()
+            && like.is_none()
+            && query.is_none()
+            && execute.is_none()
+        {
+            return self.expected("column definitions in CREATE TABLE", self.peek_token());
+        }
+
+        let stmt = CreateTableBuilder::new(table_name)
             .unlogged(unlogged)
             .column_aliases(column_aliases)
             .like_elements(like_elements)
@@ -18397,7 +18438,21 @@ impl<'a> Parser<'a> {
             .partition_bound(partition_bound)
             .clustering_by(clustering_by)
             .distribution(distribution)
-            .build())
+            .build();
+        if self.dialect.is::<Db2zDialect>() {
+            let options = self.parse_db2z_table_extensions()?;
+            if !options.is_empty() {
+                if let Statement::CreateTable(create_table) = stmt {
+                    return Ok(Statement::Db2zCreateTableExtended(
+                        Db2zCreateTableExtended {
+                            create_table: Box::new(create_table),
+                            options,
+                        },
+                    ));
+                }
+            }
+        }
+        Ok(stmt)
     }
 
     /// Oracle's `{ ENABLE | DISABLE } ROW MOVEMENT`: `Some(true)` for
@@ -19070,6 +19125,22 @@ impl<'a> Parser<'a> {
             }
         } else if self.parse_keywords(&[Keyword::COMMENT]) {
             Ok(Some(ColumnOption::Comment(self.parse_comment_value()?)))
+        } else if self.dialect.is::<Db2zDialect>()
+            && self.parse_db2z_words(&["WITH", "DEFAULT"])
+        {
+            let expr = if matches!(
+                self.peek_token_ref().token,
+                BorrowedToken::Comma | BorrowedToken::RParen | BorrowedToken::EOF | BorrowedToken::SemiColon
+            ) || self.peek_db2z_word("NOT")
+                || self.peek_db2z_word("PRIMARY")
+                || self.peek_db2z_word("UNIQUE")
+                || self.peek_db2z_word("CHECK")
+            {
+                Expr::Identifier(Ident::new("DEFAULT"))
+            } else {
+                self.parse_expr()?
+            };
+            Ok(Some(ColumnOption::Default(expr, ClauseTokens::empty())))
         } else if self.parse_keyword(Keyword::NULL) {
             Ok(Some(ColumnOption::Null))
         } else if self.dialect.is::<OracleDialect>()
@@ -19366,8 +19437,10 @@ impl<'a> Parser<'a> {
                 generated_keyword: true,
             }))
         } else if self.parse_keywords(&[Keyword::ALWAYS, Keyword::AS, Keyword::ROW]) {
-            // SQL:2016 Temporal: GENERATED ALWAYS AS ROW START/END
-            if self.parse_keyword(Keyword::START) {
+            // SQL:2016 Temporal: GENERATED ALWAYS AS ROW START/END (DB2z also uses BEGIN)
+            if self.parse_keyword(Keyword::START)
+                || (self.dialect.is::<Db2zDialect>() && self.parse_db2z_word("BEGIN"))
+            {
                 Ok(Some(ColumnOption::Generated {
                     generated_as: GeneratedAs::RowStart,
                     sequence_options: None,
@@ -19386,6 +19459,31 @@ impl<'a> Parser<'a> {
             } else {
                 self.expected("START or END after ROW", self.peek_token())
             }
+        } else if self.dialect.is::<Db2zDialect>()
+            && self.parse_db2z_words(&["ALWAYS", "AS", "TRANSACTION", "START", "ID"])
+        {
+            Ok(Some(ColumnOption::Generated {
+                generated_as: GeneratedAs::RowStart,
+                sequence_options: None,
+                generation_expr: None,
+                generation_expr_mode: None,
+                generated_keyword: true,
+            }))
+        } else if self.dialect.is::<Db2zDialect>()
+            && self.parse_db2z_words(&[
+                "ALWAYS",
+                "FOR",
+                "EACH",
+                "ROW",
+                "ON",
+                "UPDATE",
+                "AS",
+                "ROW",
+                "CHANGE",
+                "TIMESTAMP",
+            ])
+        {
+            Ok(Some(ColumnOption::Db2zRowChangeTimestamp))
         } else if self.parse_keywords(&[Keyword::ALWAYS, Keyword::AS]) {
             if self.expect_token(&BorrowedToken::LParen).is_ok() {
                 let expr: Expr = self.with_state(ParserState::Normal, |p| p.parse_expr())?;
@@ -22795,7 +22893,7 @@ impl<'a> Parser<'a> {
             );
         }
 
-        Ok(ty)
+        Ok(self.maybe_parse_db2z_type_qualifiers(ty)?)
     }
 
     fn parse_data_type_helper(&self) -> Result<(DataType, MatchedTrailingBracket), ParserError> {
@@ -22998,7 +23096,11 @@ impl<'a> Parser<'a> {
                         Ok(DataType::Char(self.parse_optional_character_length()?))
                     }
                 }
-                Keyword::CLOB => Ok(DataType::Clob(self.parse_optional_precision()?)),
+                Keyword::CLOB => Ok(DataType::Clob(if self.dialect.is::<Db2zDialect>() {
+                    self.parse_db2z_lob_precision()?
+                } else {
+                    self.parse_optional_precision()?
+                })),
                 Keyword::NCLOB if self.dialect.is::<OracleDialect>() => {
                     Ok(DataType::Nclob(self.parse_optional_precision()?))
                 }
@@ -23016,7 +23118,11 @@ impl<'a> Parser<'a> {
                 Keyword::BFILE if self.dialect.is::<OracleDialect>() => Ok(DataType::Bfile),
                 Keyword::BINARY => Ok(DataType::Binary(self.parse_optional_precision()?)),
                 Keyword::VARBINARY => Ok(DataType::Varbinary(self.parse_optional_binary_length()?)),
-                Keyword::BLOB => Ok(DataType::Blob(self.parse_optional_precision()?)),
+                Keyword::BLOB => Ok(DataType::Blob(if self.dialect.is::<Db2zDialect>() {
+                    self.parse_db2z_lob_precision()?
+                } else {
+                    self.parse_optional_precision()?
+                })),
                 Keyword::TINYBLOB => Ok(DataType::TinyBlob),
                 Keyword::MEDIUMBLOB => Ok(DataType::MediumBlob),
                 Keyword::LONGBLOB => Ok(DataType::LongBlob),
@@ -24500,7 +24606,12 @@ impl<'a> Parser<'a> {
 
     pub fn parse_delete(&self, delete_token: TokenWithSpan) -> Result<Statement, ParserError> {
         let (delete, pl_into) = self.parse_delete_parts(delete_token)?;
-        Ok(with_pl_into(delete, pl_into))
+        let stmt = with_pl_into(delete, pl_into);
+        if self.dialect.is::<Db2zDialect>() {
+            self.maybe_wrap_db2z_dml(stmt)
+        } else {
+            Ok(stmt)
+        }
     }
 
     /// A DELETE statement, and the procedural `INTO` of its `RETURNING`
@@ -24513,9 +24624,13 @@ impl<'a> Parser<'a> {
         let _sql = self.enter_sql_expressions();
         let hints = self.parse_leading_optimizer_hints();
         let (tables, with_from_keyword) = if !self.parse_keyword(Keyword::FROM) {
-            let tables = self.parse_comma_separated(|p| p.parse_object_name(false))?;
-            self.expect_keyword_is(Keyword::FROM)?;
-            (tables, true)
+            if self.dialect.is::<Db2zDialect>() {
+                (vec![], false)
+            } else {
+                let tables = self.parse_comma_separated(|p| p.parse_object_name(false))?;
+                self.expect_keyword_is(Keyword::FROM)?;
+                (tables, true)
+            }
         } else {
             (vec![], true)
         };
@@ -24777,7 +24892,13 @@ impl<'a> Parser<'a> {
     fn parse_query_statement(&self) -> Result<Statement, ParserError> {
         let (mut query, pl_into) = self.parse_query_parts(true)?;
         let Some(into) = query.take_select_into() else {
-            return Ok(with_pl_into(Statement::Query(query), pl_into));
+            let stmt = with_pl_into(Statement::Query(query), pl_into);
+            if self.dialect.is::<Db2zDialect>() {
+                if let Statement::Query(q) = stmt {
+                    return self.maybe_wrap_db2z_query(q);
+                }
+            }
+            return Ok(stmt);
         };
         if self.dialect.is::<OracleDialect>() {
             return Err(oracle_rejection(
@@ -24905,7 +25026,19 @@ impl<'a> Parser<'a> {
 
         let mut for_clause = None;
         let mut locks = Vec::new();
-        while self.parse_keyword(Keyword::FOR) {
+        while self.peek_keyword(Keyword::FOR) {
+            if self.dialect.is::<Db2zDialect>()
+                && (self.peek_db2z_words(&["FOR", "READ", "ONLY"])
+                    || self.peek_db2z_words(&["FOR", "FETCH", "ONLY"])
+                    || self.peek_db2z_words(&["FOR", "ROW"])
+                    || !(self.peek_db2z_word_at(1, "UPDATE")
+                        || self.peek_db2z_word_at(1, "SHARE")
+                        || self.peek_db2z_word_at(1, "NO")
+                        || self.peek_db2z_word_at(1, "KEY")))
+            {
+                break;
+            }
+            self.advance_token();
             if let Some(parsed_for_clause) = self.parse_for_clause()? {
                 for_clause = Some(parsed_for_clause);
                 break;
@@ -26750,6 +26883,31 @@ impl<'a> Parser<'a> {
                             JoinOperator::Join
                         }
                     }
+                    kw @ Keyword::LEFT | kw @ Keyword::RIGHT
+                        if self.dialect.is::<Db2zDialect>()
+                            && (self.peek_db2z_word_at(1, "EXCEPTION")
+                                || (self.peek_db2z_word_at(1, "OUTER")
+                                    && self.peek_db2z_word_at(2, "EXCEPTION"))) =>
+                    {
+                        self.advance_token();
+                        let outer = self.parse_db2z_word("OUTER");
+                        self.expect_db2z_word("EXCEPTION")?;
+                        self.expect_keyword_is(Keyword::JOIN)?;
+                        let side = match (kw == Keyword::LEFT, outer) {
+                            (true, false) => Db2zExceptionJoinSide::Left,
+                            (true, true) => Db2zExceptionJoinSide::LeftOuter,
+                            (false, false) => Db2zExceptionJoinSide::Right,
+                            (false, true) => Db2zExceptionJoinSide::RightOuter,
+                        };
+                        let relation = self.parse_table_factor()?;
+                        let constraint = self.parse_join_constraint(natural)?;
+                        joins.push(Join {
+                            relation,
+                            global: false,
+                            join_operator: JoinOperator::Db2zException { side, constraint },
+                        });
+                        continue;
+                    }
                     kw @ Keyword::LEFT | kw @ Keyword::RIGHT => {
                         self.advance_token(); // consume LEFT/RIGHT
                         let is_left = kw == Keyword::LEFT;
@@ -26870,7 +27028,13 @@ impl<'a> Parser<'a> {
                         constraint: join_constraint,
                     }
                 } else {
-                    join_operator_type(join_constraint)
+                    let op = join_operator_type(join_constraint);
+                    if self.dialect.is::<Db2zDialect>()
+                        && matches!(op, JoinOperator::Inner(JoinConstraint::None))
+                    {
+                        return self.expected("ON or USING after INNER JOIN", self.peek_token());
+                    }
+                    op
                 };
                 Join {
                     relation,
@@ -26900,6 +27064,9 @@ impl<'a> Parser<'a> {
 
     /// A table name or a parenthesized subquery, followed by optional `[AS] alias`
     pub fn parse_table_factor(&self) -> Result<TableFactor, ParserError> {
+        if let Some(dct) = self.maybe_parse_db2z_data_change_table()? {
+            return Ok(dct);
+        }
         if self.parse_keyword(Keyword::LATERAL) {
             // LATERAL must always be followed by a subquery or table function.
             if self.consume_token(&BorrowedToken::LParen) {
@@ -28228,6 +28395,9 @@ impl<'a> Parser<'a> {
                 }));
             }
         }
+        if let Some(version) = self.maybe_parse_db2z_temporal_version()? {
+            return Ok(Some(version));
+        }
         if self.features.supports_timestamp_versioning {
             // CockroachDB-style bare `AS OF SYSTEM TIME <expr>` (used by gantry's
             // time-travel reads). parse_keywords backtracks if the full run is
@@ -29444,7 +29614,12 @@ impl<'a> Parser<'a> {
 
     pub fn parse_insert(&self, insert_token: TokenWithSpan) -> Result<Statement, ParserError> {
         let (insert, pl_into) = self.parse_insert_parts(insert_token)?;
-        Ok(with_pl_into(insert, pl_into))
+        let stmt = with_pl_into(insert, pl_into);
+        if self.dialect.is::<Db2zDialect>() {
+            self.maybe_wrap_db2z_dml(stmt)
+        } else {
+            Ok(stmt)
+        }
     }
 
     /// An INSERT statement, and the procedural `INTO` of its `RETURNING`
@@ -29763,7 +29938,12 @@ impl<'a> Parser<'a> {
 
     pub fn parse_update(&self, update_token: TokenWithSpan) -> Result<Statement, ParserError> {
         let (update, pl_into) = self.parse_update_parts(update_token)?;
-        Ok(with_pl_into(update, pl_into))
+        let stmt = with_pl_into(update, pl_into);
+        if self.dialect.is::<Db2zDialect>() {
+            self.maybe_wrap_db2z_dml(stmt)
+        } else {
+            Ok(stmt)
+        }
     }
 
     /// An UPDATE statement, and the procedural `INTO` of its `RETURNING`
@@ -30823,6 +31003,37 @@ impl<'a> Parser<'a> {
         &self,
         with_operator_class: bool,
     ) -> Result<(OrderByExpr, Option<ObjectName>), ParserError> {
+        if self.dialect.is::<Db2zDialect>() {
+            if self.parse_db2z_words(&["INPUT", "SEQUENCE"]) {
+                return Ok((
+                    OrderByExpr {
+                        expr: Expr::Db2zOrderBySpecial(Db2zOrderBySpecial::InputSequence),
+                        options: OrderByOptions {
+                            asc: None,
+                            nulls_first: None,
+                        },
+                        using: None,
+                        with_fill: None,
+                    },
+                    None,
+                ));
+            }
+            if self.parse_db2z_words(&["ORDER", "OF"]) {
+                let table = self.parse_identifier()?;
+                return Ok((
+                    OrderByExpr {
+                        expr: Expr::Db2zOrderBySpecial(Db2zOrderBySpecial::OrderOf(table)),
+                        options: OrderByOptions {
+                            asc: None,
+                            nulls_first: None,
+                        },
+                        using: None,
+                        with_fill: None,
+                    },
+                    None,
+                ));
+            }
+        }
         let expr = self.parse_expr()?;
 
         let operator_class: Option<ObjectName> = if with_operator_class {
@@ -31072,12 +31283,24 @@ impl<'a> Parser<'a> {
             return self.expected("FIRST or NEXT after APPROXIMATE", self.peek_token());
         }
 
-        let (quantity, percent) = if self
-            .parse_one_of_keywords(&[Keyword::ROW, Keyword::ROWS])
-            .is_some()
+        let (quantity, percent) = if let Some(unit) =
+            self.parse_one_of_keywords(&[Keyword::ROW, Keyword::ROWS])
         {
-            (None, false)
+            if self.dialect.is::<Db2zDialect>() && unit == Keyword::ROWS {
+                return self.expected("ROW or a row count after FETCH FIRST", self.peek_token());
+            }
+            if self.dialect.is::<Db2zDialect>() {
+                (
+                    Some(Expr::value(Value::Number("1".to_string(), false))),
+                    false,
+                )
+            } else {
+                (None, false)
+            }
         } else {
+            if self.dialect.is::<Db2zDialect>() && self.peek_keyword(Keyword::ONLY) {
+                return self.expected("ROW or a row count before ONLY", self.peek_token());
+            }
             // Oracle's row-limiting count is any expression (`FETCH FIRST
             // :n + 1 ROWS ONLY`). PostgreSQL's `select_fetch_first_value`: a
             // signed numeric constant, or a `c_expr` (a literal, parameter,
@@ -31149,7 +31372,7 @@ impl<'a> Parser<'a> {
                 nonblock: None,
             });
             if !targeted
-                || !self.dialect.is::<PostgreSqlDialect>()
+                || !(self.dialect.is::<PostgreSqlDialect>() || self.dialect.is::<Db2zDialect>())
                 || !self.consume_token(&Token::Comma)
             {
                 break;
@@ -31157,7 +31380,10 @@ impl<'a> Parser<'a> {
         }
         let nonblock = if self.parse_keyword(Keyword::NOWAIT) {
             Some(NonBlock::Nowait)
-        } else if self.parse_keywords(&[Keyword::SKIP, Keyword::LOCKED]) {
+        } else if !(self.dialect.is::<Db2zDialect>()
+            && self.peek_db2z_words(&["SKIP", "LOCKED", "DATA"]))
+            && self.parse_keywords(&[Keyword::SKIP, Keyword::LOCKED])
+        {
             Some(NonBlock::SkipLocked)
         } else if self.dialect.is::<OracleDialect>() && self.parse_keyword(Keyword::WAIT) {
             Some(NonBlock::Wait(self.parse_literal_uint()?))
@@ -32179,6 +32405,25 @@ impl<'a> Parser<'a> {
 
             self.expect_keyword_is(Keyword::THEN)?;
 
+            if self.dialect.is::<Db2zDialect>() && self.parse_db2z_word("SIGNAL") {
+                self.expect_db2z_word("SQLSTATE")?;
+                let sqlstate = self.parse_literal_string()?;
+                let message_text = if self.parse_db2z_words(&["SET", "MESSAGE_TEXT"]) {
+                    self.expect_token(&BorrowedToken::Eq)?;
+                    Some(self.parse_literal_string()?)
+                } else {
+                    None
+                };
+                clauses.push(MergeClause {
+                    clause_kind,
+                    predicate,
+                    action: MergeAction::Db2zSignal {
+                        sqlstate,
+                        message_text,
+                    },
+                });
+                continue;
+            }
             if self.parse_keyword(Keyword::DO) {
                 self.expect_keyword_is(Keyword::NOTHING)?;
                 clauses.push(MergeClause {
@@ -32260,6 +32505,11 @@ impl<'a> Parser<'a> {
                     } else {
                         self.expect_keyword_is(Keyword::VALUES)?;
                         MergeInsertKind::Values(self.parse_values(is_mysql, false)?)
+                    };
+                    let overriding = if overriding.is_none() && self.dialect.is::<Db2zDialect>() {
+                        self.parse_overriding_kind()?
+                    } else {
+                        overriding
                     };
                     let where_clause = if self.dialect.is::<OracleDialect>()
                         && self.parse_keyword(Keyword::WHERE)
@@ -32365,7 +32615,12 @@ impl<'a> Parser<'a> {
 
     pub fn parse_merge(&self) -> Result<Statement, ParserError> {
         let (merge, pl_into) = self.parse_merge_parts()?;
-        Ok(with_pl_into(merge, pl_into))
+        let stmt = with_pl_into(merge, pl_into);
+        if self.dialect.is::<Db2zDialect>() {
+            self.maybe_wrap_db2z_dml(stmt)
+        } else {
+            Ok(stmt)
+        }
     }
 
     /// A MERGE statement, and the procedural `INTO` of its `RETURNING`
@@ -32384,6 +32639,9 @@ impl<'a> Parser<'a> {
         self.expect_keyword_is(Keyword::ON)?;
         let on = self.parse_expr()?;
         let clauses = self.parse_merge_clauses()?;
+        if self.dialect.is::<Db2zDialect>() && clauses.is_empty() {
+            return self.expected("WHEN clause in MERGE statement", self.peek_token());
+        }
         let (output, pl_into) =
             match self.parse_one_of_keywords(&[Keyword::OUTPUT, Keyword::RETURNING]) {
                 Some(start_keyword) => {
@@ -32670,6 +32928,13 @@ impl<'a> Parser<'a> {
             SequenceOptions::Cache(self.parse_number()?)
         } else if self.parse_keywords(&[Keyword::NO, Keyword::CYCLE]) {
             SequenceOptions::NoCycle
+        } else if self.dialect.is::<Db2zDialect>()
+            && (self.parse_keywords(&[Keyword::NO, Keyword::ORDER])
+                || self.parse_db2z_word("NOORDER"))
+        {
+            SequenceOptions::NoOrder
+        } else if self.dialect.is::<Db2zDialect>() && self.parse_keyword(Keyword::ORDER) {
+            SequenceOptions::Order
         } else if self.parse_keyword(Keyword::CYCLE) {
             SequenceOptions::Cycle
         } else if self.parse_keywords(&[Keyword::OWNED, Keyword::BY]) {

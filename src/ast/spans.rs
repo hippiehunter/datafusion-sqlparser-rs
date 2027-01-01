@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::ast::{Db2zCreateObject, Db2zOrderBySpecial};
 use crate::ast::{
     ddl::AlterSchema, query::SelectItemQualifiedWildcardKind, AlterSchemaOperation, AlterTable,
     ColumnOptions, CreateAggregate, CreateCast, CreateDatabaseOption, CreateOperator,
@@ -464,6 +465,62 @@ impl Spanned for Statement {
                     )
                     .chain(compilation.else_statements.iter().map(Spanned::span)),
             ),
+            Statement::Db2zQuery { query, .. } => query.span(),
+            Statement::Db2zDml { statement, .. } => statement.span(),
+            Statement::Db2zValuesInto(v) => v.values.span(),
+            Statement::Db2zSavepoint(sp) => sp.name.span(),
+            Statement::Db2zReleaseSavepoint { name, .. } => name.span(),
+            Statement::Db2zLockTable(lt) => lt.table.span(),
+            Statement::Db2zTruncate(tr) => tr.table.span(),
+            Statement::Db2zConnect(_) => Span::empty(),
+            Statement::Db2zSetConnection { server } => server.span(),
+            Statement::Db2zReleaseConnection(_) => Span::empty(),
+            Statement::Db2zBlock(b) => union_spans(b.statements.iter().map(Spanned::span)),
+            Statement::Db2zDeclareHandler(h) => h.action.span(),
+            Statement::Db2zDeclareGlobalTempTable(g) => g.name.span(),
+            Statement::Db2zSetSpecialRegister(s) => union_spans(s.values.iter().map(Spanned::span)),
+            Statement::Db2zGoto { label } => label.span(),
+            Statement::Db2zDeclareCursor(c) => c.name.span(),
+            Statement::Db2zOpenCursor(c) => c.name.span(),
+            Statement::Db2zFetchCursor(c) => c.cursor.span(),
+            Statement::Db2zAllocateCursor { name, .. } => name.span(),
+            Statement::Db2zAssociateLocator { procedure, .. } => procedure.span(),
+            Statement::Db2zPrepare(p) => p.name.span(),
+            Statement::Db2zExecute(e) => e.name.span(),
+            Statement::Db2zDescribe(d) => d.target.span(),
+            Statement::Db2zLocatorControl { locators, .. } => {
+                union_spans(locators.iter().map(Spanned::span))
+            }
+            Statement::Db2zCreateProcedure(p) => p.name.span(),
+            Statement::Db2zCreateFunction(fun) => fun.name.span(),
+            Statement::Db2zCreateTrigger(t) => t.name.span(),
+            Statement::Db2zCreateTableExtended(t) => t.create_table.name.span(),
+            Statement::Db2zCreatePhysical(p) => p.name.span(),
+            Statement::Db2zCreateAuxiliaryTable(t) => t.name.span(),
+            Statement::Db2zCreateObject(o) => match o {
+                Db2zCreateObject::Alias { name, .. }
+                | Db2zCreateObject::Synonym { name, .. }
+                | Db2zCreateObject::Variable { name, .. }
+                | Db2zCreateObject::TypeDistinct { name, .. }
+                | Db2zCreateObject::TypeArray { name, .. }
+                | Db2zCreateObject::Mask { name, .. }
+                | Db2zCreateObject::Permission { name, .. }
+                | Db2zCreateObject::TrustedContext { name, .. }
+                | Db2zCreateObject::Index { name, .. } => name.span(),
+            },
+            Statement::Db2zAlterObject(o) => o.name.span(),
+            Statement::Db2zDropObject(o) => o.name.span(),
+            Statement::Db2zRename(r) => r.name.span(),
+            Statement::Db2zLabelOn(l) => l.name.span(),
+            Statement::Db2zGrant(g) => g.object_name.span(),
+            Statement::Db2zTransferOwnership(t) => t.name.span(),
+            Statement::Db2zExchangeData(e) => e.source.span().union(&e.target.span()),
+            Statement::Db2zRefreshTable { name } => name.span(),
+            Statement::Db2zExplain(e) => e.statement.span(),
+            Statement::Db2zLabeled { label, statement } => label.span().union(&statement.span()),
+            Statement::Db2zSelectInto(s) => union_spans(s.targets.iter().map(Spanned::span)),
+            Statement::Db2zDeclareVariables(d) => union_spans(d.names.iter().map(Spanned::span)),
+            Statement::Db2zInsertInclude(i) => i.target.span(),
             Statement::Rollback {
                 rollback_token,
                 savepoint,
@@ -1061,6 +1118,7 @@ impl Spanned for ColumnOption {
             ColumnOption::Collation(object_name) => object_name.span(),
             ColumnOption::Comment(_) => Span::empty(),
             ColumnOption::OnUpdate(expr) => expr.span(),
+            ColumnOption::Db2zRowChangeTimestamp => Span::empty(),
             ColumnOption::Generated { .. } => Span::empty(),
             ColumnOption::Options(vec) => union_spans(vec.iter().map(|i| i.span())),
             ColumnOption::Identity(..) => Span::empty(),
@@ -2266,6 +2324,19 @@ impl Spanned for Expr {
                 sequence_name,
                 extent,
             } => sequence_name.span().union(&extent.0),
+            Expr::Db2zPreviousValueFor {
+                sequence_name,
+                extent,
+            } => sequence_name.span().union(&extent.0),
+            Expr::Db2zSpecialRegister { extent, .. } => extent.0,
+            Expr::Db2zLabeledDuration { value, .. } => value.span(),
+            Expr::Db2zRowMetadata { table, extent, .. } => table.span().union(&extent.0),
+            Expr::Db2zTypedCall { expr, extent, .. } => expr.span().union(&extent.0),
+            Expr::Db2zStrip(s) => s.expr.span(),
+            Expr::Db2zOrderBySpecial(o) => match o {
+                Db2zOrderBySpecial::InputSequence => Span::empty(),
+                Db2zOrderBySpecial::OrderOf(t) => t.span(),
+            },
             Expr::QuantifiedPredicate {
                 quantifier: _,
                 variables,
@@ -2783,6 +2854,11 @@ impl Spanned for TableFactor {
             TableFactor::TableFunction { expr, alias } => expr
                 .span()
                 .union_opt(&alias.as_ref().map(|alias| alias.span())),
+            TableFactor::Db2zDataChangeTable {
+                statement, alias, ..
+            } => statement
+                .span()
+                .union_opt(&alias.as_ref().map(|alias| alias.span())),
             TableFactor::UNNEST {
                 alias,
                 with_offset: _,
@@ -3124,6 +3200,7 @@ impl Spanned for JoinOperator {
             JoinOperator::Anti(join_constraint) => join_constraint.span(),
             JoinOperator::Semi(join_constraint) => join_constraint.span(),
             JoinOperator::StraightJoin(join_constraint) => join_constraint.span(),
+            JoinOperator::Db2zException { constraint, .. } => constraint.span(),
         }
     }
 }

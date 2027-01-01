@@ -1806,6 +1806,12 @@ pub enum TableFactor {
         expr: Expr,
         alias: Option<TableAlias>,
     },
+    /// DB2 for z/OS data-change table reference (`FINAL|OLD|NEW TABLE (DML)`).
+    Db2zDataChangeTable {
+        kind: Db2zDataChangeTableKind,
+        statement: Box<Statement>,
+        alias: Option<TableAlias>,
+    },
     /// PostgreSQL table functions that carry a column definition list, and the
     /// `ROWS FROM ( ... )` form that calls several functions side by side.
     ///
@@ -3213,6 +3219,17 @@ impl fmt::Display for TableFactor {
                 }
                 Ok(())
             }
+            TableFactor::Db2zDataChangeTable {
+                kind,
+                statement,
+                alias,
+            } => {
+                write!(f, "{kind} ({statement})")?;
+                if let Some(alias) = alias {
+                    write!(f, " AS {alias}")?;
+                }
+                Ok(())
+            }
             TableFactor::UNNEST {
                 alias,
                 array_exprs,
@@ -3586,6 +3603,11 @@ pub enum TableVersion {
     /// When the table version is defined using `FOR SYSTEM_TIME ALL`.
     /// For example: `SELECT * FROM tbl FOR SYSTEM_TIME ALL`
     ForSystemTimeAll,
+    /// DB2 for z/OS temporal table specification (`FOR SYSTEM_TIME|BUSINESS_TIME`).
+    Db2zTemporal {
+        kind: Db2zTemporalKind,
+        spec: Db2zTemporalSpec,
+    },
     /// When the table version is defined using a function.
     /// For example: `SELECT * FROM tbl AT(TIMESTAMP => '2020-08-14 09:30:00')`
     Function(Expr),
@@ -3609,6 +3631,7 @@ impl Display for TableVersion {
                 write!(f, "FOR SYSTEM_TIME CONTAINED IN ({start}, {end})")?
             }
             TableVersion::ForSystemTimeAll => write!(f, "FOR SYSTEM_TIME ALL")?,
+            TableVersion::Db2zTemporal { kind, spec } => write!(f, "FOR {kind} {spec}")?,
             TableVersion::Function(func) => write!(f, "{func}")?,
         }
         Ok(())
@@ -3800,6 +3823,11 @@ impl fmt::Display for Join {
                 self.relation,
                 suffix(constraint)
             )),
+            JoinOperator::Db2zException { side, constraint } => f.write_fmt(format_args!(
+                "{side} {}{}",
+                self.relation,
+                suffix(constraint)
+            )),
         }
     }
 }
@@ -3851,6 +3879,11 @@ pub enum JoinOperator {
     ///
     /// See <https://dev.mysql.com/doc/refman/8.4/en/join.html>.
     StraightJoin(JoinConstraint),
+    /// DB2 for z/OS `LEFT|RIGHT [OUTER] EXCEPTION JOIN`.
+    Db2zException {
+        side: Db2zExceptionJoinSide,
+        constraint: JoinConstraint,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]

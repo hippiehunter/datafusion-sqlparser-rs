@@ -28,7 +28,7 @@ use sqlparser_derive::{Visit, VisitMut};
 
 use crate::ast::{display_comma_separated, Ident, ObjectName, ObjectNamePart, StructField};
 
-use super::{value::escape_single_quote_string, ColumnDef};
+use super::{value::escape_single_quote_string, ColumnDef, Db2zCcsid, Db2zCharSubtype};
 
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -312,6 +312,13 @@ pub enum DataType {
         fields: IntervalFields,
         leading_precision: Option<u64>,
         fractional_seconds_precision: Option<u64>,
+    },
+    /// DB2 for z/OS character/graphic type qualified with `FOR BIT|SBCS|MIXED DATA`
+    /// and/or `CCSID ASCII|EBCDIC|UNICODE`.
+    Db2zQualified {
+        base: Box<DataType>,
+        subtype: Option<Db2zCharSubtype>,
+        ccsid: Option<Db2zCcsid>,
     },
     /// JSON type.
     JSON,
@@ -611,6 +618,20 @@ impl fmt::Display for DataType {
                 }
                 if let Some(precision) = precision {
                     write!(f, "({precision})")?;
+                }
+                Ok(())
+            }
+            DataType::Db2zQualified {
+                base,
+                subtype,
+                ccsid,
+            } => {
+                base.fmt(f)?;
+                if let Some(st) = subtype {
+                    write!(f, " {st}")?;
+                }
+                if let Some(cc) = ccsid {
+                    write!(f, " {cc}")?;
                 }
                 Ok(())
             }

@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod db2z;
 mod mssql;
 mod mysql;
 mod oracle;
@@ -27,6 +28,7 @@ use core::str::Chars;
 
 use log::debug;
 
+pub use self::db2z::Db2zDialect;
 pub use self::mssql::MsSqlDialect;
 pub use self::mysql::MySqlDialect;
 pub use self::oracle::{is_oracle_reserved_reference_part, OracleDialect};
@@ -1845,6 +1847,7 @@ impl dyn Dialect {
 pub fn dialect_from_str(dialect_name: impl AsRef<str>) -> Option<Box<dyn Dialect>> {
     let dialect_name = dialect_name.as_ref();
     match dialect_name.to_lowercase().as_str() {
+        "db2z" => Some(Box::new(Db2zDialect {})),
         "mysql" => Some(Box::new(MySqlDialect {})),
         "oracle" => Some(Box::new(OracleDialect {})),
         "postgresql" | "postgres" => Some(Box::new(PostgreSqlDialect {})),

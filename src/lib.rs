@@ -168,6 +168,8 @@ pub mod arena;
 pub mod ast;
 #[macro_use]
 pub mod dialect;
+#[cfg(feature = "std")]
+pub mod db2z_compat;
 mod display_utils;
 pub mod keywords;
 pub mod literal_class;

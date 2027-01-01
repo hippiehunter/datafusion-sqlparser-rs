@@ -44,7 +44,7 @@ use sqlparser_derive::{Visit, VisitMut};
 
 use crate::ast::{AlternativeQuotedString, DollarQuotedString};
 use crate::dialect::{Dialect, DialectFeatures};
-use crate::dialect::{MySqlDialect, OracleDialect, PostgreSqlDialect};
+use crate::dialect::{Db2zDialect, MySqlDialect, OracleDialect, PostgreSqlDialect};
 use crate::keywords::Keyword;
 
 /// SQL Token enumeration with lifetime parameter for future zero-copy support
@@ -1907,6 +1907,12 @@ impl<'a> Tokenizer<'a> {
                     chars.next(); // consume
                     match chars.peek() {
                         Some('=') => self.consume_for_binop(chars, "!=", Token::Neq),
+                        Some('<') if self.dialect.is::<Db2zDialect>() => {
+                            self.consume_for_binop(chars, "!<", Token::GtEq)
+                        }
+                        Some('>') if self.dialect.is::<Db2zDialect>() => {
+                            self.consume_for_binop(chars, "!>", Token::LtEq)
+                        }
                         Some('!') => {
                             self.consume_for_binop(chars, "!!", Token::DoubleExclamationMark)
                         }
@@ -2060,6 +2066,15 @@ impl<'a> Tokenizer<'a> {
                 '^' => {
                     chars.next(); // consume the '^'
                     match chars.peek() {
+                        Some('=') if self.dialect.is::<Db2zDialect>() => {
+                            self.consume_for_binop(chars, "^=", Token::Neq)
+                        }
+                        Some('<') if self.dialect.is::<Db2zDialect>() => {
+                            self.consume_for_binop(chars, "^<", Token::GtEq)
+                        }
+                        Some('>') if self.dialect.is::<Db2zDialect>() => {
+                            self.consume_for_binop(chars, "^>", Token::LtEq)
+                        }
                         Some('@') => self.consume_for_binop(chars, "^@", Token::CaretAt),
                         _ => self.start_binop(chars, "^", Token::Caret),
                     }

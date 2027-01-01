@@ -167,7 +167,9 @@ pub use self::data_type::GeometricTypeKind;
 
 mod alter_objects;
 mod data_type;
+mod db2z;
 mod dcl;
+pub use self::db2z::*;
 mod ddl;
 mod dml;
 pub mod helpers;
@@ -1840,6 +1842,39 @@ pub enum Expr {
         /// The source extent, from `NEXT` to the end of the sequence name.
         extent: AttachedToken,
     },
+    /// DB2 for z/OS `PREVIOUS VALUE FOR <sequence_name>`.
+    Db2zPreviousValueFor {
+        sequence_name: ObjectName,
+        extent: AttachedToken,
+    },
+    /// DB2 for z/OS special register (e.g. `CURRENT DATE`, `CURRENT SQLID`).
+    Db2zSpecialRegister {
+        register: Db2zSpecialRegister,
+        extent: AttachedToken,
+    },
+    /// DB2 for z/OS labeled duration (e.g. `7 DAYS`, `(n + 1) MONTHS`).
+    Db2zLabeledDuration {
+        value: Box<Expr>,
+        unit: Db2zDurationUnit,
+    },
+    /// DB2 for z/OS row metadata expression (`ROW CHANGE TOKEN FOR t`,
+    /// `ROW CHANGE TIMESTAMP FOR t`, `DATA PARTITION OF t`).
+    Db2zRowMetadata {
+        kind: Db2zRowMetadataKind,
+        table: ObjectName,
+        extent: AttachedToken,
+    },
+    /// DB2 for z/OS `INTERPRET(expr AS type)` / `XMLCAST(expr AS type)`.
+    Db2zTypedCall {
+        kind: Db2zTypedCallKind,
+        expr: Box<Expr>,
+        data_type: DataType,
+        extent: AttachedToken,
+    },
+    /// DB2 for z/OS `STRIP(expr [, BOTH|LEADING|TRAILING] [char])`.
+    Db2zStrip(Db2zStripExpr),
+    /// DB2 for z/OS `ORDER BY INPUT SEQUENCE` / `ORDER OF tbl`.
+    Db2zOrderBySpecial(Db2zOrderBySpecial),
     /// `CURRENT OF cursor_name`
     ///
     /// Used in `UPDATE ... WHERE CURRENT OF cursor_name`
@@ -3024,6 +3059,20 @@ impl fmt::Display for Expr {
             Expr::NextValueFor { sequence_name, .. } => {
                 write!(f, "NEXT VALUE FOR {sequence_name}")
             }
+            Expr::Db2zPreviousValueFor { sequence_name, .. } => {
+                write!(f, "PREVIOUS VALUE FOR {sequence_name}")
+            }
+            Expr::Db2zSpecialRegister { register, .. } => register.fmt(f),
+            Expr::Db2zLabeledDuration { value, unit } => write!(f, "{value} {unit}"),
+            Expr::Db2zRowMetadata { kind, table, .. } => write!(f, "{kind} {table}"),
+            Expr::Db2zTypedCall {
+                kind,
+                expr,
+                data_type,
+                ..
+            } => write!(f, "{kind}({expr} AS {data_type})"),
+            Expr::Db2zStrip(s) => s.fmt(f),
+            Expr::Db2zOrderBySpecial(o) => o.fmt(f),
             Expr::CurrentOf { cursor_name, .. } => {
                 write!(f, "CURRENT OF {cursor_name}")
             }
@@ -7984,6 +8033,115 @@ pub enum Statement {
     PlSqlPipeRow(Expr),
     /// A PL/SQL conditional-compilation directive.
     PlSqlConditionalCompilation(PlSqlConditionalCompilation),
+    /// DB2 for z/OS query with trailing isolation/lock/optimize/queryno options.
+    Db2zQuery {
+        query: Box<Query>,
+        options: Db2zQueryOptions,
+    },
+    /// DB2 for z/OS DML statement with trailing FOR ROWS/ROWSET/isolation/queryno options.
+    Db2zDml {
+        statement: Box<Statement>,
+        options: Db2zDmlOptions,
+    },
+    /// DB2 for z/OS `VALUES (...) INTO ...`.
+    Db2zValuesInto(Db2zValuesInto),
+    /// DB2 for z/OS `SAVEPOINT ... [UNIQUE] [ON ROLLBACK RETAIN ...]`.
+    Db2zSavepoint(Db2zSavepoint),
+    /// DB2 for z/OS `RELEASE [TO] SAVEPOINT name`.
+    Db2zReleaseSavepoint {
+        name: Ident,
+        to_keyword: bool,
+    },
+    /// DB2 for z/OS `LOCK TABLE ... [PARTITION p] IN ... MODE`.
+    Db2zLockTable(Db2zLockTable),
+    /// DB2 for z/OS `TRUNCATE TABLE ... [DROP|REUSE STORAGE] [IGNORE|RESTRICT DELETE TRIGGERS] [IMMEDIATE]`.
+    Db2zTruncate(Db2zTruncate),
+    /// DB2 for z/OS `CONNECT ...`.
+    Db2zConnect(Db2zConnectTarget),
+    /// DB2 for z/OS `SET CONNECTION server`.
+    Db2zSetConnection { server: Expr },
+    /// DB2 for z/OS `RELEASE { ALL SQL | ALL | CURRENT | server }`.
+    Db2zReleaseConnection(Db2zReleaseTarget),
+    /// DB2 for z/OS compound SQL/PL block.
+    Db2zBlock(Db2zBlock),
+    /// DB2 for z/OS `DECLARE CONTINUE|EXIT|UNDO HANDLER FOR ...`.
+    Db2zDeclareHandler(Db2zDeclareHandler),
+    /// DB2 for z/OS `DECLARE GLOBAL TEMPORARY TABLE ...`.
+    Db2zDeclareGlobalTempTable(Db2zDeclareGlobalTempTable),
+    /// DB2 for z/OS `SET <special register> = ...`.
+    Db2zSetSpecialRegister(Db2zSetSpecialRegister),
+    /// DB2 for z/OS `GOTO label`.
+    Db2zGoto { label: Ident },
+    /// DB2 for z/OS `DECLARE ... CURSOR ...`.
+    Db2zDeclareCursor(Db2zDeclareCursor),
+    /// DB2 for z/OS `OPEN cursor [USING ...]`.
+    Db2zOpenCursor(Db2zOpenCursor),
+    /// DB2 for z/OS `FETCH ...`.
+    Db2zFetchCursor(Db2zFetchCursor),
+    /// DB2 for z/OS `ALLOCATE cursor CURSOR FOR RESULT SET locator`.
+    Db2zAllocateCursor {
+        name: Ident,
+        result_set_locator: Expr,
+    },
+    /// DB2 for z/OS `ASSOCIATE RESULT SET LOCATOR (...) WITH PROCEDURE ...`.
+    Db2zAssociateLocator {
+        locators: Vec<Expr>,
+        procedure: ObjectName,
+    },
+    /// DB2 for z/OS `PREPARE ... FROM ...`.
+    Db2zPrepare(Db2zPrepare),
+    /// DB2 for z/OS `EXECUTE ... [INTO ...] [USING ...]`.
+    Db2zExecute(Db2zExecute),
+    /// DB2 for z/OS `DESCRIBE ... INTO ...`.
+    Db2zDescribe(Db2zDescribe),
+    /// DB2 for z/OS `HOLD|FREE LOCATOR ...`.
+    Db2zLocatorControl {
+        action: Db2zLocatorAction,
+        locators: Vec<Expr>,
+    },
+    /// DB2 for z/OS `CREATE [OR REPLACE] PROCEDURE ...`.
+    Db2zCreateProcedure(Db2zCreateProcedure),
+    /// DB2 for z/OS `CREATE [OR REPLACE] FUNCTION ...`.
+    Db2zCreateFunction(Db2zCreateFunction),
+    /// DB2 for z/OS `CREATE [OR REPLACE] TRIGGER ...`.
+    Db2zCreateTrigger(Db2zCreateTrigger),
+    /// DB2 for z/OS `CREATE TABLE ...` with trailing DB2z physical/MQT options.
+    Db2zCreateTableExtended(Db2zCreateTableExtended),
+    /// DB2 for z/OS `CREATE STOGROUP|DATABASE|TABLESPACE ...`.
+    Db2zCreatePhysical(Db2zCreatePhysical),
+    /// DB2 for z/OS `CREATE AUXILIARY TABLE ...`.
+    Db2zCreateAuxiliaryTable(Db2zCreateAuxiliaryTable),
+    /// DB2 for z/OS `CREATE ALIAS|SYNONYM|VARIABLE|TYPE|MASK|PERMISSION|TRUSTED CONTEXT|INDEX ...`.
+    Db2zCreateObject(Db2zCreateObject),
+    /// DB2 for z/OS `ALTER STOGROUP|DATABASE|TABLESPACE|TABLE|INDEX|MASK|PERMISSION|PROCEDURE|TRIGGER ...`.
+    Db2zAlterObject(Db2zAlterObject),
+    /// DB2 for z/OS `DROP STOGROUP|DATABASE|TABLESPACE|INDEX|ALIAS|SYNONYM|VARIABLE|MASK|PERMISSION|TRUSTED CONTEXT|SPECIFIC FUNCTION|PROCEDURE|TRIGGER ...`.
+    Db2zDropObject(Db2zDropObject),
+    /// DB2 for z/OS `RENAME TABLE|INDEX ... TO ...`.
+    Db2zRename(Db2zRename),
+    /// DB2 for z/OS `LABEL ON TABLE|COLUMN ... IS '...'`.
+    Db2zLabelOn(Db2zLabelOn),
+    /// DB2 for z/OS `GRANT|REVOKE ...`.
+    Db2zGrant(Db2zGrant),
+    /// DB2 for z/OS `TRANSFER OWNERSHIP OF ...`.
+    Db2zTransferOwnership(Db2zTransferOwnership),
+    /// DB2 for z/OS `EXCHANGE DATA BETWEEN TABLE ... AND ...`.
+    Db2zExchangeData(Db2zExchangeData),
+    /// DB2 for z/OS `REFRESH TABLE ...`.
+    Db2zRefreshTable { name: ObjectName },
+    /// DB2 for z/OS `EXPLAIN PLAN|ALL [SET QUERYNO = n] FOR ...`.
+    Db2zExplain(Db2zExplain),
+    /// DB2 for z/OS labeled statement inside a compound SQL/PL block.
+    Db2zLabeled {
+        label: Ident,
+        statement: Box<Statement>,
+    },
+    /// DB2 for z/OS `SELECT ... INTO :hv[:ind], ... FROM ... [WITH ...]`.
+    Db2zSelectInto(Db2zSelectInto),
+    /// DB2 for z/OS multi-variable `DECLARE a, b TYPE [DEFAULT expr]`.
+    Db2zDeclareVariables(Db2zDeclareVariables),
+    /// DB2 for z/OS `INSERT INTO t INCLUDE (cols) [(cols)] VALUES|SELECT ...`.
+    Db2zInsertInclude(Db2zInsertInclude),
     /// A `GET DIAGNOSTICS` statement.
     GetDiagnostics(GetDiagnosticsStatement),
     /// A `RAISE` statement.
@@ -12761,6 +12919,68 @@ impl fmt::Display for Statement {
             Statement::PlSqlExecuteImmediate(execute) => execute.fmt(f),
             Statement::PlSqlPipeRow(row) => write!(f, "PIPE ROW({row})"),
             Statement::PlSqlConditionalCompilation(compilation) => compilation.fmt(f),
+            Statement::Db2zQuery { query, options } => write!(f, "{query} {options}"),
+            Statement::Db2zDml { statement, options } => write!(f, "{statement} {options}"),
+            Statement::Db2zValuesInto(v) => v.fmt(f),
+            Statement::Db2zSavepoint(sp) => sp.fmt(f),
+            Statement::Db2zReleaseSavepoint { name, to_keyword } => {
+                if *to_keyword {
+                    write!(f, "RELEASE TO SAVEPOINT {name}")
+                } else {
+                    write!(f, "RELEASE SAVEPOINT {name}")
+                }
+            }
+            Statement::Db2zLockTable(lt) => lt.fmt(f),
+            Statement::Db2zTruncate(tr) => tr.fmt(f),
+            Statement::Db2zConnect(c) => c.fmt(f),
+            Statement::Db2zSetConnection { server } => write!(f, "SET CONNECTION {server}"),
+            Statement::Db2zReleaseConnection(r) => r.fmt(f),
+            Statement::Db2zBlock(b) => b.fmt(f),
+            Statement::Db2zDeclareHandler(h) => h.fmt(f),
+            Statement::Db2zDeclareGlobalTempTable(g) => g.fmt(f),
+            Statement::Db2zSetSpecialRegister(s) => s.fmt(f),
+            Statement::Db2zGoto { label } => write!(f, "GOTO {label}"),
+            Statement::Db2zDeclareCursor(c) => c.fmt(f),
+            Statement::Db2zOpenCursor(c) => c.fmt(f),
+            Statement::Db2zFetchCursor(c) => c.fmt(f),
+            Statement::Db2zAllocateCursor {
+                name,
+                result_set_locator,
+            } => write!(f, "ALLOCATE {name} CURSOR FOR RESULT SET {result_set_locator}"),
+            Statement::Db2zAssociateLocator {
+                locators,
+                procedure,
+            } => write!(
+                f,
+                "ASSOCIATE RESULT SET LOCATOR ({}) WITH PROCEDURE {procedure}",
+                display_comma_separated(locators)
+            ),
+            Statement::Db2zPrepare(p) => p.fmt(f),
+            Statement::Db2zExecute(e) => e.fmt(f),
+            Statement::Db2zDescribe(d) => d.fmt(f),
+            Statement::Db2zLocatorControl { action, locators } => {
+                write!(f, "{action} {}", display_comma_separated(locators))
+            }
+            Statement::Db2zCreateProcedure(p) => p.fmt(f),
+            Statement::Db2zCreateFunction(fun) => fun.fmt(f),
+            Statement::Db2zCreateTrigger(t) => t.fmt(f),
+            Statement::Db2zCreateTableExtended(t) => t.fmt(f),
+            Statement::Db2zCreatePhysical(p) => p.fmt(f),
+            Statement::Db2zCreateAuxiliaryTable(t) => t.fmt(f),
+            Statement::Db2zCreateObject(o) => o.fmt(f),
+            Statement::Db2zAlterObject(o) => o.fmt(f),
+            Statement::Db2zDropObject(o) => o.fmt(f),
+            Statement::Db2zRename(r) => r.fmt(f),
+            Statement::Db2zLabelOn(l) => l.fmt(f),
+            Statement::Db2zGrant(g) => g.fmt(f),
+            Statement::Db2zTransferOwnership(t) => t.fmt(f),
+            Statement::Db2zExchangeData(e) => e.fmt(f),
+            Statement::Db2zRefreshTable { name } => write!(f, "REFRESH TABLE {name}"),
+            Statement::Db2zExplain(e) => e.fmt(f),
+            Statement::Db2zLabeled { label, statement } => write!(f, "{label}: {statement}"),
+            Statement::Db2zSelectInto(s) => s.fmt(f),
+            Statement::Db2zDeclareVariables(d) => d.fmt(f),
+            Statement::Db2zInsertInclude(i) => i.fmt(f),
 
             Statement::Copy {
                 source,
@@ -18244,6 +18464,11 @@ pub enum MergeAction {
     Delete,
     /// A `DO NOTHING` clause (PostgreSQL) — the matched/not-matched row is skipped.
     DoNothing,
+    /// DB2 for z/OS `SIGNAL SQLSTATE '...' [SET MESSAGE_TEXT = '...']`.
+    Db2zSignal {
+        sqlstate: String,
+        message_text: Option<String>,
+    },
 }
 
 impl Display for MergeAction {
@@ -18271,6 +18496,24 @@ impl Display for MergeAction {
             }
             MergeAction::DoNothing => {
                 write!(f, "DO NOTHING")
+            }
+            MergeAction::Db2zSignal {
+                sqlstate,
+                message_text,
+            } => {
+                write!(
+                    f,
+                    "SIGNAL SQLSTATE '{}'",
+                    value::escape_single_quote_string(sqlstate)
+                )?;
+                if let Some(msg) = message_text {
+                    write!(
+                        f,
+                        " SET MESSAGE_TEXT = '{}'",
+                        value::escape_single_quote_string(msg)
+                    )?;
+                }
+                Ok(())
             }
         }
     }

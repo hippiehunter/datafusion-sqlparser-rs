@@ -2221,6 +2221,8 @@ pub enum ColumnOption {
     ConstraintAttribute(ConstraintAttribute, AttachedToken),
     /// PostgreSQL foreign-table column options: `OPTIONS (column_name 'a1')`.
     GenericOptions(Vec<SqlMedOptionAction>),
+    /// DB2 for z/OS `GENERATED ALWAYS FOR EACH ROW ON UPDATE AS ROW CHANGE TIMESTAMP`.
+    Db2zRowChangeTimestamp,
 }
 
 impl ColumnOption {
@@ -2394,6 +2396,9 @@ impl fmt::Display for ColumnOption {
             ConstraintAttribute(attribute, _) => write!(f, "{attribute}"),
             GenericOptions(options) => {
                 write!(f, "OPTIONS ({})", display_comma_separated(options))
+            }
+            Db2zRowChangeTimestamp => {
+                write!(f, "GENERATED ALWAYS FOR EACH ROW ON UPDATE AS ROW CHANGE TIMESTAMP")
             }
         }
     }
